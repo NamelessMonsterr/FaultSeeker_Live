@@ -111,10 +111,10 @@ class ContractDownloader:
     def get_source_code(chain, address, output_dir):
         """Download verified source into output_dir.
 
-        With ETHERSCAN_API_KEY set: the legacy getCode tool, then the Etherscan V2 API (the one the key is actually
-        issued for; getCode speaks the retired V1 endpoints and writes no files), then Sourcify (free, keyless).
-        Without a key: Sourcify first, then a keyless getCode attempt. A proxy is followed to its implementation by
-        both the V2 lookup and Sourcify. If nothing yields source, a clear 'Contract source unavailable' line is
+        Order: Sourcify (free, keyless, fast), then the Etherscan V2 API when a key is set (the key is issued for V2;
+        the legacy getCode tool speaks the retired V1 endpoints, writes no files and takes minutes per address, so it
+        only runs when V2 could not answer at all). Without a key: Sourcify, then a keyless getCode attempt. A proxy is
+        followed to its implementation by both the V2 lookup and Sourcify. If nothing yields source, a clear 'Contract source unavailable' line is
         printed and the call returns without raising.
         """
         from faultseeker import chains
@@ -139,6 +139,8 @@ class ContractDownloader:
             return found
 
         def via_getcode():
+            if outcome.get('explorer_authoritative'):
+                return False        # the explorer's own V2 answer already said this address has no source files
             try:
                 said = ContractDownloader._run_getcode(chain, address, output_dir)
             except (subprocess.CalledProcessError, OSError) as exc:
@@ -172,10 +174,11 @@ class ContractDownloader:
                 outcome['explorer'] = f"Etherscan V2: {detail}"
                 print(f'Etherscan V2 lookup failed for {address}[{chain}]: {detail}', flush=True)
                 return False
+            outcome['explorer_authoritative'] = True
             outcome['explorer'] = 'found (Etherscan V2)' if found else 'Etherscan V2: returned no source files'
             return found
 
-        order = (via_getcode, via_explorer_v2, via_sourcify) if has_key else (via_sourcify, via_getcode)
+        order = (via_sourcify, via_explorer_v2, via_getcode) if has_key else (via_sourcify, via_getcode)
         for attempt in order:
             if attempt():
                 outcome['cause'] = 'found'
