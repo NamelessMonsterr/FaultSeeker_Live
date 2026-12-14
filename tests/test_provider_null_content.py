@@ -321,3 +321,26 @@ def test_query_json_null_content_failure_is_terminal_across_outer_reasks(monkeyp
         not isinstance(message["content"], str)
         for message in a.memory
     )
+
+
+def test_one_provider_skipped_candidate_does_not_fail_the_stage():
+    """Live arbitrum 008ed5bf3be84f82: one null-content reply ended a 39-minute run at function 11 of 12. With other
+    functions analyzed, the run must finish with a partial report that names the skipped candidate."""
+    from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer
+    a = object.__new__(FunctionAnalyzer)
+    a.unresolved_failures = {"foo@0x" + "aa" * 20:
+                             "CandidateIncomplete: stopped by a provider failure; last error ProviderFailure: the provider returned null content"}
+    a.examined_function_memo = ["bar@0x" + "bb" * 20]
+    a.attempted_function_memo = ["bar@0x" + "bb" * 20, "foo@0x" + "aa" * 20]
+    a._raise_if_unresolved_failures()                      # does not raise
+    assert list(a.provider_skipped) == list(a.unresolved_failures)
+
+
+def test_a_contract_failure_still_fails_the_stage():
+    from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer, FunctionAnalysisIncomplete
+    a = object.__new__(FunctionAnalyzer)
+    a.unresolved_failures = {"foo@0x" + "aa" * 20: "ValueError: the key is not <function>_<address>"}
+    a.examined_function_memo = ["bar@0x" + "bb" * 20]
+    a.attempted_function_memo = ["bar@0x" + "bb" * 20, "foo@0x" + "aa" * 20]
+    with pytest.raises(FunctionAnalysisIncomplete):
+        a._raise_if_unresolved_failures()

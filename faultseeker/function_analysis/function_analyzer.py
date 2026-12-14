@@ -1441,8 +1441,12 @@ class FunctionAnalyzer:
                     self._function_analysis_init()
 
             except ProviderFailure as exc:
-                # Provider failures are terminal and must never trigger another attempt.
+                # A provider failure is retried a bounded number of times before the candidate is given up on: a null
+                # content or a 5xx is usually transient, and one of them used to end a 39-minute run at function 11 of 12.
                 last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
+                if attempt + 1 < self.MAX_CANDIDATE_ATTEMPTS:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
                 break
 
             except Exception as exc:  # noqa: BLE001 - model/tool failures are per-candidate
@@ -1484,9 +1488,27 @@ class FunctionAnalyzer:
         )
         return last_detail
 
+    # A candidate that only ever failed on the provider is skipped, not fatal: the run finishes with a partial report that
+    # names it (coverage.failed and the report warning), instead of losing every other function's analysis.
+    _PROVIDER_FAILURE_MARKERS = ('ProviderFailure', 'provider returned null content', 'provider returned an empty')
+
+    def _provider_caused(self, detail) -> bool:
+        text = str(detail or '')
+        return any(marker in text for marker in self._PROVIDER_FAILURE_MARKERS)
+
     def _raise_if_unresolved_failures(self):
-        """Fail closed: attempted candidates that never recovered mean the analysis is incomplete, whatever else succeeded."""
+        """Fail closed on a contract violation; degrade honestly when the provider was the only thing that failed.
+
+        A candidate whose failures were all provider failures is recorded as skipped and the analysis continues: the report
+        says which functions could not be analyzed, and nothing about them is presented as a clean result."""
         if not self.unresolved_failures:
+            return
+        provider_only = all(self._provider_caused(detail) for detail in self.unresolved_failures.values())
+        # A total outage (not one analyzed function) is a failed run, not a partial report: there is nothing to stand on.
+        if provider_only and self.examined_function_memo:
+            self.provider_skipped = dict(self.unresolved_failures)
+            print(f"         ! {len(self.provider_skipped)} candidate(s) skipped after repeated provider failures; "
+                  f"the report is partial and names them.", flush=True)
             return
         total, failed = len(self.attempted_function_memo), list(self.unresolved_failures.items())
         head = (f"Stage 2 (Function Analysis) incomplete: {len(failed)} of {total} attempted candidate(s) failed "
