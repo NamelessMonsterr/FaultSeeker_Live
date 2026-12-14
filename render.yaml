@@ -1,11 +1,11 @@
-# Render Blueprint. Free plan, Docker (Python 3.11 inside the image), deployed from the main2 branch only.
+# Render Blueprint. Free plan, Docker (Python 3.11 inside the image), deployed from the main branch only.
 # Nothing here is a secret: every `sync: false` value is typed into the Render dashboard, never committed.
 services:
   - type: web
     name: faultseeker
     runtime: docker
     plan: free
-    branch: main2
+    branch: main
     autoDeploy: true
     healthCheckPath: /api/health
     envVars:
@@ -39,5 +39,21 @@ services:
         sync: false
       - key: FAULTSEEKER_HTTP_PROXY
         sync: false
+      # Run behaviour. Not secrets, so they live here rather than in the dashboard: a blueprint sync
+      # reconciles the service's environment and drops dashboard-only variables.
+      # Analyse every candidate instead of letting the model narrow the list (see function_analyzer).
+      - key: FAULTSEKER_ANALYZE_ALL
+        value: "1"
+      # Eight hours: an analyze-all run on a large transaction needs hours, and the old one-hour
+      # default stopped a run at function 18 of 23 (BSC run 9d9aa29dbb1e430d).
+      - key: FAULTSEKER_RUN_TIMEOUT
+        value: "28800"
+      # mercury-3 documents a 1,000,000-token context; the app's fallback for an unknown model is 8,192.
+      - key: FAULTSEEKER_CONTEXT_TOKENS_MERCURY
+        value: "1000000"
+      # The only model the server holds a key for; without this the console defaults to gpt-4o-mini,
+      # which has no key here.
+      - key: FAULTSEEKER_DEFAULT_MODEL
+        value: "mercury"
     # Free web services have no persistent disk: run history lives in the container and is lost on restart or
     # spin-down. Do not add a disk or a paid plan to this file.
