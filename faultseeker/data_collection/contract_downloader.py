@@ -111,12 +111,14 @@ class ContractDownloader:
     def get_source_code(chain, address, output_dir):
         """Download verified source into output_dir.
 
-        With ETHERSCAN_API_KEY set: getCode (Etherscan API) first, Sourcify (free, keyless) if that fails or finds
-        nothing. Without a key: Sourcify first, then a keyless getCode attempt. If nothing yields source, a clear
-        'Contract source unavailable' line is printed and the call returns without raising.
+        With ETHERSCAN_API_KEY set: the legacy getCode tool, then the Etherscan V2 API (the one the key is actually
+        issued for; getCode speaks the retired V1 endpoints and writes no files), then Sourcify (free, keyless).
+        Without a key: Sourcify first, then a keyless getCode attempt. A proxy is followed to its implementation by
+        both the V2 lookup and Sourcify. If nothing yields source, a clear 'Contract source unavailable' line is
+        printed and the call returns without raising.
         """
         from faultseeker import chains
-        from faultseeker.data_collection import source_fetcher
+        from faultseeker.data_collection import source_fetcher, explorer_fetcher
         os.makedirs(output_dir, exist_ok=True)
         known = chains.get(chain)
         has_key = bool(os.environ.get('ETHERSCAN_API_KEY', '').strip())
@@ -151,7 +153,29 @@ class ContractDownloader:
             outcome['explorer'] = 'found' if found else (f'returned no source files ({note})' if note else 'returned no source files')
             return found
 
-        order = (via_getcode, via_sourcify) if has_key else (via_sourcify, via_getcode)
+        def via_explorer_v2():
+            key = os.environ.get('ETHERSCAN_API_KEY', '').strip()
+            if not key:
+                return False
+            if not known:
+                outcome['explorer'] = f"not tried (chain '{chain}' is not in the supported chain list)"
+                return False
+            try:
+                found = explorer_fetcher.fetch(known['chain_id'], address, output_dir, key) > 0
+            except explorer_fetcher.ExplorerError as exc:
+                detail = _scrub(exc)
+                outcome['explorer'] = f"Etherscan V2: {detail}"
+                print(f'Etherscan V2 lookup failed for {address}[{chain}]: {detail}', flush=True)
+                return False
+            except explorer_fetcher.ExplorerUnavailable as exc:
+                detail = _scrub(exc)
+                outcome['explorer'] = f"Etherscan V2: {detail}"
+                print(f'Etherscan V2 lookup failed for {address}[{chain}]: {detail}', flush=True)
+                return False
+            outcome['explorer'] = 'found (Etherscan V2)' if found else 'Etherscan V2: returned no source files'
+            return found
+
+        order = (via_getcode, via_explorer_v2, via_sourcify) if has_key else (via_sourcify, via_getcode)
         for attempt in order:
             if attempt():
                 outcome['cause'] = 'found'

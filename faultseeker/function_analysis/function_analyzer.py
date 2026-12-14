@@ -17,8 +17,9 @@ from faultseeker.prompts.function_analysis import (
 from faultseeker.budget import Part, REQUIRED
 from faultseeker.utils.agent import AbstractAgent, InputLimitExceeded, ModelResponseError, ProviderFailure, deadline, remaining_seconds
 from faultseeker.utils.evidence import normalize_confidence, normalize_evidence
-from faultseeker.utils.identity import IdentityError, resolve_identity
-from faultseeker.utils.solidity_selectors import function_matches_selector, is_bare_selector
+from faultseeker.utils.identity import IdentityError, parse_identity, resolve_identity
+from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
+                                                   selector_from_function_source)
 from faultseeker.utils.utils import build_agent
 
 
@@ -575,16 +576,74 @@ class FunctionAnalyzer:
                 if 'no function source code' not in gaps:
                     gaps.append('no function source code')
 
+    def _selector_of_name(self, name, address):
+        """The 4-byte selector of one candidate function, proven from its downloaded source, or None when it cannot be."""
+        entries = (getattr(self, 'contract_info', None) or {}).get(str(address or '').lower()) or {}
+        for entry in (entries.get(name) or []):
+            content = entry.get('content') if isinstance(entry, dict) else None
+            if isinstance(content, str):
+                selector = selector_from_function_source(content)
+                if selector:
+                    return selector.lower()
+        return None
+
+    def _selector_aliases(self, identifiers):
+        """{(selector, address): identifier} for the candidates whose selector is proven by their source, so a model that
+        keys a verdict or a ranking by `selector_address` instead of `<function>_<address>` is understood rather than
+        rejected. Only proven selectors are in the map; nothing is guessed."""
+        cache = self.__dict__.setdefault('_selector_alias_cache', {})
+        cache_key = tuple(identifiers)
+        if cache_key in cache:
+            return cache[cache_key]
+        aliases = {}
+        for identifier in identifiers:
+            name, _, address = str(identifier).rpartition('_')
+            if not self._is_address(address):
+                continue
+            if is_bare_selector(name):
+                aliases[(name.lower(), address.lower())] = identifier
+                continue
+            selector = self._selector_of_name(name, address)
+            if selector:
+                aliases[(selector, address.lower())] = identifier
+        cache[cache_key] = aliases
+        return aliases
+
+    def _selector_alias(self, key, identifiers):
+        """The one candidate identifier a model-supplied key names when the two spellings differ only by selector versus
+        name: the key's function part is a bare 4-byte selector, or the candidate's is. None when it cannot be proven."""
+        parsed = parse_identity(key) if isinstance(key, str) else None
+        if not parsed:
+            return None
+        name, digits, suffix = parsed
+        if suffix or len(digits) != 42:
+            return None
+        address = digits.lower()
+        aliases = self._selector_aliases(identifiers)
+        if is_bare_selector(name):
+            return aliases.get((name.lower(), address))
+        selector = self._selector_of_name(name, address)
+        if selector:
+            candidate = aliases.get((selector, address))
+            if candidate and str(candidate).rpartition('_')[0] != name:
+                return candidate
+        return None
+
     def _resolve_verdict_key(self, key, context):
         """The identifier of THE ONE allowed identity a model-supplied key names, or ValueError.
 
         `context` is the list of (identifier, has_source) the analysis allows: the candidates of this analysis and the
         trace-backed functions its context shows. Whatever spelling is used (complete, abbreviated, decorated) the key must
         resolve to exactly one of them (see utils.identity): function-name case is preserved, only the address is
-        case-insensitive, and an abbreviation shared by several identities is ambiguous, never guessed."""
+        case-insensitive, and an abbreviation shared by several identities is ambiguous, never guessed. A key that names a
+        function by its 4-byte selector instead of its name resolves through the selector its source proves."""
+        identifiers = [identifier for identifier, _ in context]
         try:
-            return resolve_identity(key, [identifier for identifier, _ in context])
+            return resolve_identity(key, identifiers)
         except IdentityError as exc:
+            alias = self._selector_alias(key, identifiers)
+            if alias:
+                return alias
             raise ValueError({"malformed": "the key is not <function>_<address>",
                               "too_short": "the abbreviated address is too short to identify anything",
                               "ambiguous": "ambiguous abbreviation"}.get(exc.kind, "not a candidate of this analysis")) from None
@@ -947,6 +1006,29 @@ class FunctionAnalyzer:
             potentially_vulnerable_functions[func] = self.potentially_vulnerable_functions[func]['evidence']
         self.potentially_vulnerable_functions = potentially_vulnerable_functions
 
+    def _normalize_ranking(self, ranked):
+        """The ranking reply with every entry that names a candidate by its 4-byte selector rewritten to the candidate's
+        `<function>_<address>` identifier. Entries that name nothing stay exactly as the model sent them, so the report
+        still says what it could not use."""
+        identifiers = list(self.potentially_vulnerable_functions or {}) if isinstance(
+            self.potentially_vulnerable_functions, dict) else []
+        if not identifiers:
+            return ranked
+
+        def one(entry):
+            if not isinstance(entry, str):
+                return entry
+            try:
+                return resolve_identity(entry, identifiers)
+            except IdentityError:
+                return self._selector_alias(entry, identifiers) or entry
+
+        if isinstance(ranked, list):
+            return [one(entry) for entry in ranked]
+        if isinstance(ranked, dict):
+            return {one(key): value for key, value in ranked.items()}
+        return ranked
+
     def _rank_potentially_vulnerable_functions(self):
         prompt_text = self.vulnerability_prompts.rank_potentially_vulnerable_functions.format(
             current_understanding=json.dumps(self.understanding_result),
@@ -954,7 +1036,7 @@ class FunctionAnalyzer:
         )
         self.ranking_problem = ''
         try:
-            self.ranked_result = self.agent.query_json(prompt_text, expect=(list, dict))
+            self.ranked_result = self._normalize_ranking(self.agent.query_json(prompt_text, expect=(list, dict)))
         except ModelResponseError as exc:
             # No usable ranking is not a failed analysis: the analyzed candidates still go into the report, unranked, and
             # the report says why (results.normalize shows ranking_problem).

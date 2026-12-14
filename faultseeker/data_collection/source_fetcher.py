@@ -52,7 +52,10 @@ def _write(sources: dict, root: str) -> int:
 def fetch(chain_id: int, address: str, output_dir: str, _depth: int = 0) -> int:
     base = os.environ.get("FAULTSEEKER_SOURCIFY_URL", "https://sourcify.dev/server").rstrip("/")
     data = _get(f"{base}/v2/contract/{chain_id}/{address}?fields=sources,proxyResolution")
-    if not data or not data.get("match") or not data.get("sources"):
+    # Sourcify v2 answers a perfect match without a `match` field (it is null on some replies) while still returning
+    # `sources`. The files are the evidence, so they are written whenever they are present; a reply with no sources
+    # is the one that means "no verified match".
+    if not data or not data.get("sources"):
         return 0
     root = os.path.abspath(output_dir)
     count = _write(data["sources"], os.path.join(root, address.lower()) if _depth else root)
