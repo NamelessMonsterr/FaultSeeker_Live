@@ -141,6 +141,8 @@ def _functions(raw_list) -> List[Dict[str, Any]]:
             continue
         record = {"function": _shown(function, 80), "address": address.lower() if ADDRESS_RE.match(address) else "",
                   "execution": item["execution"], "evidence": item["evidence"], "reductions": []}
+        if isinstance(item.get("reason"), str) and item["reason"].strip():
+            record["reason"] = _shown(item["reason"], 200)
         for r in (item.get("reductions") or [])[:12] if isinstance(item.get("reductions"), list) else []:
             if isinstance(r, dict) and isinstance(r.get("section"), str) and isinstance(r.get("step"), str):
                 record["reductions"].append({"step": _shown(r["step"], 40), "section": _shown(r["section"], 80),
@@ -150,6 +152,30 @@ def _functions(raw_list) -> List[Dict[str, Any]]:
             record["failure"] = _shown(item["failure"], 240)
         out.append(record)
     return out
+
+
+def _accounting(function_results, coverage):
+    """Every candidate accounted for individually: analyzed, failed or omitted, each with its own reason, so the counts add up
+    to the candidate total and nothing disappears behind a "limited" label."""
+    items = []
+    for item in (function_results if isinstance(function_results, list) else [])[:300]:
+        if not isinstance(item, dict):
+            continue
+        identity = item.get("identity")
+        if not isinstance(identity, str):
+            continue
+        disposition = item.get("execution") if item.get("execution") in _EXECUTION else "omitted"
+        reason = item.get("reason") if isinstance(item.get("reason"), str) else None
+        if disposition == "failed" and isinstance(item.get("failure"), str):
+            reason = item["failure"]
+        if disposition == "completed" and isinstance(item.get("evidence"), str) and item["evidence"] != "complete":
+            reason = f"analyzed; evidence {item['evidence']}"
+        items.append({"identity": _short_identity(identity), "disposition": disposition,
+                      "reason": _shown(reason, 160) if reason else ("analyzed" if disposition == "completed" else "not analyzed")})
+    if not coverage:
+        return None
+    return {"candidates": coverage["candidates"], "analyzed": coverage["analyzed"], "failed": coverage["failed_count"],
+            "omitted": coverage["omitted_count"], "items": items}
 
 
 def _plural(n: int, one: str, many: str) -> str:
@@ -272,8 +298,9 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         if omitted:
             why = ("the model narrowed the list to the functions it judged most likely"
                    + (f"; {coverage['selection_rejected']} unknown name(s) in its selection were ignored" if coverage["selection_rejected"] else ""))
-            warnings.append(f"{omitted} of {total_c} candidate functions were not analyzed ({why}); their absence from the findings "
-                            "is not evidence that they are safe.")
+            warnings.append(f"{omitted} of {total_c} candidate functions were not analyzed ({why}); every one of them is listed "
+                            "under candidate_accounting with its own reason, and their absence from the findings is not evidence "
+                            "that they are safe.")
         if failed:
             warnings.append(f"{failed} candidate function{_plural(failed, '', 's')} could not be analyzed; the absence of a finding "
                             f"for {_plural(failed, 'it', 'them')} is not evidence of safety.")
@@ -323,6 +350,7 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         "ranking": ranking,
         "candidates": candidates,
         "coverage": coverage,
+        "candidate_accounting": _accounting(raw.get("function_results"), coverage),
         "functions": _functions(raw.get("function_results")),
         "stats": {"functions_to_inspect": debug.get("functions_to_inspect_count"),
                   "forensics_seconds": debug.get("forensics_duration"),

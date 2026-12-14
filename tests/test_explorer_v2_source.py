@@ -109,3 +109,25 @@ def test_a_bare_receive_rank_names_the_brace_decorated_function():
     findings = {key: ["evidence"]}
     by_name = {results._split_key(key)[0]: [key]}
     assert results._match_ranked("receive", findings, by_name) == (key, "")
+
+
+def test_every_candidate_is_accounted_for_individually():
+    """He does not accept "coverage limited": the counts must add up and each omitted candidate carries its own reason."""
+    from faultseeker.server import results
+    raw = {
+        "coverage": {"status": "limited", "candidates": 3, "selected": 1, "analyzed": 1, "omitted": ["b@0x2", "c@0x3"],
+                     "failed": ["c@0x3"], "selection_rejected": 0, "selection_replies_ignored": 0},
+        "function_results": [
+            {"identity": "a@0x1", "function": "a", "address": "0x1", "execution": "completed", "evidence": "complete"},
+            {"identity": "b@0x2", "function": "b", "address": "0x2", "execution": "omitted", "evidence": "not_analyzed",
+             "reason": "narrowing round 1: the model did not name it among the functions most likely to be vulnerable"},
+            {"identity": "c@0x3", "function": "c", "address": "0x3", "execution": "failed", "evidence": "not_analyzed",
+             "failure": "ProviderFailure: the provider returned null content"},
+        ],
+    }
+    out = results.normalize(raw)
+    acc = out["candidate_accounting"]
+    assert acc["candidates"] == 3 and acc["analyzed"] == 1 and acc["omitted"] == 2
+    assert len(acc["items"]) == 3
+    assert all(item["reason"] for item in acc["items"])
+    assert any("narrowing round 1" in item["reason"] for item in acc["items"])

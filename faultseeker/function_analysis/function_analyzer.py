@@ -1125,6 +1125,7 @@ class FunctionAnalyzer:
             'status': 'no_candidates' if not universe else ('limited' if limited else 'complete'),
             'limited': limited, 'candidates': len(universe), 'selected': len(selected), 'analyzed': len(analyzed),
             'omitted': omitted, 'failed': failed, 'selection_rejected': self.selection_rejected,
+            'narrowing_disabled': os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on'),
             'selection_replies_ignored': self.selection_replies_ignored,
         }
 
@@ -1155,6 +1156,10 @@ class FunctionAnalyzer:
                                         for r in log[identity][:12]]
             if execution == 'failed':
                 record['failure'] = str(self.unresolved_failures[identity])[:300]
+            if execution == 'omitted':
+                key = next((k for k in self.narrowed_out if self._identity(*self._split_function_key(k)) == identity), None)
+                record['reason'] = self.narrowed_out.get(key, 'not selected for analysis') if key else 'not selected for analysis'
+                record['reason'] = record['reason'][:200]
             out.append(record)
             if len(out) >= limit:
                 break
@@ -1193,6 +1198,7 @@ class FunctionAnalyzer:
     def _review_function_calls(self):
         self.selection_rejected = 0
         self.selection_replies_ignored = 0
+        self.narrowed_out = {}
         self._coverage = None
         self.verdict_rejections = {}
         self.examined_function_memo = []
@@ -1200,9 +1206,13 @@ class FunctionAnalyzer:
         self.failed_function_memo = {}
         self.attempted_function_memo = []
         self.unresolved_failures = {}
+        self.narrowed_out = {}                      # candidate key -> why it was not analysed (never silent)
+        analyze_all = os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on')
         selected_functions = {k:v['count'] for k,v in self.functions_to_be_inspected.items()}
+        if analyze_all:
+            print(f"         narrowing disabled (FAULTSEEKER_ANALYZE_ALL): analysing all {len(selected_functions)} candidates", flush=True)
         count = 0
-        while (len(selected_functions) > 5) and (count < 3):
+        while (not analyze_all) and (len(selected_functions) > 5) and (count < 3):
             count += 1
             function_call_to_be_inspected_summary = {}
             for function_call in self.functions_to_be_inspected:
@@ -1215,12 +1225,15 @@ class FunctionAnalyzer:
                 balance_change = json.dumps(self.fundflow_analysis['balance_change'])
             )
             by_canonical = {self._canonical_key(k): k for k in self.functions_to_be_inspected}
+            before = set(selected_functions)
             selected_functions = self._apply_narrowing(
                 selected_functions, self._narrowing_reply(prompt, len(selected_functions)),
                 lambda n: (n if n in self.functions_to_be_inspected else by_canonical.get(self._canonical_key(n))) if isinstance(n, str) else None)
+            for dropped in before - set(selected_functions):
+                self.narrowed_out.setdefault(dropped, f"narrowing round {count}: the model did not name it among the functions most likely to be vulnerable")
         selected_functions_with_created_contract_in_params = list(self.address_calls_with_created_contract_in_params.keys())
         count = 0
-        while (len(selected_functions_with_created_contract_in_params) > 5) and (count < 3):
+        while (not analyze_all) and (len(selected_functions_with_created_contract_in_params) > 5) and (count < 3):
             count += 1
             function_call_to_be_inspected_summary = {}
             for function_call in self.address_calls_with_created_contract_in_params:
@@ -1232,10 +1245,13 @@ class FunctionAnalyzer:
                 function_call_to_be_inspected = json.dumps(function_call_to_be_inspected_summary),
             )
             created = self.address_calls_with_created_contract_in_params
+            before_created = set(selected_functions_with_created_contract_in_params)
             selected_functions_with_created_contract_in_params = self._apply_narrowing(
                 selected_functions_with_created_contract_in_params,
                 self._narrowing_reply(prompt, len(selected_functions_with_created_contract_in_params)),
                 lambda n: n if n in created else (self._split_function_key(n)[0] if self._split_function_key(n)[0] in created else None))
+            for dropped in before_created - set(selected_functions_with_created_contract_in_params):
+                self.narrowed_out.setdefault(dropped, f"narrowing round {count}: the model did not name it among the functions most likely to be vulnerable")
         
         self._prepare_children_call_memo(selected_functions)
         coverage_inspected = [f for f in selected_functions if f in self.functions_to_be_inspected]
