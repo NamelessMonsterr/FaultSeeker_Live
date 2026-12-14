@@ -83,3 +83,20 @@ def test_a_selector_key_is_not_guessed_when_the_source_does_not_prove_it():
     analyzer = _analyzer_with_source("transfer", "function transfer(address to) public")
     identifiers = [f"transfer_{ADDR}"]
     assert analyzer._selector_alias(f"0xdeadbeef_{ADDR}", identifiers) is None
+
+
+def test_a_reply_wrapped_in_an_object_is_unwrapped_not_fatal():
+    """Stage 1 address role classification returned {"roles": [...]} and the run died; one wrapper is understood."""
+    from faultseeker.forensics import contracts
+
+    class Agent:
+        def __init__(self, reply):
+            self.reply = reply
+
+        def query_json(self, prompt, expect=(dict, list)):
+            return self.reply
+
+    assert contracts.ask_list(Agent({"roles": ["victim", "attacker"]}), "p", "op") == ["victim", "attacker"]
+    assert contracts.ask_list(Agent(["victim"]), "p", "op") == ["victim"]
+    with pytest.raises(contracts.ForensicsModelError):
+        contracts.ask_list(Agent({"a": 1, "b": 2}), "p", "op")

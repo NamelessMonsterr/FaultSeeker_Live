@@ -21,16 +21,32 @@ class ForensicsModelError(RuntimeError):
         self.operation = operation
 
 
+def _as_list(reply, operation: str) -> list:
+    """The reply as a list. A model that wraps the list in an object (`{"roles": [...]}`) is understood when the object
+    carries exactly one list; an object with no single list of results is still unusable, never silently empty."""
+    if isinstance(reply, (list, tuple)):
+        return list(reply)
+    if isinstance(reply, dict):
+        lists = [value for value in reply.values() if isinstance(value, (list, tuple))]
+        if len(lists) == 1:
+            return list(lists[0])
+        raise ForensicsModelError(operation, "the reply was an object without one list of results")
+    raise ForensicsModelError(operation, f"the reply was a {type(reply).__name__}, not a list")
+
+
 def ask_list(agent, prompt: str, operation: str) -> list:
-    """The reply as a JSON/Python-literal LIST. ProviderFailure passes through; anything else unusable is a ForensicsModelError."""
+    """The reply as a JSON/Python-literal LIST. ProviderFailure passes through; anything else unusable is a ForensicsModelError.
+
+    A single model reply that wraps the list in an object used to end a whole run (address role classification returned
+    `{"roles": [...]}` and the run died after four attempts); the wrapper is unwrapped here instead."""
     try:
-        reply = agent.query_json(prompt, expect=(list, tuple))
+        reply = agent.query_json(prompt, expect=(list, tuple, dict))
     except ModelResponseError as exc:
         from faultseeker.utils.agent import ProviderFailure
         if isinstance(exc, ProviderFailure):
             raise
         raise ForensicsModelError(operation, str(exc)[:160]) from None
-    return list(reply)
+    return _as_list(reply, operation)
 
 
 def parse_victims(reply: list, balance_change: Dict[str, dict]) -> List[str]:

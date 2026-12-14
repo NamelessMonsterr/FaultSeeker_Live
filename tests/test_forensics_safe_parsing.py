@@ -131,7 +131,7 @@ def test_a_provider_failure_is_never_an_empty_victim_list(monkeypatch, reply):
     assert f.potential_victim == [] and len(agent.prompts) <= 3, "the existing content-retry budget is not exceeded"
 
 
-@pytest.mark.parametrize("reply", [f"The victim is {V1}", "no idea", f'{{"victims": ["{V1}"]}}', "42", HOSTILE, f"[{HOSTILE}]"])
+@pytest.mark.parametrize("reply", [f"The victim is {V1}", "no idea", "42", HOSTILE, f"[{HOSTILE}]"])
 def test_an_unusable_victim_reply_is_a_typed_failure_not_an_empty_list(monkeypatch, reply):
     f, agent = fund_flow(monkeypatch, reply)
     with pytest.raises(ForensicsModelError) as err:
@@ -139,6 +139,14 @@ def test_an_unusable_victim_reply_is_a_typed_failure_not_an_empty_list(monkeypat
     assert reply not in str(err.value) and "victim" in str(err.value).lower()
     assert len(agent.prompts) == 3, "exactly the existing structured-reply budget: no nested retry amplification"
     assert PROBE not in os.environ
+
+
+def test_a_victim_reply_wrapped_in_one_list_object_is_read_as_that_list(monkeypatch):
+    """Changed with the wrapper tolerance in contracts.ask_list: the same addresses in `{"victims": [...]}` are the answer,
+    not a failure. An object that carries no single list is still a typed failure (above)."""
+    f, agent = fund_flow(monkeypatch, f'{{"victims": ["{V2}"]}}')
+    assert f.run(txn_info())["potential_victim"] == [V2]
+    assert len(agent.prompts) == 1
 
 
 def test_victim_identification_makes_one_request_when_the_reply_is_usable(monkeypatch):
@@ -184,7 +192,7 @@ def test_a_provider_failure_never_becomes_a_clean_classification(monkeypatch, re
     assert len(agent.prompts) <= 3
 
 
-@pytest.mark.parametrize("reply", ["This address looks like a lending pool.", "lending, stablecoin", "42", '{"role": "lending"}',
+@pytest.mark.parametrize("reply", ["This address looks like a lending pool.", "lending, stablecoin", "42",
                                    HOSTILE, f"[{HOSTILE}]", "[]x"])
 def test_an_unusable_role_reply_is_a_typed_failure_not_a_clean_classification(monkeypatch, reply):
     c, agent = classifier(monkeypatch, reply)
@@ -193,6 +201,16 @@ def test_an_unusable_role_reply_is_a_typed_failure_not_a_clean_classification(mo
     assert reply not in str(err.value)
     assert c.address_inspected == {} and "role" not in c.address_to_be_inspected[V1]
     assert len(agent.prompts) == 3 and PROBE not in os.environ
+
+
+def test_a_role_object_without_a_list_is_a_typed_failure_after_one_request(monkeypatch):
+    """A dict is now accepted at the type level (a single-list wrapper is unwrapped), so an object that carries no list is
+    rejected once, without spending the three structured-reply attempts on a shape that will not change."""
+    c, agent = classifier(monkeypatch, '{"role": "lending"}')
+    with pytest.raises(ForensicsModelError):
+        c._identify_role_of_address()
+    assert c.address_inspected == {} and "role" not in c.address_to_be_inspected[V1]
+    assert len(agent.prompts) == 1
 
 
 def test_a_well_formed_list_without_any_role_text_is_unusable_after_one_request(monkeypatch):
