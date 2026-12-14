@@ -100,3 +100,12 @@ def test_a_reply_wrapped_in_an_object_is_unwrapped_not_fatal():
     assert contracts.ask_list(Agent(["victim"]), "p", "op") == ["victim"]
     with pytest.raises(contracts.ForensicsModelError):
         contracts.ask_list(Agent({"a": 1, "b": 2}), "p", "op")
+
+
+def test_a_bare_receive_rank_names_the_brace_decorated_function():
+    """Celo run 21d3716a67e247c9: the model ranked `receive` while the analyzed identity is `receive{value: ...}@0x…`."""
+    from faultseeker.server import results
+    key = f"receive{{value: 8126912722279805125286141}}_{'0x' + 'd7' * 20}"
+    findings = {key: ["evidence"]}
+    by_name = {results._split_key(key)[0]: [key]}
+    assert results._match_ranked("receive", findings, by_name) == (key, "")

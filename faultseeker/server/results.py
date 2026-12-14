@@ -55,6 +55,11 @@ def _short_identity(identity) -> str:
     return f"{name}@{address[:8]}…{address[-4:]}" if len(address) > 14 else f"{name}@{_shown(address, 20)}"
 
 
+def _undecorated(name: str) -> str:
+    """A function name without the trace's brace decoration (`receive{value: 1}` -> `receive`)."""
+    return str(name).split("{", 1)[0].strip()
+
+
 def _match_ranked(entry: str, findings: Dict[str, Any], by_name: Dict[str, List[str]]):
     """Resolves one ranking entry to the key of an ACCEPTED finding. Returns (key, why): key is None when it cannot be
     resolved, and why says exactly why. The entry must name exactly one accepted finding: nothing is invented.
@@ -75,6 +80,10 @@ def _match_ranked(entry: str, findings: Dict[str, Any], by_name: Dict[str, List[
     if "." in cleaned:
         cleaned = cleaned.rsplit(".", 1)[1]                              # Contract.swap -> swap
     matches = by_name.get(cleaned, [])
+    if not matches:
+        # `cast` renders a payable call as `receive{value: 123...}`: a bare `receive` names it when exactly one analyzed
+        # function has that name before the brace decoration (run 21d3716a67e247c9 on celo was left unranked by this).
+        matches = [key for name, keys in by_name.items() if _undecorated(name) == cleaned for key in keys]
     if len(matches) == 1:
         return matches[0], ""
     if len(matches) > 1:
