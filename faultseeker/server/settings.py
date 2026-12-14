@@ -26,6 +26,13 @@ WORKER_MODULE = os.environ.get("FAULTSEEKER_WORKER_MODULE", "faultseeker.server.
 
 MAX_CONCURRENT_RUNS = 1   # fixed: the pipeline writes to shared relative folders (temp2/, Implementation/)
 RUN_TIMEOUT_SECONDS = int(os.environ.get("FAULTSEEKER_RUN_TIMEOUT", "3600"))
+# Startup visibility: the effective run settings, with names only (never values of secrets). A run that is stopped by
+# the timeout should be explainable from the log alone.
+print(f"[settings] run timeout={RUN_TIMEOUT_SECONDS}s "
+      f"(FAULTSEKER_RUN_TIMEOUT {'set' if os.environ.get('FAULTSEKER_RUN_TIMEOUT') else 'unset'}), "
+      f"analyze_all={os.environ.get('FAULTSEKER_ANALYZE_ALL')!r}, "
+      f"default_model={os.environ.get('FAULTSEEKER_DEFAULT_MODEL')!r}, "
+      f"context_tokens_mercury={os.environ.get('FAULTSEEKER_CONTEXT_TOKENS_MERCURY')!r}", flush=True)
 MAX_STORED_RUNS = int(os.environ.get("FAULTSEEKER_MAX_STORED_RUNS", "100"))
 MAX_LINE_BYTES = int(os.environ.get("FAULTSEEKER_MAX_LINE_BYTES", str(32 * 1024 * 1024)))
 MAX_LOG_LINES_MEMORY = 4000
