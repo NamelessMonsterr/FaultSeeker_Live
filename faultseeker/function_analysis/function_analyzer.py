@@ -896,32 +896,80 @@ class FunctionAnalyzer:
                         self.children_call_memo_single[key]['params'].append(i['params'])
                 self._update_children_call_memo(i['children'])
 
-    # How many functions to get through between progress lines while the memo is built. The build
-    # reads the whole trace once per call occurrence, so on a large transaction it can take a long
-    # time; a run that prints nothing for that long is indistinguishable from a hung one.
-    _MEMO_PROGRESS_EVERY = 25
+    def _record_child(self, summary, node):
+        """Record one call node in a children summary, exactly as _update_children_call_memo does."""
+        key = f"{node['function']}::{node['address']}"
+        details = deepcopy({k: v for k, v in node.items() if k != 'children'})
+        if key not in summary:
+            summary[key] = {'count': 1, 'call_details': details, 'params': [node['params']]}
+        else:
+            summary[key]['count'] += 1
+            if node['params'] not in summary[key]['params']:
+                summary[key]['params'].append(node['params'])
 
-    def _trace_children_at(self, depth):
-        """The child list under a call path, read straight from the live trace.
+    @staticmethod
+    def _merge_summary(target, source):
+        """Merge one children summary into another, copying so the merged memo never aliases the trace."""
+        for key, entry in source.items():
+            if key not in target:
+                target[key] = {'count': entry['count'], 'call_details': deepcopy(entry['call_details']),
+                               'params': list(entry['params'])}
+            else:
+                target[key]['count'] += entry['count']
+                for params in entry['params']:
+                    if params not in target[key]['params']:
+                        target[key]['params'].append(params)
 
-        The trace is only ever read here, so there is no copy to take. Copying it once per call
-        occurrence made this preparation quadratic in trace size: a 288-candidate transaction sat
-        in it for over two hours on a small instance without printing a line.
+    def _children_summaries(self, function_name):
+        """One bottom-up pass over the trace for one function name.
+
+        Returns per_node, mapping id(node) to the summary of that node's children, which is exactly
+        what one step of a call path asks for. Every node is visited once and its summary built from
+        its children's summaries, so a subtree shared by several call occurrences is never walked
+        twice. The previous shape walked a whole subtree per call occurrence, which is what kept a
+        288-candidate transaction in this phase for hours.
+
+        The function name matters because a delegatecall whose function name matches the candidate is
+        not recorded (its children still are), so the pass is per name rather than per trace.
         """
-        node = self.trace
-        for index in depth:
-            node = node[index]['children']
-        return node
+        per_node = {}
 
-    def _trace_children_prefixes(self, depth):
-        """The child list at every step of a call path, in order, read from the live trace."""
-        node = self.trace
+        def fold(nodes):
+            summary = {}
+            for node in nodes:
+                children_summary = fold(node['children'])
+                per_node[id(node)] = children_summary
+                skipped = node.get('function') == function_name and node.get('call_type') == 'delegatecall'
+                if not skipped and node.get('type') != 'return':
+                    self._record_child(summary, node)
+                self._merge_summary(summary, children_summary)
+            return summary
+
+        # The trace's own entries are never a memo target and are never recorded themselves; only the
+        # lists below them are, exactly as the old walk recorded only the lists it was handed.
+        for top_node in self.trace:
+            per_node[id(top_node)] = fold(top_node['children'])
+        return per_node
+
+    def _children_summary_at(self, depth, per_node):
+        """The summaries a call path contributes, one per step, as the old walk collected them."""
+        summaries = []
+        nodes = self.trace
         for index in depth:
-            node = node[index]['children']
-            yield node
+            node = nodes[index]
+            nodes = node['children']
+            summaries.append(per_node[id(node)])
+        return summaries
 
     def _prepare_children_call_memo(self, function_calls):
+        """Build the per-function children-call memo, reporting every function as it goes.
+
+        Progress is printed for every function with the elapsed seconds: a phase this expensive has
+        to say what it is doing, and the old build printed nothing at all for hours.
+        """
         total = len(function_calls)
+        started = time.monotonic()
+        by_name = {}
         for position, function in enumerate(function_calls, 1):
             if function not in self.functions_to_be_inspected:
                 # Only the address part of a key is case-insensitive; Solidity function names are case-sensitive.
@@ -929,16 +977,22 @@ class FunctionAnalyzer:
                 if self._canonical_key(function) not in by_canonical:
                     continue
                 function = by_canonical[self._canonical_key(function)]
-            self.children_call_memo_single = {}
+            name = self._split_function_key(function)[0]
+            if name not in by_name:
+                by_name[name] = self._children_summaries(name)
+            per_node = by_name[name]
+            merged = {}
             for function_call in self.functions_to_be_inspected[function]['calls']:
-                # One memo pass per step of the call path, as before; only the copies are gone.
-                for children in self._trace_children_prefixes(function_call['depth']):
-                    self._update_children_call_memo(children, self._split_function_key(function)[0])
-            self.children_call_memo[self._canonical_key(function)] = self.children_call_memo_single
+                depth = function_call['depth']
+                if not depth:
+                    continue                      # the old walk called nothing for an empty path
+                for summary in self._children_summary_at(depth, per_node):
+                    self._merge_summary(merged, summary)
+            self.children_call_memo[self._canonical_key(function)] = merged
             self.children_call_memo_single = {}
-            if position % self._MEMO_PROGRESS_EVERY == 0 or position == total:
-                print(f"         building children-call memo: {position}/{total} functions", flush=True)
-    
+            print(f"         building children-call memo: {position}/{total} functions "
+                  f"({time.monotonic() - started:.1f}s)", flush=True)
+
     def _temp_check(self):
         return False
     

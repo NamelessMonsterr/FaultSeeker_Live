@@ -107,14 +107,15 @@ def test_memo_is_a_copy_of_the_trace_and_not_a_window_into_it():
     assert trace == before, "the memo must not alias the trace"
 
 
-def test_prepare_prints_progress_so_a_long_build_cannot_be_silent(capsys):
-    inspected = {f"fn{i}_{A}": entry((0, 0)) for i in range(60)}
+def test_prepare_reports_every_function_with_elapsed_seconds(capsys):
+    """Every function, not every twenty-fifth: a silent phase cannot be told apart from a stuck one."""
+    inspected = {f"fn{i}_{A}": entry((0, 0)) for i in range(6)}
     a = analyzer([{"children": [node("child", B)]}], inspected)
     a._prepare_children_call_memo(list(inspected))
     out = capsys.readouterr().out
-    assert "building children-call memo: 25/60 functions" in out
-    assert "building children-call memo: 50/60 functions" in out
-    assert "building children-call memo: 60/60 functions" in out, "the last function must always be reported"
+    for i in range(1, 7):
+        assert f"building children-call memo: {i}/6 functions" in out
+    assert out.count("s)") >= 6, "each line carries the elapsed seconds"
 
 
 def test_prepare_prints_a_line_even_for_one_function(capsys):
@@ -138,6 +139,33 @@ def test_prepare_does_not_copy_the_whole_trace(monkeypatch):
     a._prepare_children_call_memo([f"outer_{A}", f"other_{B}"])
     assert id(trace) not in seen, "the trace itself must never be copied to build the memo"
     assert a.children_call_memo[f"outer_{A}"], "the build still has to do its work"
+
+
+def test_a_shared_subtree_is_walked_once_not_once_per_occurrence(monkeypatch):
+    """The regression this guards: cost per call occurrence instead of per node."""
+    calls = []
+    real = FunctionAnalyzer._record_child
+
+    def counting(self, summary, node):
+        calls.append(node['function'])
+        return real(self, summary, node)
+
+    monkeypatch.setattr(FunctionAnalyzer, "_record_child", counting)
+    a = analyzer(busy_trace(), {f"outer_{A}": entry((0, 0), (0, 1), (0, 2), (1, 0))})
+    a._prepare_children_call_memo([f"outer_{A}"])
+    nodes_in_trace = 12          # busy_trace has twelve call nodes in total
+    assert len(calls) <= nodes_in_trace, f"recorded {len(calls)} nodes for {nodes_in_trace} in the trace"
+
+
+def test_a_delegatecall_to_the_candidate_itself_is_not_recorded_but_its_children_are():
+    """The one place the function name matters: it changes what is skipped, so the pass is per name."""
+    inner = node("leaf", B)
+    delegate = node("outer", A, [inner], call_type="delegatecall")
+    a = analyzer([{"children": [delegate]}], {f"outer_{A}": entry((0, 0))})
+    a._prepare_children_call_memo([f"outer_{A}"])
+    memo = a.children_call_memo[f"outer_{A}"]
+    assert "outer::" + A not in memo, "the delegatecall to the candidate is skipped"
+    assert "leaf::" + B in memo, "its children are still recorded"
 
 
 def test_a_path_that_does_not_exist_is_not_swallowed():
