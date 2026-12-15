@@ -178,13 +178,18 @@ def test_a_numeric_string_confidence_is_accepted_but_non_numeric_is_not():
 @pytest.mark.parametrize("reply", [
     json.dumps({KEY: "just a sentence of evidence"}),                       # string value
     json.dumps({KEY: ["only evidence"]}),                                   # missing confidence
-    json.dumps({KEY: ["evidence", 0]}),                                     # zero confidence = no support
     json.dumps({"performOperations": ["e", 0.9]}),                          # no address in the key
     json.dumps({f"x_{VULN[:12]}": ["e", 0.9]}),                             # truncated address
 ])
 def test_a_verdict_naming_functions_but_none_usable_is_an_error_not_a_clean_negative(reply):
     with pytest.raises(ModelResponseError, match="none had a usable"):
         verdict(reply)
+
+
+def test_a_reply_whose_only_verdict_rates_zero_support_is_a_finished_no_finding():
+    """Zero is the model saying the function is not vulnerable: a finished analysis, not an unreadable one."""
+    a = verdict(json.dumps({KEY: ["evidence", 0]}))
+    assert a.potentially_vulnerable_functions == {}
 
 
 def test_usable_entries_survive_next_to_unusable_ones(capsys):

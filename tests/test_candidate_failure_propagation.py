@@ -44,13 +44,15 @@ def test_all_candidates_failing_raises_with_redacted_details_not_an_empty_succes
         assert secret not in message, "secrets must not leave the analyzer"
 
 
-def test_mixed_success_and_failure_is_not_a_complete_success(tmp_path, monkeypatch):
+def test_mixed_success_and_failure_finishes_with_the_failure_named(tmp_path, monkeypatch):
+    """A candidate that could not be analyzed is named, not fatal: the run finishes and the report carries the gap."""
     p, state = pipeline(tmp_path, monkeypatch, "mixed")
-    with pytest.raises(RuntimeError) as err:
-        analyze(p)
-    assert "Stage 2 (Function Analysis) incomplete" in str(err.value)
-    assert f"bar@{fakes.B}" in str(err.value) and f"foo@{fakes.A}" not in str(err.value), "only unresolved identities are named"
-    assert ("foo",) in state.analyzed, "the healthy candidate was still analyzed before the run was failed"
+    result = analyze(p)
+    assert ("foo",) in state.analyzed, "the healthy candidate was still analyzed"
+    coverage = result["coverage"]
+    assert coverage["limited"] is True and coverage["status"] == "limited"
+    assert f"bar@{fakes.B}" in coverage["failed"] and f"foo@{fakes.A}" not in coverage["failed"], "only unresolved identities are named"
+    assert f"bar@{fakes.B}" in p.function_analyzer.named_gaps
 
 
 def test_failure_then_successful_retry_leaves_no_stale_failure_and_attempts_are_bounded(tmp_path, monkeypatch):
@@ -152,11 +154,18 @@ def test_api_all_candidates_failed_run_fails_with_useful_redacted_error(make_cli
     assert c.get(f"/api/runs/{run_id}/result").status_code in (404, 409), "no result may be published for a failed run"
 
 
-def test_api_mixed_run_fails_and_publishes_no_result(make_client):
+def test_api_mixed_run_completes_and_publishes_the_named_gap(make_client):
     c, run_id, run = run_scenario(make_client, "mixed")
-    assert run["state"] == "failed" and run["error"]["code"] == "analysis_incomplete"
-    assert f"bar@{fakes.B}" in run["error"]["message"] and f"foo@{fakes.A}" not in run["error"]["message"]
-    assert c.get(f"/api/runs/{run_id}/result").status_code in (404, 409)
+    assert run["state"] == "completed", run
+    body = c.get(f"/api/runs/{run_id}/result")
+    assert body.status_code == 200, "a named gap still produces a report"
+    published = body.json()
+    coverage = published["coverage"]
+    assert coverage["limited"] is True and coverage["failed_count"] == 1
+    assert coverage["analyzed"] == 1, "the healthy candidate is still reported"
+    gaps = [i for i in published["candidate_accounting"]["items"] if i.get("disposition") == "failed"]
+    assert [g["identity"].split("@")[0] for g in gaps] == ["bar"], "the gap is named in the published report"
+    assert any("could not be analyzed" in w for w in published["warnings"]), "and the report says so in words"
 
 
 def test_api_retry_then_success_completes(make_client):

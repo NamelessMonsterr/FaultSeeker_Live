@@ -896,8 +896,33 @@ class FunctionAnalyzer:
                         self.children_call_memo_single[key]['params'].append(i['params'])
                 self._update_children_call_memo(i['children'])
 
+    # How many functions to get through between progress lines while the memo is built. The build
+    # reads the whole trace once per call occurrence, so on a large transaction it can take a long
+    # time; a run that prints nothing for that long is indistinguishable from a hung one.
+    _MEMO_PROGRESS_EVERY = 25
+
+    def _trace_children_at(self, depth):
+        """The child list under a call path, read straight from the live trace.
+
+        The trace is only ever read here, so there is no copy to take. Copying it once per call
+        occurrence made this preparation quadratic in trace size: a 288-candidate transaction sat
+        in it for over two hours on a small instance without printing a line.
+        """
+        node = self.trace
+        for index in depth:
+            node = node[index]['children']
+        return node
+
+    def _trace_children_prefixes(self, depth):
+        """The child list at every step of a call path, in order, read from the live trace."""
+        node = self.trace
+        for index in depth:
+            node = node[index]['children']
+            yield node
+
     def _prepare_children_call_memo(self, function_calls):
-        for function in function_calls:
+        total = len(function_calls)
+        for position, function in enumerate(function_calls, 1):
             if function not in self.functions_to_be_inspected:
                 # Only the address part of a key is case-insensitive; Solidity function names are case-sensitive.
                 by_canonical = {self._canonical_key(k): k for k in self.functions_to_be_inspected}
@@ -906,12 +931,13 @@ class FunctionAnalyzer:
                 function = by_canonical[self._canonical_key(function)]
             self.children_call_memo_single = {}
             for function_call in self.functions_to_be_inspected[function]['calls']:
-                current_output = deepcopy(self.trace)
-                for d in function_call['depth']:
-                    current_output = current_output[d]['children']
-                    self._update_children_call_memo(current_output, self._split_function_key(function)[0])
+                # One memo pass per step of the call path, as before; only the copies are gone.
+                for children in self._trace_children_prefixes(function_call['depth']):
+                    self._update_children_call_memo(children, self._split_function_key(function)[0])
             self.children_call_memo[self._canonical_key(function)] = self.children_call_memo_single
             self.children_call_memo_single = {}
+            if position % self._MEMO_PROGRESS_EVERY == 0 or position == total:
+                print(f"         building children-call memo: {position}/{total} functions", flush=True)
     
     def _temp_check(self):
         return False
@@ -1387,10 +1413,7 @@ class FunctionAnalyzer:
                     identities.append(self._identity(f['function'], f['address']))
                     related_info = self._retrieve_related_info(f['address'], f['function'])
                     if related_info:
-                        current_output = deepcopy(self.trace)
-                        for d in f['depth']:
-                            current_output = current_output[d]['children']
-                        self._update_children_call_memo(current_output, f['function'])
+                        self._update_children_call_memo(self._trace_children_at(f['depth']), f['function'])
                         function_call_related_info[f"{f['function']}::{f['address']}"] = related_info
             self.function_call_info_summary['function_call_related_info'] = function_call_related_info
             self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
@@ -1437,10 +1460,7 @@ class FunctionAnalyzer:
             for address in addresses:
                 related_info = self._retrieve_related_info(address, function_name)
                 if related_info:
-                    current_output = deepcopy(self.trace)
-                    for d in function_calls[0]['depth']:
-                        current_output = current_output[d]['children']
-                    self._update_children_call_memo(current_output, function_name)
+                    self._update_children_call_memo(self._trace_children_at(function_calls[0]['depth']), function_name)
                     address_related_info[address] = related_info
             if address_related_info:
                 self.function_call_info_summary['address_related_info'] = address_related_info

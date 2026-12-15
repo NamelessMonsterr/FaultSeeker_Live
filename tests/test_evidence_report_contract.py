@@ -165,12 +165,25 @@ def test_finite_confidence_inside_the_supported_range_is_accepted(confidence):
     assert a.potentially_vulnerable_functions[KEY]["confidence_score"] == [float(confidence)]
 
 
-@pytest.mark.parametrize("confidence", [math.inf, -math.inf, math.nan, "inf", "-inf", "nan", "Infinity", "1e999", 1.01, 2, 90, -0.2, 0, "0",
-                                        True, False, None, "high", [0.5], {"a": 1}])
+@pytest.mark.parametrize("confidence", [math.inf, -math.inf, math.nan, "inf", "-inf", "nan", "Infinity", "1e999", -0.2, True, False, None, "high", [0.5], {"a": 1}])
 def test_infinite_nonfinite_or_unsupported_confidence_is_rejected(confidence):
     reply = json.dumps({KEY: ["evidence", confidence]})              # json.dumps writes inf/nan as Infinity/NaN, which json.loads reads
     with pytest.raises(ModelResponseError, match="none had a usable"):
         verdict(reply)
+
+
+@pytest.mark.parametrize("confidence,stored", [(1.01, 0.0101), (2, 0.02), (90, 0.9), ("85", 0.85)])
+def test_a_score_above_one_is_read_as_a_percentage(confidence, stored):
+    """On a 0-1 scale there is no other reading for 85, and refusing it cost a candidate in run 919dde31b2624e1e."""
+    a = verdict({KEY: ["evidence", confidence]})
+    assert a.potentially_vulnerable_functions[KEY]["confidence_score"] == [pytest.approx(stored)]
+
+
+@pytest.mark.parametrize("confidence", [0, 0.0, "0"])
+def test_a_zero_score_is_a_finished_analysis_with_no_finding(confidence):
+    """Not a parse failure: the model examined the function and rated it no support."""
+    a = verdict({KEY: ["evidence", confidence]})
+    assert a.potentially_vulnerable_functions == {} and not a.__dict__.get('verdict_rejections')
 
 
 @pytest.mark.parametrize("evidence", [{}, {"foo": "bar"}, 5, True, [], [None, ""], "An error occurred.", "", "  ", ["", {}], {"confidence_score": 0.5}])
