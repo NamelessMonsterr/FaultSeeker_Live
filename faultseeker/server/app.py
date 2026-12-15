@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import keycheck, presets, results, settings
+from . import keepalive, keycheck, presets, results, settings
 from .auth import COOKIE_NAME, AccessControl
 from .runs import BusyError, RunManager
 from .security import ValidationError, resolve_rpc, text_field, validate_hash, validate_secret
@@ -42,8 +42,10 @@ async def lifespan(_: FastAPI):
         log.warning("Running publicly WITHOUT access protection: set FAULTSEEKER_ACCESS_CODE before sharing the URL.")
     access = build_access_control()
     manager = RunManager()
+    ping = keepalive.start()
     yield
     await manager.shutdown()
+    await keepalive.stop(ping)
 
 
 app = FastAPI(title="FaultSeeker++", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)

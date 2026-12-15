@@ -42,11 +42,11 @@ services:
       # Run behaviour. Not secrets, so they live here rather than in the dashboard: a blueprint sync
       # reconciles the service's environment and drops dashboard-only variables.
       # Analyse every candidate instead of letting the model narrow the list (see function_analyzer).
-      - key: FAULTSEKER_ANALYZE_ALL
+      - key: FAULTSEEKER_ANALYZE_ALL
         value: "1"
       # Eight hours: an analyze-all run on a large transaction needs hours, and the old one-hour
       # default stopped a run at function 18 of 23 (BSC run 9d9aa29dbb1e430d).
-      - key: FAULTSEKER_RUN_TIMEOUT
+      - key: FAULTSEEKER_RUN_TIMEOUT
         value: "28800"
       # mercury-3 documents a 1,000,000-token context; the app's fallback for an unknown model is 8,192.
       - key: FAULTSEEKER_CONTEXT_TOKENS_MERCURY

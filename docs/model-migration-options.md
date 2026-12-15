@@ -75,9 +75,9 @@ OpenAI-compatible endpoint drops in as a registry entry, with no code change.
    `base_url` (or `base_url_env`), and the key's `api_key_env`; a model with the exact id and a `limits`
    block carrying `context_tokens`, `max_output_tokens`, the documentation `source` URL and the `verified` date.
 2. Put the key in the Render environment under that `api_key_env`.
-3. Set `FAULTSEKER_DEFAULT_MODEL` (and the console's default) to the new registry id.
-4. Only if the documented limits need an override, set `FAULTSEKER_CONTEXT_TOKENS_<MODEL>` and
-   `FAULTSEKER_OUTPUT_RESERVE_TOKENS_<MODEL>`.
+3. Set `FAULTSEEKER_DEFAULT_MODEL` (and the console's default) to the new registry id.
+4. Only if the documented limits need an override, set `FAULTSEEKER_CONTEXT_TOKENS_<MODEL>` and
+   `FAULTSEEKER_OUTPUT_RESERVE_TOKENS_<MODEL>`.
 5. Prove it with a cold run from stage one on a transaction whose answer is already known (BSC
    PancakeBunny), and compare coverage and findings against the Mercury run.
 
