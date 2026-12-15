@@ -161,3 +161,53 @@ def test_api_explicit_completion_with_no_findings_completes(make_client):
     c, run_id, run = run_scenario(make_client, "ok")
     assert run["state"] == "completed", run
     assert c.get(f"/api/runs/{run_id}/result").status_code == 200
+
+
+# --------------------------------------------------------------- retry budget on a provider-caused stop
+
+def _bare_analyzer():
+    from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer
+    a = object.__new__(FunctionAnalyzer)
+    a.attempted_function_memo, a.examined_function_memo = [], []
+    a.failed_function_memo, a.unresolved_failures = {}, {}
+    a.task_tree, a.function_call_info_summary, a.current_task = {}, {}, {}
+    a.processing_result, a.understanding_result = {}, ""
+    a.potentially_vulnerable_functions, a.children_call_memo_single, a.children_call_memo = {}, {}, {}
+    a.repeated_patterns, a.verdict_rejections, a.reduction_log = [], {}, {}
+    a._record_evidence_gaps = lambda: None
+    return a
+
+
+def test_a_candidate_stopped_by_a_provider_failure_uses_its_second_attempt(monkeypatch):
+    """Run 2f381a8c89254ae7 lost d21220a7 and baa2abde to "the provider returned null content" with 1 attempt used out of
+    2. A null content is the transient the init path already retries, so it must consume the retry too."""
+    from faultseeker.function_analysis.function_analyzer import CandidateIncomplete
+    calls = []
+
+    def init():
+        calls.append(1)
+        raise CandidateIncomplete("stopped by a provider failure without an adequacy confirmation after 2 completed step(s); "
+                                  "last error ProviderFailure: the provider returned null content")
+
+    a = _bare_analyzer()
+    monkeypatch.setattr(a, "_function_analysis_init", init)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    detail = a._run_candidate(["foo@0x" + "1" * 40], "foo")
+    assert len(calls) == 2, "the second attempt was left unused"
+    assert "ProviderFailure" in detail
+    assert a.failed_function_memo["foo@0x" + "1" * 40] == 2
+
+
+def test_a_candidate_stopped_for_a_contract_reason_still_gets_one_attempt(monkeypatch):
+    """A non-provider incomplete is not retried: the model answered, it just never confirmed completion."""
+    from faultseeker.function_analysis.function_analyzer import CandidateIncomplete
+    calls = []
+
+    def init():
+        calls.append(1)
+        raise CandidateIncomplete("the task loop ended without an adequacy confirmation")
+
+    a = _bare_analyzer()
+    monkeypatch.setattr(a, "_function_analysis_init", init)
+    a._run_candidate(["foo@0x" + "1" * 40], "foo")
+    assert len(calls) == 1

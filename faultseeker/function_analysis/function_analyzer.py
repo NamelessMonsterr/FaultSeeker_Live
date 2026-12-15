@@ -1477,9 +1477,9 @@ class FunctionAnalyzer:
     def _run_candidate(self, identities, label):
         """Run a candidate with bounded real attempts and isolated per-attempt state.
 
-        Retry only explicitly retryable CandidateIncomplete failures. ProviderFailure
-        remains terminal. Failed attempts leave no partial findings or other mutable
-        candidate state behind. Attempt/history memos persist across attempts.
+        Retry an explicitly retryable CandidateIncomplete, and one whose detail says a provider failure stopped it (the
+        same transient the init path already retries). Failed attempts leave no partial findings or other mutable candidate
+        state behind. Attempt/history memos persist across attempts.
         A failure is recorded with a bounded, redacted detail and is NOT forgotten:
         run() fails Stage 2 if any attempted identity is still unresolved at the end.
         """
@@ -1516,9 +1516,12 @@ class FunctionAnalyzer:
             except Exception as exc:  # noqa: BLE001 - model/tool failures are per-candidate
                 last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
 
+                # A candidate stopped by a provider failure gets the same retry a failure at init gets: a null content or a
+                # 5xx inside the task loop is as transient as one before it, and run 2f381a8c89254ae7 lost two candidates
+                # (d21220a7, baa2abde) to exactly that with a retry left unused.
                 retryable = (
                     isinstance(exc, CandidateIncomplete)
-                    and exc.retryable
+                    and (exc.retryable or self._provider_caused(last_detail))
                 )
 
                 if retryable and attempt + 1 < self.MAX_CANDIDATE_ATTEMPTS:
