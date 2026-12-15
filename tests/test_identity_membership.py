@@ -179,6 +179,24 @@ def test_a_decorated_name_shared_by_two_candidates_stays_ambiguous():
     assert not a.potentially_vulnerable_functions
 
 
+def test_a_single_verdict_object_without_a_key_is_the_one_candidate_it_can_name():
+    """Run 00f2792380404e25, candidate 1: the model answered {"evidence": ..., "confidence_score": ...} instead of keying
+    the verdict by identity. With exactly one candidate in the analysis, that object can only be about that candidate."""
+    a = verdict({"function": "withdraw", "address": A1}, {"evidence": ENTRY[0], "confidence_score": ENTRY[1]})
+    assert list(a.potentially_vulnerable_functions) == ["withdraw_" + A1]
+
+
+def test_a_keyless_verdict_is_still_rejected_when_several_candidates_are_in_play():
+    """Two candidates means the object could be about either one, so it is refused rather than assigned."""
+    summary = {"function": "withdraw", "address": A1,
+               "address_related_info": {A2: {}}}
+    a = analyzer(summary, {})
+    a.function_call_info_summary = dict(summary)
+    a.organization_agent = Recorder(json.dumps({"evidence": ENTRY[0], "confidence_score": ENTRY[1]}))
+    with pytest.raises(ModelResponseError, match="none had a usable"):
+        a._update_potentially_vulnerable_function()
+
+
 # ----------------------------------------------------------------------------------------- boundary 2: ranked keys
 
 def raw(ranked, potential, **kw):

@@ -662,6 +662,12 @@ class FunctionAnalyzer:
                     allowed.append((identifier, False))
         return allowed
 
+    @staticmethod
+    def _is_one_verdict(value):
+        """True for a verdict object that names no function and carries the evidence and score directly."""
+        return isinstance(value, dict) and 'evidence' in value and any(
+            key in value for key in ('confidence_score', 'confidence', 'score'))
+
     def _note_rejection(self, reason):
         rejections = self.__dict__.setdefault('verdict_rejections', {})
         rejections[reason] = rejections.get(reason, 0) + 1
@@ -717,6 +723,12 @@ class FunctionAnalyzer:
             if result:
                 raise ModelResponseError("expected a JSON object of potentially vulnerable functions, got a non-empty list")
             result = {}
+        elif self._is_one_verdict(result):
+            # The model answered with a single verdict object instead of keying it by identity. When the analysis has exactly
+            # one candidate, the verdict is that candidate's, and saying so is not a guess: there is nothing else it can name.
+            context = self._candidate_context()
+            if len(context) == 1:
+                result = {context[0][0]: result}
         logging.info(f"Vulnerable function: {result}")
         accepted, ignored, seen, rejected = 0, 0, set(), []
         for raw_key in result:
