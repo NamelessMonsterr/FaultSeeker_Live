@@ -7,6 +7,26 @@ from typing import Optional, Dict, Any, Tuple
 from faultseeker.core.config import FaultSeekerConfig
 
 
+def _peak_rss_mb():
+    """Peak resident memory of this process in MB, from the kernel's own accounting.
+
+    Printed at every stage boundary: the platform's 512 MB ceiling has already killed a run, and
+    without a number per stage the only evidence left is an OOM event after the fact.
+    """
+    try:
+        with open('/proc/self/status') as handle:
+            for line in handle:
+                if line.startswith('VmHWM:'):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return -1.0
+
+
+def _stage_memory(label):
+    print(f"      [memory] {label}: peak RSS {_peak_rss_mb():.1f} MB", flush=True)
+
+
 class FaultSeekerPipeline:
 
     def __init__(self, config: FaultSeekerConfig):
@@ -112,6 +132,7 @@ class FaultSeekerPipeline:
             raise RuntimeError("Stage 1 (Forensics) failed to produce results")
 
         print(f"   ✓ Forensics analysis completed")
+        _stage_memory("after stage 1 (trace and sources collected)")
 
         print(f"\n🧩 [Stage 2] Task-Driven Function Analysis")
         print(f"   → Ranking suspicious functions...")
@@ -127,6 +148,7 @@ class FaultSeekerPipeline:
         ranking_result = self.function_ranker.rank(forensics_result, tx_analysis)
 
         print(f"   ✓ Ranking completed - {len(ranking_result.address_list)} addresses to analyze")
+        _stage_memory("after ranking")
         print(f"   → Analyzing vulnerable functions...")
 
         # Stage 2b: In-Depth Function Analysis (LLM-driven, uses ranking output)
@@ -136,6 +158,7 @@ class FaultSeekerPipeline:
             raise RuntimeError("Stage 2 (Function Analysis) failed to produce results")
 
         print(f"   ✓ Function analysis completed")
+        _stage_memory("after stage 2 (analysis)")
 
         # Build clean final output with only essential results
         result = {

@@ -909,16 +909,26 @@ class FunctionAnalyzer:
 
     @staticmethod
     def _merge_summary(target, source):
-        """Merge one children summary into another, copying so the merged memo never aliases the trace."""
+        """Merge one children summary into another without copying what is already immutable.
+
+        Entries are shared between summaries: nothing mutates a summary once it is built, and the
+        only reader copies what it hands out (_retrieve_chidlren_calls_memo_single). Copying every
+        entry at every merge is what pushed this phase past a gigabyte of resident memory on a
+        5168-node trace: the same node is merged once per ancestor, so the copies multiplied.
+        Only a key that appears on both sides allocates, and then it allocates a new dict and a new
+        params list rather than editing one that is already shared.
+        """
         for key, entry in source.items():
-            if key not in target:
-                target[key] = {'count': entry['count'], 'call_details': deepcopy(entry['call_details']),
-                               'params': list(entry['params'])}
-            else:
-                target[key]['count'] += entry['count']
-                for params in entry['params']:
-                    if params not in target[key]['params']:
-                        target[key]['params'].append(params)
+            current = target.get(key)
+            if current is None:
+                target[key] = entry
+                continue
+            params = list(current['params'])
+            for value in entry['params']:
+                if value not in params:
+                    params.append(value)
+            target[key] = {'count': current['count'] + entry['count'],
+                           'call_details': current['call_details'], 'params': params}
 
     def _children_summaries(self, function_name):
         """One bottom-up pass over the trace for one function name.
