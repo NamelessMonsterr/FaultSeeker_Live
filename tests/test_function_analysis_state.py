@@ -242,3 +242,17 @@ def test_children_context_does_not_leak_between_candidates():
     by_ident = dict(a.analyzed)
     assert by_ident[("foo", A)] == {"bar::0x1": 1}
     assert by_ident[("qux", B)] == {}, "qux has no children: it must not see foo's"
+
+
+def test_the_repeated_pattern_pass_runs_end_to_end_after_the_memo_rewrite():
+    """Run 48a1e5f113434648 died in this pass with AttributeError: the memo rewrite deleted a
+    helper the pass still called. The memo tests alone did not cover it because their traces have
+    no repeated patterns."""
+    child = {"function": "inner", "address": B, "call_type": "call", "type": "call", "params": "p", "children": []}
+    a = analyzer(inspected={f"outer_{A}": entry(depth=(0, 0))},
+                 patterns=[{"pattern": [{"function": "outer", "address": A, "depth": [0, 0]}], "repeats": 4}],
+                 trace=[{"children": [{"function": "outer", "address": A, "call_type": "call", "type": "call",
+                                       "params": "p", "children": [child]}]}])
+    a._review_function_calls()                       # must not raise
+    assert a.analyzed, "the repeated-pattern candidate still gets analyzed"
+    assert a.children_call_memo_single or a.children_call_memo, "the pass collected children context"

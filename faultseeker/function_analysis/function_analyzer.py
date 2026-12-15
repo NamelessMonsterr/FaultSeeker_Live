@@ -896,6 +896,17 @@ class FunctionAnalyzer:
                         self.children_call_memo_single[key]['params'].append(i['params'])
                 self._update_children_call_memo(i['children'])
 
+    def _trace_children_at(self, depth):
+        """The child list under a call path, read straight from the live trace.
+
+        Used by the per-candidate passes (repeated patterns, created-contract parameters) that
+        collect a node's children once. The trace is only ever read, so there is no copy to take.
+        """
+        node = self.trace
+        for index in depth:
+            node = node[index]['children']
+        return node
+
     def _record_child(self, summary, node):
         """Record one call node in a children summary, exactly as _update_children_call_memo does."""
         key = f"{node['function']}::{node['address']}"
