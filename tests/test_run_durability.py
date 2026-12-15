@@ -71,3 +71,36 @@ def test_a_restart_marks_the_run_interrupted_with_the_stage_it_reached(tmp_path,
     assert on_disk["error"]["code"] == "interrupted"
     assert [s["id"] for s in on_disk["stages"] if s["status"] != "pending"] == reached
     assert second.history(5)[0]["id"] == run.id
+
+
+def test_the_record_is_pushed_off_box_when_the_run_finishes(manager, monkeypatch):
+    """A record that dies with the container is the failure this exists to prevent."""
+    import asyncio
+    pushed = []
+    monkeypatch.setenv("FAULTSEEKER_HISTORY_TOKEN", "test-token")
+    monkeypatch.setattr(runs_module.history, "push", lambda document, run_id: pushed.append((run_id, document)) or True)
+    run = new_run(manager)
+
+    async def scenario():
+        manager._finish(run, timed_out=False)
+        for _ in range(20):
+            if pushed:
+                break
+            await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    assert [run_id for run_id, _ in pushed] == [run.id]
+    document = pushed[0][1]
+    assert document["id"] == run.id and "stages" in document and "memory" in document
+
+
+def test_a_long_run_flushes_off_box_at_most_once_per_interval(manager, monkeypatch):
+    spawned = []
+    monkeypatch.setenv("FAULTSEEKER_HISTORY_TOKEN", "test-token")
+    monkeypatch.setattr(manager, "_spawn_history_push", lambda run: spawned.append(run.id))
+    run = new_run(manager)
+    run.last_history_push_at = 0
+    manager._handle_line(run, "   ✓ Ranking completed - 50 addresses to analyze\n")
+    manager._handle_line(run, "      [memory] after ranking: peak RSS 120.0 MB\n")
+    manager._handle_line(run, "      [memory] after stage 2 (analysis): peak RSS 300.0 MB\n")
+    assert spawned == [run.id], "one flush per interval, never per line"

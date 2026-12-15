@@ -28,6 +28,8 @@ MAX_CONCURRENT_RUNS = 1   # fixed: the pipeline writes to shared relative folder
 RUN_TIMEOUT_SECONDS = int(os.environ.get("FAULTSEEKER_RUN_TIMEOUT", "3600"))
 # How often a running run writes its state to disk. A killed process must still leave the stage it died in.
 RUN_PERSIST_SECONDS = float(os.environ.get("FAULTSEEKER_RUN_PERSIST_SECONDS", "5"))
+# How often a long run flushes its record to the private history repository (off-box, survives restarts).
+HISTORY_FLUSH_SECONDS = float(os.environ.get("FAULTSEEKER_HISTORY_FLUSH_SECONDS", "300"))
 # Startup visibility: the effective run settings, with names only (never values of secrets). A run that is stopped by
 # the timeout should be explainable from the log alone.
 print(f"[settings] run timeout={RUN_TIMEOUT_SECONDS}s "

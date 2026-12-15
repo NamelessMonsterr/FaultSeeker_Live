@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from faultseeker import chains
-from . import progress, results, settings
+from . import history, progress, results, settings
 from .security import RUN_ID_RE, Redactor
 from .worker import MARKER
 
@@ -86,6 +86,7 @@ class Run:
         # durable progress: a run must leave a readable record even if the process is killed
         self.memory = ""
         self.last_persist_at = 0.0
+        self.last_history_push_at = 0.0
 
     # -- serialisation -----------------------------------------------------------------------------
     def meta(self) -> dict:
@@ -109,6 +110,7 @@ class RunManager:
         self.runs: Dict[str, Run] = {}
         self.active: Dict[str, Run] = {}
         self._tasks: set = set()          # supervisor tasks, retained so shutdown() can await them
+        self._history_tasks: set = set()  # in-flight off-box record pushes
         settings.RUNS_DIR.mkdir(parents=True, exist_ok=True)
         self._mark_interrupted()
 
@@ -431,6 +433,12 @@ class RunManager:
             if run.model_errors == 1:
                 self._event(run, "A model request failed", "warn")
         now = time.time()
+        if (history.enabled() and now - run.last_history_push_at >= settings.HISTORY_FLUSH_SECONDS
+                and run.id not in self._history_tasks):
+            # A long run flushes its record off the box now and then: a container restart must not
+            # lose the last hour. Never per line, and never awaited.
+            run.last_history_push_at = now
+            self._spawn_history_push(run)
         if now - run.last_persist_at >= settings.RUN_PERSIST_SECONDS:
             # Cheap and atomic, every few seconds: an out-of-memory kill leaves the stage it died in on disk.
             run.last_persist_at = now
@@ -499,6 +507,25 @@ class RunManager:
         except Exception:    # noqa: BLE001 - best effort; the process is already dead
             pass
 
+    def _spawn_history_push(self, run: Run):
+        """Push the run's record to the private history repository, without blocking the run."""
+        if not history.enabled():
+            return
+
+        async def push():
+            self._history_tasks.add(run.id)
+            try:
+                await asyncio.to_thread(history.push, history.document(run), run.id)
+            except Exception as exc:                      # noqa: BLE001 - best effort only
+                log.warning("history push failed for run %s: %s", run.id, exc)
+            finally:
+                self._history_tasks.discard(run.id)
+
+        try:
+            asyncio.get_running_loop().create_task(push())
+        except RuntimeError:
+            self._history_tasks.discard(run.id)
+
     def _finish(self, run: Run, timed_out: bool):
         """Always ends with a terminal state and releases admission, whatever goes wrong while finalizing."""
         run.finished_at = time.time()
@@ -509,6 +536,7 @@ class RunManager:
         finally:
             self.active.pop(run.id, None)
             self._persist(run)
+            self._spawn_history_push(run)          # the record that outlives this container
 
     def _decide(self, run: Run, timed_out: bool):
         rc = run.proc.returncode if run.proc else None

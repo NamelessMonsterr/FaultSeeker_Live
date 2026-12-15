@@ -1,0 +1,90 @@
+"""Off-box run records: one JSON file per run in a private GitHub repository.
+
+The instance has no persistent disk, so a container restart takes data/runs with it. A record
+that matters has to leave the box. This module is deliberately small and best-effort: a failed
+push is logged and never touches the run.
+
+Environment:
+  FAULTSEEKER_HISTORY_TOKEN  a token with contents:write on the repository (required to push)
+  FAULTSEKER..._REPO         "owner/name"; defaults to the private run-history repository
+  FAULTSEEKER_HISTORY_FLUSH_SECONDS  how often a long run flushes (default 300)
+"""
+import base64
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
+
+log = logging.getLogger(__name__)
+
+DEFAULT_REPO = "NamelessMonsterr/faultseeker-run-history"
+API = "https://api.github.com"
+
+
+def enabled() -> bool:
+    return bool(os.environ.get("FAULTSEEKER_HISTORY_TOKEN", "").strip())
+
+
+def repo() -> str:
+    return os.environ.get("FAULTSEEKER_HISTORY_REPO", DEFAULT_REPO).strip() or DEFAULT_REPO
+
+
+def record_path(run_id: str) -> str:
+    return f"runs/{run_id}.json"
+
+
+def _request(url: str, token: str, method: str, payload: dict = None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json", "User-Agent": "faultseeker-console"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read().decode("utf-8") or "{}")
+
+
+def _current_sha(path: str, token: str) -> str:
+    try:
+        body = _request(f"{API}/repos/{repo()}/contents/{path}", token, "GET")
+        return body.get("sha", "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return ""
+        raise
+
+
+def push(document: dict, run_id: str) -> bool:
+    """Write one run record to the repository, replacing the previous version of that run."""
+    token = os.environ.get("FAULTSEEKER_HISTORY_TOKEN", "").strip()
+    if not token:
+        return False
+    path = record_path(run_id)
+    body = {
+        "message": f"run {run_id}: {document.get('state', 'unknown')} at {document.get('current_stage', '')}".strip(),
+        "content": base64.b64encode(json.dumps(document, indent=1).encode("utf-8")).decode("ascii"),
+    }
+    sha = _current_sha(path, token)
+    if sha:
+        body["sha"] = sha
+    try:
+        _request(f"{API}/repos/{repo()}/contents/{path}", token, "PUT", body)
+        return True
+    except Exception as exc:                                  # noqa: BLE001 - never let history break a run
+        log.warning("could not push the record of run %s: %s", run_id, exc)
+        return False
+
+
+def document(run) -> dict:
+    """The record: what the run is, where it got to, and what it was holding when it got there."""
+    meta = run.meta()
+    stages = meta.get("stages") or []
+    reached = [s for s in stages if s.get("status") != "pending"]
+    return {
+        "id": meta.get("id"), "txn_hash": meta.get("txn_hash"), "chain": meta.get("chain"),
+        "model": meta.get("model"), "provider": meta.get("provider"), "state": meta.get("state"),
+        "created_at": meta.get("created_at"), "finished_at": meta.get("finished_at"),
+        "last_activity_at": meta.get("last_activity_at"), "error": meta.get("error"),
+        "memory": meta.get("memory"), "current": meta.get("current"), "stages": stages,
+        "current_stage": reached[-1].get("label") if reached else "",
+        "events": (run.events or [])[-200:],
+    }
