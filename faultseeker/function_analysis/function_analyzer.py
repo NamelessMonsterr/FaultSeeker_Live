@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import re
 import networkx as nx
@@ -705,6 +706,31 @@ class FunctionAnalyzer:
         return normalize_confidence(value)
 
     @staticmethod
+    def _verdict_confidence(value):
+        """('ok', score) for a usable 0-1 score, ('none', 0.0) when the model rated the function zero support, or None when
+        the value is not a score at all.
+
+        A number above 1 up to 100 is read as a percentage: on a 0-1 scale there is no other reading for 85, and refusing it
+        cost run 919dde31b2624e1e a candidate (0dfe1681 at 0xf3bc6fc0) after both attempts. Zero is not a parse failure: it
+        is the model saying the function is not vulnerable, which is a finished analysis, not a broken one."""
+        score = normalize_confidence(value)
+        if score is not None:
+            return 'ok', score
+        if isinstance(value, bool) or value is None or not isinstance(value, (int, float, str)):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(number):
+            return None
+        if number == 0:
+            return 'none', 0.0
+        if 1 < number <= 100:
+            return 'ok', number / 100
+        return None
+
+    @staticmethod
     def _adequacy_verdict(reply):
         """True ONLY for an explicit completion response: exactly Yes (any case, optional final . or !) or a JSON object
         {"adequate": true}. Everything else, including text that merely contains 'yes', is not completion."""
@@ -787,10 +813,20 @@ class FunctionAnalyzer:
                     self._note_rejection("unsupported value shape")
                     raise TypeError("unsupported evidence value shape")
                 texts, _ = normalize_evidence(evidence)
-                confidence_score = self._confidence(confidence_score)
-                if not texts or confidence_score is None:
-                    self._note_rejection("unusable evidence or confidence")
-                    raise ValueError("evidence or confidence score is missing or unsupported")
+                verdict = self._verdict_confidence(confidence_score)
+                if not texts:
+                    self._note_rejection("evidence is empty")
+                    raise ValueError(f"evidence for this function is empty (confidence {str(confidence_score)[:20]!r})")
+                if verdict is None:
+                    self._note_rejection("confidence is not a score")
+                    raise ValueError(f"confidence {str(confidence_score)[:20]!r} is not a 0-1 score or a percentage")
+                if verdict[0] == 'none':
+                    # The model examined this function and rated it no support: that is a finished analysis with no finding,
+                    # not a verdict that could not be read.
+                    seen.add(key)
+                    accepted += 1
+                    continue
+                confidence_score = verdict[1]
 
                 seen.add(key)
                 if key not in self.potentially_vulnerable_functions:
@@ -1477,9 +1513,9 @@ class FunctionAnalyzer:
     def _run_candidate(self, identities, label):
         """Run a candidate with bounded real attempts and isolated per-attempt state.
 
-        Retry an explicitly retryable CandidateIncomplete, and one whose detail says a provider failure stopped it (the
-        same transient the init path already retries). Failed attempts leave no partial findings or other mutable candidate
-        state behind. Attempt/history memos persist across attempts.
+        Retry only explicitly retryable CandidateIncomplete failures. ProviderFailure
+        remains terminal. Failed attempts leave no partial findings or other mutable
+        candidate state behind. Attempt/history memos persist across attempts.
         A failure is recorded with a bounded, redacted detail and is NOT forgotten:
         run() fails Stage 2 if any attempted identity is still unresolved at the end.
         """
@@ -1516,12 +1552,9 @@ class FunctionAnalyzer:
             except Exception as exc:  # noqa: BLE001 - model/tool failures are per-candidate
                 last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
 
-                # A candidate stopped by a provider failure gets the same retry a failure at init gets: a null content or a
-                # 5xx inside the task loop is as transient as one before it, and run 2f381a8c89254ae7 lost two candidates
-                # (d21220a7, baa2abde) to exactly that with a retry left unused.
                 retryable = (
                     isinstance(exc, CandidateIncomplete)
-                    and (exc.retryable or self._provider_caused(last_detail))
+                    and exc.retryable
                 )
 
                 if retryable and attempt + 1 < self.MAX_CANDIDATE_ATTEMPTS:

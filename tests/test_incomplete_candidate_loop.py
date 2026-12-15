@@ -163,7 +163,7 @@ def test_api_explicit_completion_with_no_findings_completes(make_client):
     assert c.get(f"/api/runs/{run_id}/result").status_code == 200
 
 
-# --------------------------------------------------------------- retry budget on a provider-caused stop
+# --------------------------------------------------------------- retry budget and provider outages
 
 def _bare_analyzer():
     from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer
@@ -178,9 +178,10 @@ def _bare_analyzer():
     return a
 
 
-def test_a_candidate_stopped_by_a_provider_failure_uses_its_second_attempt(monkeypatch):
-    """Run 2f381a8c89254ae7 lost d21220a7 and baa2abde to "the provider returned null content" with 1 attempt used out of
-    2. A null content is the transient the init path already retries, so it must consume the retry too."""
+def test_a_candidate_stopped_by_a_provider_failure_is_not_retried(monkeypatch):
+    """A provider outage is global: retrying a whole candidate into the same outage burns its budget and can cascade across
+    the run, so it stops the candidate once and the report names it. Pinned here because run 2f381a8c89254ae7 lost two
+    candidates to a null content and the temptation was to spend the second attempt."""
     from faultseeker.function_analysis.function_analyzer import CandidateIncomplete
     calls = []
 
@@ -191,23 +192,22 @@ def test_a_candidate_stopped_by_a_provider_failure_uses_its_second_attempt(monke
 
     a = _bare_analyzer()
     monkeypatch.setattr(a, "_function_analysis_init", init)
-    monkeypatch.setattr("time.sleep", lambda _s: None)
     detail = a._run_candidate(["foo@0x" + "1" * 40], "foo")
-    assert len(calls) == 2, "the second attempt was left unused"
+    assert len(calls) == 1
     assert "ProviderFailure" in detail
-    assert a.failed_function_memo["foo@0x" + "1" * 40] == 2
+    assert a._provider_caused(detail)
 
 
-def test_a_candidate_stopped_for_a_contract_reason_still_gets_one_attempt(monkeypatch):
-    """A non-provider incomplete is not retried: the model answered, it just never confirmed completion."""
+def test_a_retryable_incomplete_uses_both_attempts(monkeypatch):
     from faultseeker.function_analysis.function_analyzer import CandidateIncomplete
     calls = []
 
     def init():
         calls.append(1)
-        raise CandidateIncomplete("the task loop ended without an adequacy confirmation")
+        raise CandidateIncomplete("the verdict could not be read", retryable=True)
 
     a = _bare_analyzer()
     monkeypatch.setattr(a, "_function_analysis_init", init)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
     a._run_candidate(["foo@0x" + "1" * 40], "foo")
-    assert len(calls) == 1
+    assert len(calls) == 2

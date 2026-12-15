@@ -214,6 +214,26 @@ def test_a_keyless_verdict_is_still_rejected_when_several_candidates_are_in_play
         a._update_potentially_vulnerable_function()
 
 
+def test_a_percentage_confidence_is_read_as_a_score():
+    """Run 919dde31b2624e1e lost 0dfe1681 at 0xf3bc6fc0 on "evidence or confidence score is missing or unsupported".
+    85 on a 0-1 scale has one reading, and refusing it costs the candidate."""
+    a = verdict({"function": "withdraw", "address": A1}, {"withdraw_" + A1: ["Observed: withdraw sends funds before the balance update", 85]})
+    assert a.potentially_vulnerable_functions["withdraw_" + A1]["confidence_score"] == [0.85]
+
+
+def test_a_zero_confidence_is_a_finished_analysis_with_no_finding():
+    """Zero support is the model saying the function is not vulnerable. That is a completed verdict, not an unreadable one,
+    and it must not fail the candidate."""
+    a = verdict({"function": "withdraw", "address": A1}, {"withdraw_" + A1: [ENTRY[0], 0]})
+    assert a.potentially_vulnerable_functions == {}
+
+
+def test_an_unreadable_confidence_names_the_value_it_could_not_use():
+    a = analyzer({"function": "withdraw", "address": A1}, {"withdraw_" + A1: [ENTRY[0], "high"]})
+    with pytest.raises(ModelResponseError, match="not a 0-1 score or a percentage"):
+        a._update_potentially_vulnerable_function()
+
+
 # ----------------------------------------------------------------------------------------- boundary 2: ranked keys
 
 def raw(ranked, potential, **kw):
