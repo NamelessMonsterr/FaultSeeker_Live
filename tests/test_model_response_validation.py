@@ -354,6 +354,23 @@ def test_update_potentially_vulnerable_function_rejects_text_and_accepts_an_empt
             a._update_potentially_vulnerable_function()
 
 
+def test_a_verdict_that_labels_its_score_confidence_is_accepted(monkeypatch):
+    """Run 79a2c382c7cb4a8c: three candidates failed with "the verdict named 1 function(s) but none had a usable
+    <function>_<address> key, evidence and confidence score". A model that labels the score `confidence` (or `score`)
+    means the same thing as `confidence_score`, and rejecting it costs a whole candidate."""
+    a = make_analyzer(monkeypatch, "{}")
+    a.vulnerability_prompts = SimpleNamespace(update_potentially_vulnerable_function="p")
+    a.cheatsheet, a.processing_result, a.current_task, a.potentially_vulnerable_functions = "", "", {}, {}
+    a.function_call_info_summary = {"function": "foo", "address": "0x" + "a" * 40}
+    key = "foo_0x" + "a" * 40
+    for reply in ('{"' + key + '": {"evidence": "unchecked transfer", "confidence": 0.8}}',
+                  '{"' + key + '": {"evidence": ["unchecked transfer"], "score": 0.8}}'):
+        a.potentially_vulnerable_functions = {}
+        a.organization_agent = ScriptAgent(reply)
+        a._update_potentially_vulnerable_function()
+        assert key in a.potentially_vulnerable_functions, reply
+
+
 # ------------------------------------------------------------------------------------------ real candidate / pipeline path
 
 def pipeline(tmp_path, monkeypatch, scenario):

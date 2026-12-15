@@ -156,6 +156,29 @@ def test_an_unknown_key_in_the_trace_memo_but_not_shown_to_the_model_is_not_acce
         verdict(WITHDRAW, {f"helper_{A3}": ENTRY}, memo)
 
 
+def test_a_candidate_whose_name_carries_a_call_value_is_keyable_both_ways():
+    """Run 79a2c382c7cb4a8c failed a candidate called `receive{value: 2312…}`: the prompt gave that identifier, the model
+    echoed it, and the parser rejected it as malformed because of the space inside the braces. The exact echo must resolve,
+    and so must the same function named without its decoration."""
+    summary = {"function": "receive{value: 2312661027546687013935172}", "address": A1}
+    for key in ("receive{value: 2312661027546687013935172}_" + A1, "receive_" + A1):
+        a = verdict(summary, {key: ENTRY})
+        assert list(a.potentially_vulnerable_functions) == ["receive{value: 2312661027546687013935172}_" + A1], key
+
+
+def test_a_decorated_name_shared_by_two_candidates_stays_ambiguous():
+    """Dropping the decoration must not guess: two value-variant calls at one address are two candidates, and a key that
+    names only the bare function names both."""
+    a = analyzer({"function": "receive{value: 1}", "address": A1}, {})
+    a.function_call_info_summary = {"function": "receive{value: 1}", "address": A1,
+                                    "high_appreance_count_children_calls": {"receive{value: 2}::" + A1: 3}}
+    a.tx_analysis = {"function_call_loc_memo": {"receive{value: 2}::" + A1: {}}}
+    a.organization_agent = Recorder(json.dumps({"receive_" + A1: ENTRY}))
+    with pytest.raises(ModelResponseError, match="none had a usable"):
+        a._update_potentially_vulnerable_function()
+    assert not a.potentially_vulnerable_functions
+
+
 # ----------------------------------------------------------------------------------------- boundary 2: ranked keys
 
 def raw(ranked, potential, **kw):

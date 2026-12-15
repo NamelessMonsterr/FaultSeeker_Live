@@ -718,7 +718,7 @@ class FunctionAnalyzer:
                 raise ModelResponseError("expected a JSON object of potentially vulnerable functions, got a non-empty list")
             result = {}
         logging.info(f"Vulnerable function: {result}")
-        accepted, ignored, seen = 0, 0, set()
+        accepted, ignored, seen, rejected = 0, 0, set(), []
         for raw_key in result:
             try:
                 value = result[raw_key]
@@ -736,10 +736,12 @@ class FunctionAnalyzer:
                         raise ValueError("expected evidence and a confidence score")
                     evidence, confidence_score = value[0], value[1]      # extra elements (e.g. a labelled hypothesis) are ignored
                 elif isinstance(value, dict):
-                    if 'evidence' not in value or 'confidence_score' not in value:
+                    # A model may label the score 'confidence', 'score' or 'confidence_score'; the meaning is the same.
+                    score = next((value[k] for k in ('confidence_score', 'confidence', 'score') if k in value), None)
+                    if 'evidence' not in value or score is None:
                         self._note_rejection("evidence or confidence missing")
                         raise KeyError("evidence/confidence_score")
-                    evidence, confidence_score = value['evidence'], value['confidence_score']
+                    evidence, confidence_score = value['evidence'], score
                 else:
                     self._note_rejection("unsupported value shape")
                     raise TypeError("unsupported evidence value shape")
@@ -760,13 +762,18 @@ class FunctionAnalyzer:
                     self.potentially_vulnerable_functions[key]['confidence_score'].append(confidence_score)
                     self.potentially_vulnerable_functions[key]['evidence'].extend(texts)
                 accepted += 1
-            except Exception:
+            except Exception as exc:
                 ignored += 1
+                # Say why, in the log and in the failure itself: a rejected verdict entry is the difference between
+                # "nothing found" and "nothing usable", and the next run must not need a console to tell them apart.
+                rejected.append(f"{str(raw_key)[:60]!r}: {str(exc)[:80]}")
+                print(f"         verdict entry {rejected[-1]} rejected", flush=True)
         if result and not accepted:
             # The model named function(s) but nothing was usable. That must not read as "analyzed and clean": fail the step
             # (the candidate loop retries it, and an unrecovered candidate fails Stage 2 as before).
+            detail = "; ".join(rejected)[:400]
             raise ModelResponseError(f"the verdict named {ignored} function(s) but none had a usable <function>_<address> key, "
-                                     "evidence and confidence score")
+                                     f"evidence and confidence score (rejected {detail})")
         if ignored:
             print(f"         {ignored} verdict entr{'y' if ignored == 1 else 'ies'} without a usable key, evidence or confidence ignored")
 

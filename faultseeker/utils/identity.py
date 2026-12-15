@@ -9,6 +9,9 @@ import re
 from typing import Iterable, Optional, Tuple
 
 _TAIL = re.compile(r'(?:@|::|_)(0x[0-9a-fA-F]+)(?:(?:…|\.\.\.)([0-9a-fA-F]+))?$')
+# A call-value decoration on the function part: `receive{value: 2312}`. The trace names a value-transferring call that way,
+# so it reaches the candidate identifier, the prompt and the model's answer unchanged.
+_DECORATION = re.compile(r'\s*\{[^{}]*\}')
 
 
 class IdentityError(ValueError):
@@ -29,9 +32,15 @@ def parse_identity(key: str) -> Optional[Tuple[str, str, str]]:
     name = text[:m.start()].strip()
     if '.' in name:
         name = name.rsplit('.', 1)[1]
-    if not name or any(c.isspace() for c in name):
+    # Whitespace is only allowed inside a `{...}` decoration, and the name is returned exactly as typed.
+    if not name or any(c.isspace() for c in _DECORATION.sub('', name).strip()):
         return None
     return name, m.group(1), m.group(2) or ''
+
+
+def _base_name(name: str) -> str:
+    """The function name without its call-value decoration: `receive{value: 1}` -> `receive`."""
+    return _DECORATION.sub('', name).strip()
 
 
 def resolve_identity(key, identifiers: Iterable[str]) -> str:
@@ -46,15 +55,22 @@ def resolve_identity(key, identifiers: Iterable[str]) -> str:
     complete = len(digits) == 42 and not suffix
     if not complete and len(digits) - 2 + len(suffix) < 6:
         raise IdentityError('too_short')
-    hits = []
-    for identifier in identifiers:
-        cand_name, _, cand_addr = identifier.rpartition('_')
-        cand_addr = cand_addr.lower()
-        if cand_name != name:
-            continue
-        if (cand_addr == digits_l) if complete else (cand_addr.startswith(digits_l) and cand_addr.endswith(suffix_l)):
-            hits.append(identifier)
-    hits = list(dict.fromkeys(hits))
-    if len(hits) == 1:
-        return hits[0]
-    raise IdentityError('ambiguous', len(hits)) if hits else IdentityError('unknown')
+    identifiers = list(identifiers)
+    # Exact spelling first, so a name that matches character for character is never second-guessed. Only when nothing
+    # matches exactly is the decoration dropped on both sides, which is what lets a model that keys `receive_0x…` name
+    # the candidate the prompt called `receive{value: …}_0x…`. Uniqueness is required in both passes.
+    for by_base_name in (False, True):
+        hits = []
+        for identifier in identifiers:
+            cand_name, _, cand_addr = identifier.rpartition('_')
+            cand_addr = cand_addr.lower()
+            if (_base_name(cand_name) != _base_name(name)) if by_base_name else (cand_name != name):
+                continue
+            if (cand_addr == digits_l) if complete else (cand_addr.startswith(digits_l) and cand_addr.endswith(suffix_l)):
+                hits.append(identifier)
+        hits = list(dict.fromkeys(hits))
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise IdentityError('ambiguous', len(hits))
+    raise IdentityError('unknown')
