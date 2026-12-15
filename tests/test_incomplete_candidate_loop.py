@@ -95,13 +95,19 @@ def test_a_completed_retry_clears_the_unresolved_failure(tmp_path, monkeypatch):
     assert a.failed_function_memo == {ID_FOO: 1} and ID_FOO in a.examined_function_memo
 
 
-def test_mixed_complete_and_incomplete_candidates_fail_the_stage_naming_only_the_incomplete_one(tmp_path, monkeypatch):
+def test_mixed_complete_and_incomplete_candidates_finish_naming_only_the_incomplete_one(tmp_path, monkeypatch):
+    """One candidate completed and one could not be analyzed: the run finishes, and the incomplete one is named with its
+    reason in the coverage the report shows. The complete one is never named as a gap."""
     p, state = pipeline(tmp_path, monkeypatch, "mixedcap")
-    with pytest.raises(RuntimeError) as err:
-        analyze(p)
-    assert ID_BAR in str(err.value) and ID_FOO not in str(err.value)
-    assert ID_FOO in p.function_analyzer.examined_function_memo
-    assert ID_BAR not in p.function_analyzer.examined_function_memo
+    result = analyze(p)
+    a = p.function_analyzer
+    assert ID_FOO in a.examined_function_memo and ID_BAR not in a.examined_function_memo
+    assert list(a.named_gaps) == [ID_BAR]
+    coverage = result["coverage"]
+    assert coverage["limited"] is True and coverage["failed"] == [ID_BAR]
+    rows = {r["function"] + "@" + r["address"]: r for r in result["function_results"]}
+    assert rows[ID_BAR.replace("@", "@")]["execution"] == "failed"
+    assert rows[ID_BAR]["failure"] or rows[ID_BAR]["reason"]
 
 
 def test_explicit_completion_with_zero_findings_succeeds(tmp_path, monkeypatch):

@@ -336,11 +336,25 @@ def test_one_provider_skipped_candidate_does_not_fail_the_stage():
     assert list(a.provider_skipped) == list(a.unresolved_failures)
 
 
-def test_a_contract_failure_still_fails_the_stage():
+def test_a_contract_failure_names_the_candidate_and_lets_the_run_finish():
+    """The bar is no silent gaps, not zero gaps. A candidate the parser could not read is named with its reason and the run
+    completes; the coverage block marks it limited, so nothing about it reads as a clean result."""
+    from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer
+    a = object.__new__(FunctionAnalyzer)
+    a.unresolved_failures = {"foo@0x" + "aa" * 20: "ModelResponseError: the verdict named 1 function(s) but none had a usable key"}
+    a.examined_function_memo = ["bar@0x" + "bb" * 20]
+    a.attempted_function_memo = ["bar@0x" + "bb" * 20, "foo@0x" + "aa" * 20]
+    a._raise_if_unresolved_failures()                      # does not raise
+    assert list(a.named_gaps) == ["foo@0x" + "aa" * 20]
+    assert "none had a usable key" in a.named_gaps["foo@0x" + "aa" * 20]
+
+
+def test_a_total_outage_still_fails_the_stage():
+    """Nothing analyzed means there is no report to qualify, so that one still fails."""
     from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer, FunctionAnalysisIncomplete
     a = object.__new__(FunctionAnalyzer)
     a.unresolved_failures = {"foo@0x" + "aa" * 20: "ValueError: the key is not <function>_<address>"}
-    a.examined_function_memo = ["bar@0x" + "bb" * 20]
-    a.attempted_function_memo = ["bar@0x" + "bb" * 20, "foo@0x" + "aa" * 20]
+    a.examined_function_memo = []
+    a.attempted_function_memo = ["foo@0x" + "aa" * 20]
     with pytest.raises(FunctionAnalysisIncomplete):
         a._raise_if_unresolved_failures()

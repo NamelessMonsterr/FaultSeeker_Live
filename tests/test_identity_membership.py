@@ -234,6 +234,37 @@ def test_an_unreadable_confidence_names_the_value_it_could_not_use():
         a._update_potentially_vulnerable_function()
 
 
+def test_a_name_is_matched_to_a_selector_keyed_candidate_only_when_a_source_proves_it(monkeypatch):
+    """Run b1f6ffe0762e41b2: the model named `swap` at an address whose candidates are keyed by 4-byte selectors because no
+    source was available. The public signature database proves which selector that name belongs to, so the match is real."""
+    from faultseeker.data_collection import signature_lookup
+    from faultseeker.function_analysis import function_analyzer as fa
+    monkeypatch.setattr(signature_lookup, "selector_for_name", lambda chain_id, address, name: "0x0dfe1681")
+    monkeypatch.setattr(signature_lookup, "names_for_selector", lambda sel: {"swap"} if sel == "0x0dfe1681" else set())
+    monkeypatch.setattr(fa.FunctionAnalyzer, "_chain_id", lambda self: 56, raising=False)
+    a = analyzer({"function": "0dfe1681", "address": A1}, {})
+    monkeypatch.setattr(a, "_selector_of_name", lambda name, address: None)
+    summary = {"function": "0dfe1681", "address": A1}
+    a.function_call_info_summary = summary
+    a.organization_agent = Recorder(json.dumps({"swap_" + A1: ENTRY}))
+    a._update_potentially_vulnerable_function()
+    assert list(a.potentially_vulnerable_functions) == ["0dfe1681_" + A1]
+
+
+def test_an_unproven_name_stays_a_named_gap(monkeypatch):
+    """No source, no signature database answer: the name is not matched, and the candidate is named rather than guessed."""
+    from faultseeker.data_collection import signature_lookup
+    from faultseeker.function_analysis import function_analyzer as fa
+    monkeypatch.setattr(signature_lookup, "selector_for_name", lambda chain_id, address, name: None)
+    monkeypatch.setattr(signature_lookup, "names_for_selector", lambda sel: set())
+    monkeypatch.setattr(fa.FunctionAnalyzer, "_chain_id", lambda self: 56, raising=False)
+    a = analyzer({"function": "0dfe1681", "address": A1}, {})
+    monkeypatch.setattr(a, "_selector_of_name", lambda name, address: None)
+    a.organization_agent = Recorder(json.dumps({"swap_" + A1: ENTRY}))
+    with pytest.raises(ModelResponseError, match="none had a usable"):
+        a._update_potentially_vulnerable_function()
+
+
 # ----------------------------------------------------------------------------------------- boundary 2: ranked keys
 
 def raw(ranked, potential, **kw):

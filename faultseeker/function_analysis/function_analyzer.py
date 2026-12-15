@@ -6,6 +6,7 @@ import re
 import networkx as nx
 from copy import deepcopy
 import time
+from faultseeker.data_collection import signature_lookup
 from faultseeker.data_collection.contract_downloader import ContractDownloader
 from faultseeker.function_analysis.function_ranker import RankingResult
 from faultseeker.prompts.function_analysis import (
@@ -628,7 +629,26 @@ class FunctionAnalyzer:
             candidate = aliases.get((selector, address))
             if candidate and str(candidate).rpartition('_')[0] != name:
                 return candidate
-        return None
+        # No downloaded source proves the name here, so ask the sources that can: the contract's own ABI, then the public
+        # signature database. Only a proof is accepted, and only when it names exactly one candidate at this address.
+        at_address = [(sel, cand) for (sel, a), cand in aliases.items() if a == address]
+        if not at_address:
+            return None
+        proven = signature_lookup.selector_for_name(self._chain_id(), address, name)
+        if proven:
+            candidate = aliases.get((str(proven).lower().replace('0x', '', 1), address))
+            if candidate and str(candidate).rpartition('_')[0] != name:
+                return candidate
+        named = [cand for sel, cand in at_address
+                 if name in signature_lookup.names_for_selector(sel if sel.startswith('0x') else '0x' + sel)]
+        return named[0] if len(named) == 1 else None
+
+    def _chain_id(self):
+        """The numeric chain id of the transaction under analysis, or None when it is not known."""
+        from faultseeker import chains
+        result = getattr(self, 'analysis_result', None)
+        known = chains.get(getattr(result, 'chain', '') or '')
+        return known.get('chain_id') if known else None
 
     def _resolve_verdict_key(self, key, context):
         """The identifier of THE ONE allowed identity a model-supplied key names, or ValueError.
@@ -1597,33 +1617,36 @@ class FunctionAnalyzer:
         return any(marker in text for marker in self._PROVIDER_FAILURE_MARKERS)
 
     def _raise_if_unresolved_failures(self):
-        """Fail closed on a contract violation; degrade honestly when the provider was the only thing that failed.
+        """Name every candidate that could not be analyzed, and let the run finish.
 
-        A candidate whose failures were all provider failures is recorded as skipped and the analysis continues: the report
-        says which functions could not be analyzed, and nothing about them is presented as a clean result."""
+        A run that leaves a candidate unanalyzed is not a clean result, so the report says exactly which functions those were
+        and why: coverage marks the run limited and function_results carries one record per candidate with its failure. The bar
+        is no silent gaps, not zero gaps: the model's output varies, and a parser that refuses a shape costs the whole candidate.
+
+        The one case that still fails the run is a total outage, where nothing at all was analyzed and there is no report to
+        qualify."""
         if not self.unresolved_failures:
             return
-        provider_only = all(self._provider_caused(detail) for detail in self.unresolved_failures.values())
-        # A total outage (not one analyzed function) is a failed run, not a partial report: there is nothing to stand on.
-        if provider_only and self.examined_function_memo:
-            self.provider_skipped = dict(self.unresolved_failures)
-            print(f"         ! {len(self.provider_skipped)} candidate(s) skipped after repeated provider failures; "
-                  f"the report is partial and names them.", flush=True)
-            return
         total, failed = len(self.attempted_function_memo), list(self.unresolved_failures.items())
-        head = (f"Stage 2 (Function Analysis) incomplete: {len(failed)} of {total} attempted candidate(s) failed "
-                f"and were not recovered: ")
-        parts, used = [], len(head)
-        # Few failures get more room for the real reason; many get a short one each. Total stays within the worker's 500.
-        room = max(70, min(200, (430 - len(head)) // len(failed) - len(failed[0][0]) - 4))
-        for n, (identity, detail) in enumerate(failed):
-            piece = f"{identity} ({detail[:room]})"
-            if parts and used + len(piece) + 2 > 440:
-                parts.append(f"and {len(failed) - n} more")
-                break
-            parts.append(piece)
-            used += len(piece) + 2
-        raise FunctionAnalysisIncomplete(head + "; ".join(parts))
+        if not self.examined_function_memo:
+            head = (f"Stage 2 (Function Analysis) incomplete: {len(failed)} of {total} attempted candidate(s) failed "
+                    f"and nothing was analyzed: ")
+            parts, used = [], len(head)
+            room = max(70, min(200, (430 - len(head)) // max(len(failed), 1) - len(failed[0][0]) - 4))
+            for n, (identity, detail) in enumerate(failed):
+                piece = f"{identity} ({detail[:room]})"
+                if parts and used + len(piece) + 2 > 440:
+                    parts.append(f"and {len(failed) - n} more")
+                    break
+                parts.append(piece)
+                used += len(piece) + 2
+            raise FunctionAnalysisIncomplete(head + "; ".join(parts))
+        self.named_gaps = dict(self.unresolved_failures)
+        provider_only = all(self._provider_caused(detail) for _, detail in failed)
+        if provider_only:
+            self.provider_skipped = dict(self.unresolved_failures)
+        print(f"         ! {len(self.named_gaps)} of {total} candidate(s) could not be analyzed"
+              f"{' (provider failures)' if provider_only else ''}; the report names each one with its reason.", flush=True)
 
     def _txn_analysis_init(self):
         self._update_current_understanding(is_init=True)
