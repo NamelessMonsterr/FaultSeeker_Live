@@ -26,6 +26,8 @@ WORKER_MODULE = os.environ.get("FAULTSEEKER_WORKER_MODULE", "faultseeker.server.
 
 MAX_CONCURRENT_RUNS = 1   # fixed: the pipeline writes to shared relative folders (temp2/, Implementation/)
 RUN_TIMEOUT_SECONDS = int(os.environ.get("FAULTSEEKER_RUN_TIMEOUT", "3600"))
+# How often a running run writes its state to disk. A killed process must still leave the stage it died in.
+RUN_PERSIST_SECONDS = float(os.environ.get("FAULTSEEKER_RUN_PERSIST_SECONDS", "5"))
 # Startup visibility: the effective run settings, with names only (never values of secrets). A run that is stopped by
 # the timeout should be explainable from the log alone.
 print(f"[settings] run timeout={RUN_TIMEOUT_SECONDS}s "

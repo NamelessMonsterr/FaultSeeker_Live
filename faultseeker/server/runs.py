@@ -83,6 +83,9 @@ class Run:
         self.worker_error: Optional[dict] = None
         self.result_ready = False
         self.log_bytes = 0
+        # durable progress: a run must leave a readable record even if the process is killed
+        self.memory = ""
+        self.last_persist_at = 0.0
 
     # -- serialisation -----------------------------------------------------------------------------
     def meta(self) -> dict:
@@ -93,6 +96,7 @@ class Run:
             "created_at": self.created_at, "finished_at": self.finished_at,
             "last_activity_at": self.last_activity_at, "error": self.error,
             "stages": self.stages, "current": self.current, "summary": self.summary,
+            "memory": self.memory,
         }
 
 
@@ -399,6 +403,12 @@ class RunManager:
         update = progress.parse_line(stripped)
         if update:
             self._apply(run, update)
+        memory = progress.MEMORY_LINE.match(stripped)
+        if memory:
+            run.memory = f"{memory.group(1).strip()}: peak RSS {memory.group(2)} MB"
+            self._event(run, f"Memory {run.memory}", "info")
+            self._persist(run)
+            run.last_persist_at = time.time()
         m = progress.CAST_ERROR.match(stripped)
         if m:
             run.cast_error = m.group(2)[:400]
@@ -420,6 +430,11 @@ class RunManager:
             run.model_errors += 1
             if run.model_errors == 1:
                 self._event(run, "A model request failed", "warn")
+        now = time.time()
+        if now - run.last_persist_at >= settings.RUN_PERSIST_SECONDS:
+            # Cheap and atomic, every few seconds: an out-of-memory kill leaves the stage it died in on disk.
+            run.last_persist_at = now
+            self._persist(run)
         for pattern, code, message, hint in progress.FATAL_PATTERNS:
             # Only provider exception lines count; the same words inside logged source code must not.
             if progress.MODEL_ERROR.match(stripped) and pattern.search(stripped) and not run.fatal:

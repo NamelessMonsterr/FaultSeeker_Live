@@ -68,6 +68,8 @@ _RULES = [
 ]
 _PROGRESS = re.compile(r"\[(\d+)/(\d+)\]\s+Analyzing\s+(.+?)(?:\s*\(created contract param\))?\.\.\.")
 _COUNT = re.compile(r"Ranking completed - (\d+) addresses")
+# "[memory] after stage 1 (trace and sources collected): peak RSS 123.4 MB" — the pipeline prints one per stage.
+MEMORY_LINE = re.compile(r"\[memory\]\s*(.+?):\s*peak RSS\s*([\d.]+)\s*MB")
 
 
 def parse_line(line: str) -> Optional[Update]:
