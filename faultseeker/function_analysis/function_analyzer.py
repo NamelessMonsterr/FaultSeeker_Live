@@ -662,6 +662,33 @@ class FunctionAnalyzer:
                     allowed.append((identifier, False))
         return allowed
 
+    _VERDICT_FIELDS = ('evidence', 'confidence_score', 'confidence', 'score')
+
+    def _fold_a_flat_verdict(self, result):
+        """A verdict that keys its evidence by function and puts the score beside it as a field, like
+        {"withdraw_0x…": "unchecked transfer", "confidence_score": 0.8}, is one verdict for that function: fold the field
+        into the entry. Only when exactly one key names a candidate and every other key is a known field name, so nothing
+        is guessed about which function is meant; anything else is left exactly as the model sent it."""
+        if not isinstance(result, dict) or len(result) < 2:
+            return result
+        fields, named = {}, []
+        for key, value in result.items():
+            if isinstance(key, str) and key in self._VERDICT_FIELDS:
+                fields[key] = value
+            else:
+                named.append((key, value))
+        if len(named) != 1 or 'evidence' in fields:
+            return result
+        try:
+            identity = self._resolve_verdict_key(named[0][0], self._verdict_allowed())
+        except ValueError:
+            return result
+        if isinstance(named[0][1], dict):
+            return result
+        merged = dict(fields)
+        merged['evidence'] = named[0][1]
+        return {identity: merged}
+
     @staticmethod
     def _is_one_verdict(value):
         """True for a verdict object that names no function and carries the evidence and score directly."""
@@ -729,6 +756,8 @@ class FunctionAnalyzer:
             context = self._candidate_context()
             if len(context) == 1:
                 result = {context[0][0]: result}
+        else:
+            result = self._fold_a_flat_verdict(result)
         logging.info(f"Vulnerable function: {result}")
         accepted, ignored, seen, rejected = 0, 0, set(), []
         for raw_key in result:

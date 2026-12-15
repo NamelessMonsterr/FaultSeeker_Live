@@ -186,6 +186,23 @@ def test_a_single_verdict_object_without_a_key_is_the_one_candidate_it_can_name(
     assert list(a.potentially_vulnerable_functions) == ["withdraw_" + A1]
 
 
+def test_a_verdict_that_keys_its_evidence_and_puts_the_score_beside_it_is_folded():
+    """Run 2f381a8c89254ae7, candidate 61: {"faeb3308_0x…": "<evidence>", "confidence_score": 0.8}. The identity names the
+    candidate and the only other key is a known field, so the two halves are one verdict."""
+    a = verdict({"function": "withdraw", "address": A1}, {"withdraw_" + A1: ENTRY[0], "confidence_score": ENTRY[1]})
+    assert list(a.potentially_vulnerable_functions) == ["withdraw_" + A1]
+    assert a.potentially_vulnerable_functions["withdraw_" + A1]["evidence"] == [ENTRY[0]]
+
+
+def test_a_flat_verdict_that_names_no_candidate_is_left_alone():
+    """An unknown key beside a field is not folded: nothing there says which candidate is meant."""
+    summary = {"function": "withdraw", "address": A1}
+    a = analyzer(summary, {})
+    a.organization_agent = Recorder(json.dumps({"something_else": ENTRY[0], "confidence_score": ENTRY[1]}))
+    with pytest.raises(ModelResponseError, match="none had a usable"):
+        a._update_potentially_vulnerable_function()
+
+
 def test_a_keyless_verdict_is_still_rejected_when_several_candidates_are_in_play():
     """Two candidates means the object could be about either one, so it is refused rather than assigned."""
     summary = {"function": "withdraw", "address": A1,
