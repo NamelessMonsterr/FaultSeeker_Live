@@ -305,6 +305,13 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
             warnings.append(f"{failed} candidate function{_plural(failed, '', 's')} could not be analyzed; the absence of a finding "
                             f"for {_plural(failed, 'it', 'them')} is not evidence of safety.")
 
+    resumed = raw.get("resumed_from")
+    if isinstance(resumed, dict) and resumed.get("candidates"):
+        warnings.append(
+            f"{resumed['candidates']} candidate function{_plural(resumed['candidates'], '', 's')} were analysed in an earlier "
+            f"run ({resumed.get('run') or 'an earlier run'}); this run re-fetched the transaction and re-ranked its functions "
+            "cold, and carried those analyses forward instead of repeating them.")
+
     gaps = raw.get("evidence_gaps")
     if isinstance(gaps, dict) and gaps:
         shortened = [k for k, v in gaps.items() if isinstance(v, list) and any(_is_reduction(x) for x in v)]

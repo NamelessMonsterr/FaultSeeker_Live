@@ -18,6 +18,12 @@ class FaultSeekerConfig:
     max_functions_to_analyze: int = 10
     task_tree_max_depth: int = 30
 
+    # Resuming a chain across runs: carry_out is where this run writes the candidates it finished, carry_in is the
+    # previous run's file (empty for a cold run) and carry_in_label is that run's id, for the report.
+    carry_out: str = ''
+    carry_in: str = ''
+    carry_in_label: str = ''
+
     # ===== Cache Directories (Minimized - Only Heavy Operations) =====
     # Only caching: replay (expensive blockchain replay) and contracts (reusable, rate-limited)
 

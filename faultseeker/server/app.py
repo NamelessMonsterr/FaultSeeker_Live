@@ -229,6 +229,15 @@ async def create_run(request: Request):
         raise ValidationError("mode", "Choose an available analysis model.")
     user_key = validate_secret("model_key", body.get("model_key"), "The model API key")
 
+    # Resuming: carry the candidates an earlier run of the SAME transaction and chain finished. Anything else is a cold run.
+    resume_from = text_field(body, "resume_from") if body.get("resume_from") is not None else ""
+    if resume_from:
+        previous = manager.runs.get(resume_from)
+        if previous is None:
+            raise ValidationError("resume_from", "That run is not on this server any more, so there is nothing to resume from.")
+        if previous.txn_hash.lower() != txn_hash.lower() or previous.chain != chain:
+            raise ValidationError("resume_from", "That run is a different transaction or network; it cannot be resumed.")
+
     # Every input is validated BEFORE any external call: a malformed request never triggers key validation.
     rpc_key = validate_secret("rpc_key", body.get("rpc_key"), "The RPC key")
     rpc_url = await asyncio.to_thread(resolve_rpc, body.get("rpc_url"), rpc_key)
@@ -258,7 +267,7 @@ async def create_run(request: Request):
         return _error(503, "environment_not_ready", "The analysis environment is not ready.", issues=report["issues"])
     try:
         run = manager.start(txn_hash=txn_hash, chain=chain, model=model["id"], model_key=user_key, rpc_url=rpc_url,
-                            key_check=key_status)
+                            key_check=key_status, resume_from=resume_from)
     except BusyError as busy:
         return _error(409, "busy", "Another analysis is already running. Wait for it to finish or open it.",
                       active_run=busy.active_id)

@@ -238,3 +238,20 @@ def test_provider_not_configured_is_reported_from_the_worker(client, monkeypatch
     monkeypatch.setenv("FAKE_MODE", "provider_config")
     err = wait_final(client, start_run(client))["run"]["error"]
     assert err["code"] == "provider_not_configured" and "CODEX_PROXY_MODEL" in err["message"] and "operator" in err["hint"]
+
+
+def test_a_run_can_resume_the_candidates_an_earlier_run_finished(client):
+    first = wait_final(client, start_run(client))
+    assert first["run"]["state"] == "completed"
+    second = start_run(client, resume_from=first["run"]["id"])
+    data = wait_final(client, second)
+    assert data["run"]["state"] == "completed"
+    assert data["run"]["resume_from"] == first["run"]["id"]
+
+
+def test_a_run_cannot_resume_a_run_that_is_gone_or_a_different_transaction(client):
+    first = wait_final(client, start_run(client))
+    gone = client.post("/api/runs", json=payload(resume_from="doesnotexist0000"))
+    assert gone.status_code == 400 and gone.json()["error"]["field"] == "resume_from"
+    other = client.post("/api/runs", json=payload(txn_hash="0x" + "22" * 32, resume_from=first["run"]["id"]))
+    assert other.status_code == 400 and other.json()["error"]["field"] == "resume_from"

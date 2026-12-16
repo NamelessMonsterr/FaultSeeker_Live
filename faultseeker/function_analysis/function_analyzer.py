@@ -1,4 +1,5 @@
 import json
+import pickle
 from contextlib import ExitStack, contextmanager
 import logging
 import math
@@ -30,6 +31,14 @@ from faultseeker.utils.utils import build_agent
 # Includes the initial request and all formatting/structured-response retries.
 MAX_TASK_SELECTION_ATTEMPTS = 4
 
+
+# Resume across runs: a chain that cannot finish inside one window carries the candidates it did analyse into the next run
+# instead of paying for them again. Only the CUMULATIVE state travels (findings, memos, counters); per-candidate scratch
+# (task tree, current task, understanding) is rebuilt by the candidate that owns it. The carry is refused unless the
+# transaction and chain match, because findings are grounded in this transaction's trace.
+CARRY_VERSION = 1
+_CARRY_STATE_FIELDS = ("potentially_vulnerable_functions", "children_call_memo", "children_call_memo_single",
+                       "verdict_rejections", "reduction_log")
 
 _CANDIDATE_ATTEMPT_STATE_FIELDS = (
     "task_tree",
@@ -89,8 +98,16 @@ def scrub_error(text, limit=200):
 class FunctionAnalyzer:
 
     def __init__(self,
-                 model='gpt-4o-mini'):
+                 model='gpt-4o-mini',
+                 carry_out=None,
+                 carry_in=None,
+                 carry_in_label=''):
         self.txn_analyzer_model = model
+        self.carry_out = carry_out or ''          # where this run keeps the candidates it finished
+        self.carry_in = carry_in or ''            # the previous run's carry file, when this run resumes
+        self.carry_in_label = carry_in_label or ''  # that run's id, for the report
+        self.resumed_from = None                  # set by _carry_load; None means a cold run
+        self.carried_identities = set()
 
         # Initialize all prompt classes
         self.session_prompts = OrchestrationSessionPrompts()
@@ -1391,6 +1408,8 @@ class FunctionAnalyzer:
             'omitted': omitted, 'failed': failed, 'selection_rejected': self.selection_rejected,
             'narrowing_disabled': os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on'),
             'selection_replies_ignored': self.selection_replies_ignored,
+            'resumed': len([i for i in analyzed if i in self.carried_identities]),
+            'resumed_from': dict(self.resumed_from) if self.resumed_from else None,
         }
 
     def function_results(self, limit=300):
@@ -1471,6 +1490,7 @@ class FunctionAnalyzer:
         self.attempted_function_memo = []
         self.unresolved_failures = {}
         self.narrowed_out = {}                      # candidate key -> why it was not analysed (never silent)
+        self._carry_load()
         analyze_all = os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on')
         selected_functions = {k:v['count'] for k,v in self.functions_to_be_inspected.items()}
         if analyze_all:
@@ -1551,6 +1571,8 @@ class FunctionAnalyzer:
                         function_call_related_info[f"{f['function']}::{f['address']}"] = related_info
             self.function_call_info_summary['function_call_related_info'] = function_call_related_info
             self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+            if identities and not any(self._candidate_pending(i) for i in identities):
+                continue                            # every candidate of this pattern was analysed in an earlier run
             if self._run_candidate(identities, 'repeated pattern'):
                 continue
             repeated_pattern['analysis_result'] = {
@@ -1658,6 +1680,72 @@ class FunctionAnalyzer:
         return (identity not in self.examined_function_memo
                 and self.failed_function_memo.get(identity, 0) < self.MAX_CANDIDATE_ATTEMPTS)
 
+    # -- resuming a chain across runs ------------------------------------------------------------------------
+    def _carry_load(self):
+        """Take the candidates an earlier run finished, when this run is the same transaction on the same chain.
+
+        Never raises: an unreadable, foreign or older-format carry is reported and the run goes on cold, because a
+        resume that cannot be trusted must not quietly change what the report means."""
+        self.resumed_from = None
+        self.carried_identities = set()
+        carry_in = getattr(self, 'carry_in', '')
+        if not carry_in:
+            return
+        try:
+            with open(carry_in, 'rb') as fh:
+                payload = pickle.load(fh)
+        except FileNotFoundError:
+            print(f"         ↺ no carry file at {os.path.basename(carry_in)}: running cold", flush=True)
+            return
+        except Exception as exc:                       # noqa: BLE001 - a damaged carry is a cold run, never a crash
+            print(f"         ↺ carry file could not be read ({type(exc).__name__}): running cold", flush=True)
+            return
+        if not isinstance(payload, dict) or payload.get('version') != CARRY_VERSION:
+            print("         ↺ carry file is from another version: running cold", flush=True)
+            return
+        if payload.get('txn_hash', '').lower() != (self.txn_hash or '').lower() or payload.get('chain') != self.chain:
+            print(f"         ↺ carry file is for {payload.get('txn_hash', '?')[:12]} on {payload.get('chain', '?')}: "
+                  f"running cold", flush=True)
+            return
+        state = payload.get('state') or {}
+        for field in _CARRY_STATE_FIELDS:
+            if field in state:
+                setattr(self, field, deepcopy(state[field]))
+        examined = [i for i in (payload.get('examined') or []) if isinstance(i, str)]
+        for identity in examined:
+            if identity not in self.examined_function_memo:
+                self.examined_function_memo.append(identity)
+        self.carried_identities = set(examined)
+        self.resumed_from = {
+            'run': getattr(self, 'carry_in_label', '') or 'an earlier run',
+            'saved_at': payload.get('saved_at'),
+            'candidates': len(examined),
+        }
+        print(f"         ↺ resuming from {self.resumed_from['run']}: {len(examined)} candidate(s) already analysed, "
+              f"skipping them", flush=True)
+
+    def _carry_save(self):
+        """Write the candidates finished so far, so a run that is stopped later still hands them on."""
+        carry_out = getattr(self, 'carry_out', '')
+        if not carry_out:
+            return
+        payload = {
+            'version': CARRY_VERSION,
+            'txn_hash': self.txn_hash,
+            'chain': self.chain,
+            'saved_at': time.time(),
+            'examined': list(self.examined_function_memo),
+            'state': {field: getattr(self, field, None) for field in _CARRY_STATE_FIELDS},
+        }
+        tmp = carry_out + '.tmp'
+        try:
+            os.makedirs(os.path.dirname(carry_out) or '.', exist_ok=True)
+            with open(tmp, 'wb') as fh:
+                pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, carry_out)
+        except Exception as exc:                       # noqa: BLE001 - losing the carry costs time, never the run
+            print(f"         ! could not write the carry file ({type(exc).__name__}): the next run will start cold", flush=True)
+
     def _capture_candidate_attempt_state(self):
         """Capture an isolated baseline of mutable per-candidate analysis state."""
         self.__dict__.setdefault('verdict_rejections', {})
@@ -1743,6 +1831,7 @@ class FunctionAnalyzer:
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
                 self._record_evidence_gaps()
+                self._carry_save()
                 return None
 
         # Restore the original state after total failure. In particular, findings
@@ -1858,6 +1947,7 @@ class FunctionAnalyzer:
         # Initialize state
         self.task_tree = ''
         self.txn_hash = forensics_result.transaction_hash
+        self.chain = getattr(forensics_result, 'chain', '')
         self.cheatsheet = []
 
         # Store Stage 1 outputs
@@ -1929,6 +2019,7 @@ class FunctionAnalyzer:
             'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
             "transaction_understanding": self.understanding_result,
             'functions_to_be_inspected': self.functions_to_be_inspected,
+            'resumed_from': dict(self.resumed_from) if self.resumed_from else None,
         }
 
         return result

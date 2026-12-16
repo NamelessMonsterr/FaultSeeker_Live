@@ -57,6 +57,7 @@ class Run:
         self.rpc_mode, self.key_source = rpc_mode, key_source
         self.provider = ""
         self.key_check = ""
+        self.resume_from = ""            # id of the run whose finished candidates this run carries, when resuming
         self.connection_errors = 0
         self.state = "running"
         self.created_at = time.time()
@@ -99,6 +100,7 @@ class Run:
             "last_activity_at": self.last_activity_at, "error": self.error,
             "stages": self.stages, "current": self.current, "summary": self.summary,
             "memory": self.memory, "tokens_total": self.tokens_total,
+            "resume_from": self.resume_from,
         }
 
 
@@ -155,7 +157,7 @@ class RunManager:
 
     # -- public API --------------------------------------------------------------------------------
     def start(self, *, txn_hash: str, chain: str, model: str, model_key: str, rpc_url: str,
-              key_check: str = "") -> Run:
+              key_check: str = "", resume_from: str = "") -> Run:
         if len(self.active) >= settings.MAX_CONCURRENT_RUNS:
             current = next(iter(self.active.values()))
             raise BusyError(current.id, current.created_at)
@@ -169,6 +171,7 @@ class RunManager:
                   "user" if model_key else ("server" if server_key else "none"))
         run.provider = provider.id
         run.key_check = key_check
+        run.resume_from = resume_from or ""
         run.redactor = Redactor(*self._secrets(reg, model_key, effective_key, rpc_url, resolved))
         self.runs[run.id] = run
         self.active[run.id] = run               # admission is taken here ...
@@ -461,7 +464,11 @@ class RunManager:
     async def _supervise(self, run: Run, env: dict):
         out_path = self._dir(run.id) / "result.raw.json"
         cmd = [sys.executable, "-u", "-m", settings.WORKER_MODULE, "--hash", run.txn_hash,
-               "--chain", run.chain, "--model", run.model, "--out", str(out_path)]
+               "--chain", run.chain, "--model", run.model, "--out", str(out_path),
+               "--carry-out", str(self._dir(run.id) / "carry.pkl")]
+        if run.resume_from:
+            # The candidates an earlier run finished travel with the transaction, not with the run: same hash, same chain.
+            cmd += ["--carry-in", str(self._dir(run.resume_from) / "carry.pkl"), "--carry-in-label", run.resume_from]
         timed_out = False
         try:
             if not self._stop_requested(run):               # cancelled / shutting down before spawn: never launch

@@ -84,7 +84,10 @@ class FaultSeekerPipeline:
         print("   → Initializing function analyzer...")
         # Initialize Stage 2b: Function Analysis
         self.function_analyzer = FunctionAnalyzer(
-            model=self.config.function_analysis_model
+            model=self.config.function_analysis_model,
+            carry_out=getattr(self.config, 'carry_out', ''),
+            carry_in=getattr(self.config, 'carry_in', ''),
+            carry_in_label=getattr(self.config, 'carry_in_label', ''),
         )
 
         self._agents_initialized = True
