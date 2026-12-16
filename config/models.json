@@ -42,7 +42,8 @@
       "base_url": "https://integrate.api.nvidia.com/v1",
       "api_key_env": "NIM_API_KEY",
       "key_validation": "models_list",
-      "public_endpoint": true
+      "public_endpoint": true,
+      "timeout_seconds": 300
     }
   },
   "models": [
