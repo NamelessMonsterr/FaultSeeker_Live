@@ -1243,8 +1243,12 @@ class FunctionAnalyzer:
         return ranked
 
     def _ranking_reply(self, prompt_text, effort):
-        """One ranking request, at the effort this step needs rather than the run's analysis effort."""
-        with self.agent.params_override(reasoning_effort=effort):
+        """One ranking request, at the effort this step needs rather than the run's analysis effort.
+
+        Labelled, because otherwise its tokens are indistinguishable from the candidate analysis in the
+        run log and a chain's cost cannot be attributed to the step that spent it.
+        """
+        with self.agent.params_override(_label=f"ranking({effort})", reasoning_effort=effort):
             return self.agent.query_json(prompt_text, expect=(list, dict))
 
     def _ranking_covers_candidates(self, ranked):
@@ -1688,7 +1692,7 @@ class FunctionAnalyzer:
             self._restore_candidate_attempt_state(baseline)
 
             try:
-                with deadline(self._candidate_seconds()):        # a stuck or flaky provider cannot hold a candidate indefinitely
+                with deadline(self._candidate_seconds()), self.agent.params_override(_label=f"candidate({','.join(identities)[:40]})"):
                     self._function_analysis_init()
 
             except ProviderFailure as exc:

@@ -35,3 +35,24 @@ def test_no_usage_means_no_line():
     with redirect_stdout(out):
         _report_usage(SimpleNamespace(usage=None))
     assert out.getvalue() == ""
+
+
+def test_usage_line_carries_the_step_label():
+    out = io.StringIO()
+    with redirect_stdout(out):
+        _report_usage(_completion(500, 25, 525), "ranking(high)")
+    assert out.getvalue().strip() == "[tokens] ranking(high) prompt 500, completion 25, total 525"
+
+
+def test_the_label_is_scoped_to_the_block():
+    from types import SimpleNamespace
+    from faultseeker.utils.agent import GPTAgent
+    agent = object.__new__(GPTAgent)
+    agent.resolved = SimpleNamespace(extra_params={"reasoning_effort": "low"}, temperature_mode="omit", temperature_value=None)
+    agent._param_overrides = {}
+    agent._usage_label = ""
+    with agent.params_override(_label="candidate(abc)", reasoning_effort="high"):
+        assert agent._usage_label == "candidate(abc)"
+        assert agent._request_params(0)["reasoning_effort"] == "high"
+    assert agent._usage_label == ""
+    assert agent._request_params(0)["reasoning_effort"] == "low"

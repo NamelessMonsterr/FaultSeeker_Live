@@ -18,7 +18,7 @@ from datetime import datetime
 PROVIDER_ERROR_TEXT = "An error occurred."      # what _send_message returns when the provider call itself failed
 
 
-def _report_usage(completion):
+def _report_usage(completion, label=""):
     """One line per provider call with the tokens the provider says it charged.
 
     The console had no way to answer "what did this run cost in tokens" after the fact:
@@ -33,7 +33,8 @@ def _report_usage(completion):
     total = getattr(usage, "total_tokens", None)
     if prompt is None and completion_tokens is None:
         return
-    print(f"      [tokens] prompt {prompt or 0}, completion {completion_tokens or 0}, total {total or ((prompt or 0) + (completion_tokens or 0))}", flush=True)
+    step = f"{label} " if label else ""
+    print(f"      [tokens] {step}prompt {prompt or 0}, completion {completion_tokens or 0}, total {total or ((prompt or 0) + (completion_tokens or 0))}", flush=True)
 
 
 class ModelResponseError(ValueError):
@@ -354,7 +355,7 @@ class AbstractAgent(abc.ABC):
         return text.strip('```').strip('\n').strip()
 
     @contextmanager
-    def params_override(self, **overrides):
+    def params_override(self, _label=None, **overrides):
         """Temporarily override request parameters for the calls made inside the block.
 
         A step that needs more effort than the rest of the run (ranking is one small call whose
@@ -367,11 +368,15 @@ class AbstractAgent(abc.ABC):
         for key, value in overrides.items():
             if value is not None:
                 merged[key] = value
+        previous_label = getattr(self, '_usage_label', '')
         self._param_overrides = merged
+        if _label is not None:
+            self._usage_label = _label
         try:
             yield self
         finally:
             self._param_overrides = previous
+            self._usage_label = previous_label
 
     def query_json(self, user_message: str, temperature=0, expect=(dict, list)):
         """STRICT JSON contract: returns a parsed value whose type is in `expect`, or raises ModelResponseError.
@@ -563,7 +568,7 @@ class GPTAgent(AbstractAgent):
                 **self._request_params(temperature),
                 **extra
             )
-            _report_usage(completion)
+            _report_usage(completion, getattr(self, '_usage_label', '') or '')
             choices = getattr(completion, 'choices', None)
             return choices[0].message.content if choices else None       # no choices counts as no content
         return self._chat_strict(user_message, call)
