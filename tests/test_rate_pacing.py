@@ -49,3 +49,24 @@ def test_missing_or_unusable_retry_after_is_ignored():
 
     assert _retry_after_seconds(type("E", (Exception,), {"response": Response()})()) is None
     assert _retry_after_seconds(Exception("plain")) is None
+
+
+def test_a_rate_limited_model_moves_to_the_provider_fallback():
+    from types import SimpleNamespace
+    from faultseeker.utils.agent import GPTAgent
+    agent = object.__new__(GPTAgent)
+    agent.resolved = SimpleNamespace(provider=SimpleNamespace(fallback_models=["qwen/qwen4-35b-a3b"]))
+    agent.model = "nvidia/nemotron-3-ultra-550b-a55b"
+    assert agent._switch_to_fallback_model("RateLimitError HTTP 429") is True
+    assert agent.model == "qwen/qwen4-35b-a3b"
+    assert agent._switch_to_fallback_model("again") is False      # already used; never loops
+
+
+def test_no_fallback_configured_means_no_switch():
+    from types import SimpleNamespace
+    from faultseeker.utils.agent import GPTAgent
+    agent = object.__new__(GPTAgent)
+    agent.resolved = SimpleNamespace(provider=SimpleNamespace(fallback_models=[]))
+    agent.model = "only-model"
+    assert agent._switch_to_fallback_model("429") is False
+    assert agent.model == "only-model"

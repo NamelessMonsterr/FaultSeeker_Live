@@ -44,7 +44,8 @@
       "key_validation": "models_list",
       "public_endpoint": true,
       "timeout_seconds": 300,
-      "requests_per_minute": 36
+      "requests_per_minute": 36,
+      "fallback_models": ["qwen/qwen4-35b-a3b"]
     }
   },
   "models": [
@@ -55,6 +56,7 @@
     {"id": "codex-proxy", "label": "Codex proxy", "provider": "codex_proxy", "model_env": "CODEX_PROXY_MODEL", "params": {"temperature": {"env": "CODEX_PROXY_TEMPERATURE", "type": "float", "when_unset": "omit"}}},
     {"id": "mercury", "label": "Inception Mercury", "provider": "mercury", "model_env": "MERCURY_MODEL", "params": {"temperature": {"env": "MERCURY_TEMPERATURE", "type": "float", "when_unset": "omit"}}},
     {"id": "deepseek-v4.1-flash-free", "label": "DeepSeek V4.1 Flash (100milionseek)", "provider": "milionseek", "model": "deepseek-v4.1-flash-free", "params": {"temperature": "pass"}, "limits": {"context_tokens": 198000, "max_output_tokens": 65536, "source": "https://100milionseek.top/v1/models", "verified": "2026-11-23"}},
-    {"id": "glm-5.3-flash-nim", "label": "GLM-5.3 Flash (NVIDIA NIM)", "provider": "nvidia", "model": "z-ai/glm-5.3-flash", "params": {"temperature": "pass", "reasoning_effort": "low"}, "limits": {"context_tokens": 1048576, "max_output_tokens": 4096, "source": "https://docs.api.nvidia.com/nim/reference/z-ai-glm-5-3-flash", "verified": "2026-12-16"}}
+    {"id": "glm-5.3-flash-nim", "label": "GLM-5.3 Flash (NVIDIA NIM)", "provider": "nvidia", "model": "z-ai/glm-5.3-flash", "params": {"temperature": "pass", "reasoning_effort": "low"}, "limits": {"context_tokens": 1048576, "max_output_tokens": 4096, "source": "https://docs.api.nvidia.com/nim/reference/z-ai-glm-5-3-flash", "verified": "2026-12-16"}},
+    {"id": "nemotron-3-ultra-nim", "label": "Nemotron 3 Ultra (NVIDIA NIM)", "provider": "nvidia", "model": "nvidia/nemotron-3-ultra-550b-a55b", "params": {"temperature": "pass", "reasoning_effort": "low"}, "limits": {"context_tokens": 1048576, "max_output_tokens": 32768, "source": "https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-ultra-550b-a55b", "verified": "2026-12-16"}}
   ]
 }

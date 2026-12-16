@@ -42,6 +42,7 @@ class Provider:
     timeout_seconds: float = 120.0
     max_retries: int = 0
     requests_per_minute: float = 0.0        # 0 = no client-side pacing; a free tier's documented cap otherwise
+    fallback_models: List[str] = field(default_factory=list)   # tried in order when this model is rate-limited
     public_endpoint: bool = False
 
 
@@ -121,6 +122,7 @@ class Registry:
             base_url_env=raw.get("base_url_env"), api_key_env=raw.get("api_key_env"), host_env=raw.get("host_env"),
             key_validation=validation, timeout_seconds=float(raw.get("timeout_seconds", 120)),
             max_retries=int(raw.get("max_retries", 0)), requests_per_minute=float(raw.get("requests_per_minute", 0) or 0),
+            fallback_models=[str(m).strip() for m in (raw.get("fallback_models") or []) if str(m).strip()],
             public_endpoint=bool(raw.get("public_endpoint", False)))
 
     @staticmethod

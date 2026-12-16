@@ -304,6 +304,11 @@ class AbstractAgent(abc.ABC):
                 traceback.print_exc()
                 label, status, transient = describe_provider_exception(exc)
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
+                if status == 429 and transient_used >= len(RATE_LIMIT_RETRY_DELAYS):
+                    switched = self._switch_to_fallback_model(label)
+                    if switched:
+                        transient_used = 0
+                        continue
                 ladder = RATE_LIMIT_RETRY_DELAYS if status == 429 else TRANSIENT_RETRY_DELAYS
                 if transient and transient_used < (len(ladder) if status == 429 else transient_retries):
                     delay = ladder[transient_used] if transient_used < len(ladder) else ladder[-1]
@@ -409,6 +414,28 @@ class AbstractAgent(abc.ABC):
                     text = text.split('```')[0]
                 break
         return text.strip('```').strip('\n').strip()
+
+    def _switch_to_fallback_model(self, why: str) -> bool:
+        """Move to the provider's next free model after this one is rate-limited out.
+
+        Every free tier here caps per model per day, and a chain meets the cap mid-run. The provider
+        registry lists the models to try next; the switch is printed so the run log says which model
+        produced which work, and it never invents a model the registry does not name.
+        """
+        provider = getattr(self.resolved, "provider", None)
+        candidates = list(getattr(provider, "fallback_models", []) or [])
+        if not candidates:
+            return False
+        used = getattr(self, "_fallbacks_used", [])
+        current = getattr(self, "model", "")
+        for name in candidates:
+            if name in used or name == current:
+                continue
+            self._fallbacks_used = used + [name]
+            self.model = name
+            print(f"         {why}: switching to the fallback model {name}", flush=True)
+            return True
+        return False
 
     @contextmanager
     def params_override(self, _label=None, **overrides):
