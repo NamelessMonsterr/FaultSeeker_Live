@@ -56,3 +56,28 @@ def test_the_label_is_scoped_to_the_block():
         assert agent._request_params(0)["reasoning_effort"] == "high"
     assert agent._usage_label == ""
     assert agent._request_params(0)["reasoning_effort"] == "low"
+
+
+def test_a_candidate_labels_every_agent_it_uses():
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from faultseeker.utils.agent import GPTAgent
+    from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer
+
+    def make_agent():
+        a = object.__new__(GPTAgent)
+        a.resolved = SimpleNamespace(extra_params={"reasoning_effort": "low"}, temperature_mode="omit", temperature_value=None)
+        a._param_overrides = {}
+        a._usage_label = ""
+        return a
+
+    class _Stub(FunctionAnalyzer):
+        def __init__(self):
+            self.__dict__.update({name: make_agent() for name in
+                                  ("reasoning_agent", "generation_agent", "processing_agent",
+                                   "organization_agent", "children_call_filtering_agent", "agent")})
+
+    stub = _Stub()
+    with stub._candidate_scope("candidate(abc)"):
+        assert all(a._usage_label == "candidate(abc)" for a in stub._candidate_agents())
+    assert all(a._usage_label == "" for a in stub._candidate_agents())

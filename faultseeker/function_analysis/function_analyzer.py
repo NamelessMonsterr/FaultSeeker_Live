@@ -1,4 +1,5 @@
 import json
+from contextlib import ExitStack, contextmanager
 import logging
 import math
 import os
@@ -1242,6 +1243,24 @@ class FunctionAnalyzer:
             return {one(key): value for key, value in ranked.items()}
         return ranked
 
+    def _candidate_agents(self):
+        """Every agent a candidate's analysis can call.
+
+        The work is spread across six agents (reasoning, generation, processing, organization,
+        children-call filtering, and the ranking agent), so a label set on one of them leaves most
+        of a candidate's calls unattributed in the run log.
+        """
+        names = ("reasoning_agent", "generation_agent", "processing_agent", "organization_agent",
+                 "children_call_filtering_agent", "agent")
+        return [getattr(self, name) for name in names if getattr(self, name, None) is not None]
+
+    @contextmanager
+    def _candidate_scope(self, label):
+        with ExitStack() as stack:
+            for agent in self._candidate_agents():
+                stack.enter_context(agent.params_override(_label=label))
+            yield
+
     def _ranking_reply(self, prompt_text, effort):
         """One ranking request, at the effort this step needs rather than the run's analysis effort.
 
@@ -1692,7 +1711,7 @@ class FunctionAnalyzer:
             self._restore_candidate_attempt_state(baseline)
 
             try:
-                with deadline(self._candidate_seconds()), self.agent.params_override(_label=f"candidate({','.join(identities)[:40]})"):
+                with deadline(self._candidate_seconds()), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
                     self._function_analysis_init()
 
             except ProviderFailure as exc:
