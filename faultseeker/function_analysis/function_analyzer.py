@@ -45,6 +45,14 @@ _CANDIDATE_ATTEMPT_STATE_FIELDS = (
 )
 
 
+# Ranking is one small call per chain and its reply decides the report's order, so it gets its own
+# effort instead of inheriting the cheaper per-candidate setting. Low effort on a reasoning model can
+# answer with a nearby selector that matches no analysed function; one retry at the higher effort
+# usually fixes it, and the report falls back to unranked rather than inventing an order.
+RANKING_REASONING_EFFORT = os.environ.get("FAULTSEEKER_RANKING_REASONING_EFFORT", "high").strip() or "high"
+RANKING_RETRY_REASONING_EFFORT = os.environ.get("FAULTSEEKER_RANKING_RETRY_REASONING_EFFORT", "max").strip() or "max"
+
+
 class CandidateIncomplete(RuntimeError):
     """A candidate's task loop ended without an explicit completion signal (iteration limit, or stopped by an error)."""
 
@@ -1234,6 +1242,24 @@ class FunctionAnalyzer:
             return {one(key): value for key, value in ranked.items()}
         return ranked
 
+    def _ranking_reply(self, prompt_text, effort):
+        """One ranking request, at the effort this step needs rather than the run's analysis effort."""
+        with self.agent.params_override(reasoning_effort=effort):
+            return self.agent.query_json(prompt_text, expect=(list, dict))
+
+    def _ranking_covers_candidates(self, ranked):
+        """True when at least one ranked entry names a candidate this run analysed.
+
+        Normalisation already rewrote every selector alias it could; an entry that still matches no
+        candidate is one the report cannot place, and a ranking made only of those is unusable.
+        """
+        identifiers = set(self.potentially_vulnerable_functions or {}) if isinstance(
+            self.potentially_vulnerable_functions, dict) else set()
+        if not identifiers:
+            return True
+        entries = list(ranked) if isinstance(ranked, (list, dict)) else []
+        return any(entry in identifiers for entry in entries)
+
     def _rank_potentially_vulnerable_functions(self):
         prompt_text = self.vulnerability_prompts.rank_potentially_vulnerable_functions.format(
             current_understanding=json.dumps(self.understanding_result),
@@ -1241,7 +1267,17 @@ class FunctionAnalyzer:
         )
         self.ranking_problem = ''
         try:
-            self.ranked_result = self._normalize_ranking(self.agent.query_json(prompt_text, expect=(list, dict)))
+            self.ranked_result = self._normalize_ranking(self._ranking_reply(prompt_text, RANKING_REASONING_EFFORT))
+            if not self._ranking_covers_candidates(self.ranked_result):
+                # The reply parsed but names nothing we analysed (a model at low effort can answer with
+                # a nearby selector or a plain function name). One retry at the higher effort, then the
+                # honest fallback: unranked, with the reason, never an invented order.
+                retried = self._normalize_ranking(self._ranking_reply(prompt_text, RANKING_RETRY_REASONING_EFFORT))
+                if self._ranking_covers_candidates(retried):
+                    self.ranked_result = retried
+                else:
+                    self.ranked_result = []
+                    self.ranking_problem = 'the ranking named no analysed function'
         except ModelResponseError as exc:
             # No usable ranking is not a failed analysis: the analyzed candidates still go into the report, unranked, and
             # the report says why (results.normalize shows ranking_problem).

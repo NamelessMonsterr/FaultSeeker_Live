@@ -353,6 +353,26 @@ class AbstractAgent(abc.ABC):
                 break
         return text.strip('```').strip('\n').strip()
 
+    @contextmanager
+    def params_override(self, **overrides):
+        """Temporarily override request parameters for the calls made inside the block.
+
+        A step that needs more effort than the rest of the run (ranking is one small call whose
+        reply decides the report's order) raises it here instead of changing the whole run's
+        setting. Keys the model does not already declare are ignored, so a model that has no
+        reasoning_effort never receives one.
+        """
+        previous = dict(getattr(self, '_param_overrides', {}) or {})
+        merged = dict(previous)
+        for key, value in overrides.items():
+            if value is not None:
+                merged[key] = value
+        self._param_overrides = merged
+        try:
+            yield self
+        finally:
+            self._param_overrides = previous
+
     def query_json(self, user_message: str, temperature=0, expect=(dict, list)):
         """STRICT JSON contract: returns a parsed value whose type is in `expect`, or raises ModelResponseError.
 
@@ -520,6 +540,9 @@ class GPTAgent(AbstractAgent):
 
     def _request_params(self, temperature):
         params = dict(self.resolved.extra_params)
+        for key, value in (getattr(self, '_param_overrides', {}) or {}).items():
+            if key in params:                      # never send a parameter the model does not declare
+                params[key] = value
         if self.resolved.temperature_mode == 'pass':
             params['temperature'] = temperature
         elif self.resolved.temperature_mode == 'fixed':
