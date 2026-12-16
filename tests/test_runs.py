@@ -219,6 +219,13 @@ def test_a_couple_of_connection_errors_are_tolerated_but_flagged(client, monkeyp
     assert data["run"]["state"] == "completed"
 
 
+def test_connection_errors_separated_by_answered_calls_do_not_fail_the_run(client, monkeypatch):
+    # A timeout our own retry ladder recovered from is not an outage: the guard counts CONSECUTIVE failures only.
+    monkeypatch.setenv("FAKE_MODE", "unreachable_spread")
+    data = wait_final(client, start_run(client))
+    assert data["run"]["state"] == "completed"
+
+
 def test_a_bad_request_that_is_not_about_a_parameter_does_not_fail_the_run(client, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "bad_request_other")
     rid = start_run(client)

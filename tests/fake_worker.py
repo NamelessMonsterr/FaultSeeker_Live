@@ -118,6 +118,12 @@ def main():
             say("openai.APIConnectionError: Connection error.")
         if mode == "unreachable":
             time.sleep(30)
+    if mode == "unreachable_spread":
+        # Three provider failures, each followed by a call that answered: a healthy run must not be killed by the
+        # consecutive-failure guard (this is what ended the scroll run a33997483f244492 at function 3 of 70).
+        for _ in range(3):
+            say("openai.APITimeoutError: Request timed out.")
+            say("      [tokens] prompt 900, completion 100, total 1000")
     if mode == "bad_request_other":      # a 400 that is about one request (too long), not about a parameter: not fatal
         say("openai.BadRequestError: Error code: 400 - {'error': {'message': 'maximum context length exceeded', 'code': 'context_length_exceeded'}}")
     if mode == "provider_config":

@@ -409,6 +409,10 @@ class RunManager:
         tokens = progress.TOKENS_LINE.search(stripped)
         if tokens:
             run.tokens_total += int(tokens.group(1))
+            # A [tokens] line means a provider call ANSWERED. The unreachable-provider kill below counts CONSECUTIVE failures,
+            # so a timeout that our own retry ladder then recovered from, or one that only ended one candidate, must not add
+            # up across a healthy run: three such lines used to end a 79-minute scroll run at function 3 of 70.
+            run.connection_errors = 0
         memory = progress.MEMORY_LINE.match(stripped)
         if memory:
             run.memory = f"{memory.group(1).strip()}: peak RSS {memory.group(2)} MB"
