@@ -38,6 +38,9 @@ async def lifespan(_: FastAPI):
     problems = settings.startup_problems()
     if problems:
         raise RuntimeError("FaultSeeker refuses to start:\n  - " + "\n  - ".join(problems))
+    if settings.ACCESS_CODE and settings.ALLOW_SHORT_ACCESS_CODE and len(settings.ACCESS_CODE) < settings.ACCESS_CODE_MIN_LENGTH:
+        log.warning("Access code is shorter than %d characters (FAULTSEEKER_ALLOW_SHORT_ACCESS_CODE): this deployment keeps the "
+                    "code its users already have.", settings.ACCESS_CODE_MIN_LENGTH)
     if settings.PUBLIC_MODE and not settings.ACCESS_CODE:
         log.warning("Running publicly WITHOUT access protection: set FAULTSEEKER_ACCESS_CODE before sharing the URL.")
     access = build_access_control()

@@ -51,6 +51,9 @@ PUBLIC_MODE = ON_RENDER or os.environ.get("FAULTSEEKER_PUBLIC", "") == "1"
 ALLOW_UNSAFE_PUBLIC = os.environ.get("FAULTSEEKER_ALLOW_UNSAFE_PUBLIC", "") == "1"
 ACCESS_CODE = os.environ.get("FAULTSEEKER_ACCESS_CODE", "")
 ACCESS_CODE_MIN_LENGTH = 12
+# A deployment that already shares a short code with people cannot lengthen it without locking them out. This opt-in lets
+# that one deployment keep its code; the floor stays the default and the server says so in its log when it is bypassed.
+ALLOW_SHORT_ACCESS_CODE = os.environ.get("FAULTSEEKER_ALLOW_SHORT_ACCESS_CODE", "") == "1"
 SESSION_HOURS = float(os.environ.get("FAULTSEEKER_SESSION_HOURS", "12"))
 LOGIN_MAX_FAILURES_PER_IP = int(os.environ.get("FAULTSEEKER_LOGIN_MAX_FAILURES", "5"))
 LOGIN_WINDOW_SECONDS = int(os.environ.get("FAULTSEEKER_LOGIN_WINDOW_SECONDS", "900"))
@@ -117,7 +120,7 @@ def startup_problems():
         held = [n for n in reg.all_key_envs() if os.environ.get(n, "").strip()]
     except _providers.ProviderConfigError as exc:
         return [f"Model registry: {exc}"]
-    if ACCESS_CODE and len(ACCESS_CODE) < ACCESS_CODE_MIN_LENGTH:
+    if ACCESS_CODE and len(ACCESS_CODE) < ACCESS_CODE_MIN_LENGTH and not ALLOW_SHORT_ACCESS_CODE:
         problems.append(f"FAULTSEEKER_ACCESS_CODE must be at least {ACCESS_CODE_MIN_LENGTH} characters.")
     if held and not ACCESS_CODE and PUBLIC_MODE and not ALLOW_UNSAFE_PUBLIC:
         problems.append(
