@@ -43,7 +43,8 @@
       "api_key_env": "NIM_API_KEY",
       "key_validation": "models_list",
       "public_endpoint": true,
-      "timeout_seconds": 300
+      "timeout_seconds": 300,
+      "requests_per_minute": 36
     }
   },
   "models": [

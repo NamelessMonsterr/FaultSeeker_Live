@@ -70,6 +70,9 @@ _PROGRESS = re.compile(r"\[(\d+)/(\d+)\]\s+Analyzing\s+(.+?)(?:\s*\(created cont
 _COUNT = re.compile(r"Ranking completed - (\d+) addresses")
 # "[memory] after stage 1 (trace and sources collected): peak RSS 123.4 MB" — the pipeline prints one per stage.
 MEMORY_LINE = re.compile(r"\[memory\]\s*(.+?):\s*peak RSS\s*([\d.]+)\s*MB")
+# "[tokens] candidate(...) prompt 1234, completion 56, total 1290" — one per provider call. The run keeps a
+# running total so a whole-run figure exists even after the log window rotates.
+TOKENS_LINE = re.compile(r"\[tokens\].*?total\s+(\d+)")
 
 
 def parse_line(line: str) -> Optional[Update]:

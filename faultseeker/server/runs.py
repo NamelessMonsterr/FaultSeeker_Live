@@ -85,6 +85,7 @@ class Run:
         self.log_bytes = 0
         # durable progress: a run must leave a readable record even if the process is killed
         self.memory = ""
+        self.tokens_total = 0
         self.last_persist_at = 0.0
         self.last_history_push_at = 0.0
 
@@ -97,7 +98,7 @@ class Run:
             "created_at": self.created_at, "finished_at": self.finished_at,
             "last_activity_at": self.last_activity_at, "error": self.error,
             "stages": self.stages, "current": self.current, "summary": self.summary,
-            "memory": self.memory,
+            "memory": self.memory, "tokens_total": self.tokens_total,
         }
 
 
@@ -405,6 +406,9 @@ class RunManager:
         update = progress.parse_line(stripped)
         if update:
             self._apply(run, update)
+        tokens = progress.TOKENS_LINE.search(stripped)
+        if tokens:
+            run.tokens_total += int(tokens.group(1))
         memory = progress.MEMORY_LINE.match(stripped)
         if memory:
             run.memory = f"{memory.group(1).strip()}: peak RSS {memory.group(2)} MB"

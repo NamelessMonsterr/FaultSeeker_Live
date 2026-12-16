@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 from typing import Dict, List, Any, Union
+import threading
 import traceback
 from ollama import Client as OllamaClient, chat
 from openai import OpenAI
@@ -71,6 +72,9 @@ CONTENT_RETRY_DELAYS = (1.0, 3.0, 8.0)
 # Pauses before each re-send of a request that RAISED for a transient reason (timeout, connection error, HTTP 408/409/425/429/5xx).
 # Permanent errors (400, 401, 403, 404, 422, ...) are never retried. Single-request operations (query_json_once) are never retried here.
 TRANSIENT_RETRY_DELAYS = (2.0, 6.0, 15.0)
+# A per-minute request cap is not a hiccup: 15 seconds of retrying cannot outlast it. A 429 gets a
+# longer ladder, and the provider's own Retry-After is honoured when it sends one.
+RATE_LIMIT_RETRY_DELAYS = (10.0, 30.0, 60.0, 60.0)
 
 # Wall-clock budget of the current stage/candidate (a monotonic deadline). Once it has passed no further provider request is started
 # and the failure is terminal, so a flaky provider cannot keep a run silent for tens of minutes.
@@ -111,6 +115,54 @@ def describe_provider_exception(exc: BaseException):
     transient = any(w in lowered for w in ("timeout", "connect", "connection", "remoteprotocol", "readerror", "writeerror", "pooltimeout",
                                            "incompleteread", "brokenpipe", "eof"))
     return label, None, transient or isinstance(exc, (TimeoutError, ConnectionError))
+
+
+def _retry_after_seconds(exc: BaseException):
+    """The provider's own Retry-After, in seconds, when it sends a usable one."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    try:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+    except Exception:                                          # noqa: BLE001 - a header lookup never breaks a run
+        return None
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except ValueError:
+        return None
+
+
+_RATE_LOCK = threading.Lock()
+_RATE_SLOTS = {}
+
+
+def _wait_for_slot(provider_id: str, per_minute: float) -> None:
+    """Block until this provider has room for one more request in the current minute.
+
+    A free tier's requests-per-minute cap is a hard ceiling: a candidate here costs about forty calls,
+    so without pacing the run trips the cap and every later candidate dies on 429. Pacing is cheap and
+    honest; retrying into the cap is neither.
+    """
+    if not per_minute or per_minute <= 0:
+        return
+    window = 60.0
+    while True:
+        with _RATE_LOCK:
+            slots = _RATE_SLOTS.setdefault(provider_id, [])
+            now = monotonic()
+            slots[:] = [t for t in slots if now - t < window]
+            if len(slots) < per_minute:
+                slots.append(now)
+                return
+            wait = window - (now - slots[0]) + 0.05
+        left = remaining_seconds()
+        if left is not None and left <= wait + 1.0:
+            return                                             # the stage is nearly over; let the call decide
+        print(f"         pacing: waiting {wait:.1f}s for the provider's {per_minute:g}/minute request limit", flush=True)
+        sleep(min(wait, 30.0))
 
 
 def _body_prefix(exc: BaseException, limit: int = 160) -> str:
@@ -252,11 +304,15 @@ class AbstractAgent(abc.ABC):
                 traceback.print_exc()
                 label, status, transient = describe_provider_exception(exc)
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
-                if transient and transient_used < transient_retries:
-                    delay = TRANSIENT_RETRY_DELAYS[transient_used]
+                ladder = RATE_LIMIT_RETRY_DELAYS if status == 429 else TRANSIENT_RETRY_DELAYS
+                if transient and transient_used < (len(ladder) if status == 429 else transient_retries):
+                    delay = ladder[transient_used] if transient_used < len(ladder) else ladder[-1]
+                    asked = _retry_after_seconds(exc)
+                    if asked is not None:
+                        delay = max(delay, min(asked, 120.0))
                     if not out_of_time(delay):
                         transient_used += 1
-                        print(f"         retrying the provider request in {delay:g}s ({transient_used}/{transient_retries})", flush=True)
+                        print(f"         retrying the provider request in {delay:g}s ({transient_used}/{len(ladder) if status == 429 else transient_retries})", flush=True)
                         sleep(delay)
                         continue
                 self.memory.append({"role": "assistant", "content": ''})
@@ -558,6 +614,7 @@ class GPTAgent(AbstractAgent):
         self._enforce_budget(user_message)
 
         def call():
+            _wait_for_slot(self.resolved.provider.id, getattr(self.resolved.provider, 'requests_per_minute', 0) or 0)
             extra = {}
             left = remaining_seconds()
             if left is not None:                       # never wait longer than the stage has left

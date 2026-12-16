@@ -104,3 +104,12 @@ def test_a_long_run_flushes_off_box_at_most_once_per_interval(manager, monkeypat
     manager._handle_line(run, "      [memory] after ranking: peak RSS 120.0 MB\n")
     manager._handle_line(run, "      [memory] after stage 2 (analysis): peak RSS 300.0 MB\n")
     assert spawned == [run.id], "one flush per interval, never per line"
+
+
+def test_a_run_keeps_a_running_token_total(monkeypatch):
+    """A whole-run token figure must exist in the record, not only in log lines that rotate away."""
+    from faultseeker.server import progress
+
+    line = "      [tokens] candidate(abc) prompt 1234, completion 56, total 1290"
+    match = progress.TOKENS_LINE.search(line.strip())
+    assert match and int(match.group(1)) == 1290
