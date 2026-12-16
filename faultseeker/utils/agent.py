@@ -18,6 +18,24 @@ from datetime import datetime
 PROVIDER_ERROR_TEXT = "An error occurred."      # what _send_message returns when the provider call itself failed
 
 
+def _report_usage(completion):
+    """One line per provider call with the tokens the provider says it charged.
+
+    The console had no way to answer "what did this run cost in tokens" after the fact:
+    the provider reports usage on every response and it was being dropped. Printed rather
+    than logged at debug so it reaches the run's log like the [memory] lines do.
+    """
+    usage = getattr(completion, "usage", None)
+    if usage is None:
+        return
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion_tokens = getattr(usage, "completion_tokens", None)
+    total = getattr(usage, "total_tokens", None)
+    if prompt is None and completion_tokens is None:
+        return
+    print(f"      [tokens] prompt {prompt or 0}, completion {completion_tokens or 0}, total {total or ((prompt or 0) + (completion_tokens or 0))}", flush=True)
+
+
 class ModelResponseError(ValueError):
     """The model's reply is unusable under the JSON contract (provider failure, not JSON, or the wrong JSON shape).
 
@@ -522,6 +540,7 @@ class GPTAgent(AbstractAgent):
                 **self._request_params(temperature),
                 **extra
             )
+            _report_usage(completion)
             choices = getattr(completion, 'choices', None)
             return choices[0].message.content if choices else None       # no choices counts as no content
         return self._chat_strict(user_message, call)
