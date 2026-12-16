@@ -24,7 +24,7 @@ const VULN_ADDR = '0x45e15d1e4f92f28a916f4f2971ad9adc278e148b';
 const hash = (prefix, fill = '1') => '0x' + prefix + fill.repeat(64 - prefix.length);
 // The model contract of this fixture: 4 OpenAI + the fixed-endpoint DeepSeek proxy route + Codex proxy + Mercury (both enabled by the
 // environment below) + 1 Ollama model. Asserting ids, not a count, so an accidental extra or missing provider fails with its name.
-const EXPECTED_MODELS = ['codex-proxy', 'deepseek-v4.1-flash-free', 'glm-5.3-flash-nim', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini', 'mercury', 'nemotron-3-ultra-nim', 'ollama:llama3'];
+const EXPECTED_MODELS = ['codex-proxy', 'deepseek-v4.1-flash-free', 'glm-5.3-flash-nim', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini', 'mercury', 'nemotron-3-ultra-nim', 'ollama:llama3', 'qwen4-35b-nim'];
 const GOOD_KEY = 'good-key-' + 'k'.repeat(30);          // the fake providers accept keys that start with "good-"
 const CODEX_KEY = 'good-codex-' + 'c'.repeat(24);
 const BAD_KEY = 'bad-key-' + 'b'.repeat(24);
