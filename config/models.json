@@ -45,7 +45,7 @@
       "public_endpoint": true,
       "timeout_seconds": 600,
       "requests_per_minute": 36,
-      "fallback_models": ["nvidia/nemotron-3-ultra-550b-a55b", "stepfun-ai/step-5-preview"]
+      "fallback_models": ["stepfun-ai/step-5-preview"]
     }
   },
   "models": [
