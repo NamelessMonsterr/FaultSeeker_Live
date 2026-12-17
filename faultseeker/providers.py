@@ -43,6 +43,9 @@ class Provider:
     max_retries: int = 0
     requests_per_minute: float = 0.0        # 0 = no client-side pacing; a free tier's documented cap otherwise
     fallback_models: List[str] = field(default_factory=list)   # tried in order when this model is rate-limited
+    # A provider whose cap is per model (OVHcloud AI Endpoints: 2/min per IP per model) has capacity on its other
+    # models while one is throttled, so a 429 switches model at once instead of waiting out a window it cannot win.
+    switch_model_on_rate_limit: bool = False
     public_endpoint: bool = False
 
 
@@ -123,6 +126,7 @@ class Registry:
             key_validation=validation, timeout_seconds=float(raw.get("timeout_seconds", 120)),
             max_retries=int(raw.get("max_retries", 0)), requests_per_minute=float(raw.get("requests_per_minute", 0) or 0),
             fallback_models=[str(m).strip() for m in (raw.get("fallback_models") or []) if str(m).strip()],
+            switch_model_on_rate_limit=bool(raw.get("switch_model_on_rate_limit", False)),
             public_endpoint=bool(raw.get("public_endpoint", False)))
 
     @staticmethod

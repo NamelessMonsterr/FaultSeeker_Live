@@ -58,9 +58,12 @@
       "timeout_seconds": 300,
       "requests_per_minute": 1.8,
       "fallback_models": [
-        "Qwen3.6-27B",
-        "Qwen3.5-397B-A17B"
-      ]
+        "gpt-oss-120b",
+        "Qwen3.8-27B",
+        "Mistral-Small-3.2-24B-Instruct-2506",
+        "Meta-Llama-3_3-70B-Instruct"
+      ],
+      "switch_model_on_rate_limit": true
     },
     "freeai": {
       "label": "FreeAI",
@@ -268,6 +271,21 @@
         "context_tokens": 128000,
         "max_output_tokens": 32768,
         "source": "https://www.freeai.com/api/v1/models (context_length)",
+        "verified": "2026-12-18"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-ovh",
+      "label": "DeepSeek V4.1 Flash (OVHcloud AI Endpoints, anonymous)",
+      "provider": "ovh",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "source": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models (context_length, max_completion_tokens)",
         "verified": "2026-12-18"
       }
     }

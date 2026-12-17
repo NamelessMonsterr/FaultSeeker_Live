@@ -252,36 +252,37 @@ def test_function_hash_check_is_anchored():
 
 
 # ---- keyless (anonymous) providers --------------------------------------------------------------------
-def test_keyless_provider_sends_no_authorization_header(monkeypatch):
-    """A provider with no api_key_env is anonymous: it refuses any Authorization header it did not issue.
+def test_keyless_provider_sends_a_bare_bearer_header(monkeypatch):
+    """A provider with no api_key_env is anonymous, and OVHcloud is strict about the auth header it is given:
+    the SDK's placeholder "Bearer no-key-required" is answered 403 authentication failed, an empty header 400, while
+    a bare "Authorization: Bearer" with no token is accepted as anonymous. The client must send exactly that.
 
-    Provenance: OVHcloud AI Endpoints answered the OpenAI SDK's placeholder "Bearer no-key-required" with
-    403 authentication failed, killing the run at the address-classification stage with provider_forbidden.
-    The client must send no Authorization header at all for a keyless provider.
+    Provenance: the first OVHcloud run died at address classification with provider_forbidden for this reason.
     """
     import httpx
     import faultseeker.utils.agent as agent_module
 
-    path = write_registry(pathlib_tmp := __import__("pathlib").Path(__import__("tempfile").mkdtemp()), {
+    tmp = __import__("pathlib").Path(__import__("tempfile").mkdtemp())
+    path = write_registry(tmp, {
         "providers": {"anon": {"label": "Anonymous", "type": "openai_compatible",
                                "base_url": "https://anon.invalid/v1", "key_validation": "none"}},
         "models": [{"id": "anon-model", "label": "Anon", "provider": "anon", "model": "Anon-1"}],
     })
     monkeypatch.setenv("FAULTSEEKER_MODELS_FILE", str(path))
     agent = agent_for(monkeypatch, "anon-model")
-    assert agent._client.api_key == ""
+    assert agent._client.default_headers.get("Authorization") == "Bearer"
+
     seen = {}
 
     def spy(request):
         seen["auth"] = request.headers.get("authorization")
         raise httpx.ConnectError("spy", request=request)
 
-    agent._client = agent_module.OpenAI(api_key="no-key-required", base_url="https://anon.invalid/v1",
-                                       max_retries=0, timeout=5,
-                                       http_client=httpx.Client(transport=httpx.MockTransport(spy)))
-    agent._client.api_key = ""
+    probe = agent_module.OpenAI(api_key="no-key-required", base_url="https://anon.invalid/v1", max_retries=0, timeout=5,
+                               default_headers={"Authorization": "Bearer"},
+                               http_client=httpx.Client(transport=httpx.MockTransport(spy)))
     try:
-        agent._client.chat.completions.create(model="Anon-1", messages=[{"role": "user", "content": "x"}], max_tokens=5)
+        probe.chat.completions.create(model="Anon-1", messages=[{"role": "user", "content": "x"}], max_tokens=5)
     except Exception:
         pass
-    assert seen.get("auth") is None
+    assert seen.get("auth") == "Bearer"

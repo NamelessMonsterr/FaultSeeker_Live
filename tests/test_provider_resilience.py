@@ -267,3 +267,29 @@ def test_the_forensics_stage_runs_inside_its_own_budget(monkeypatch):
     monkeypatch.setenv("FAULTSEEKER_STAGE1_SECONDS", "300")
     assert o.run("0x1", "eth") == "done" and 0 < seen[0] <= 300
     assert remaining_seconds() is None, "the budget does not leak out of the stage"
+
+
+# --------------------------------------------------------------------------------- per-model caps: switch, do not wait
+
+def test_a_per_model_cap_switches_model_at_once_instead_of_waiting(clock, capsys):
+    """OVHcloud's anonymous cap is per IP AND per model, so a throttled model's neighbours have their own capacity.
+
+    Provenance: the first OVH run died in the address-classification stage after nine 429s and 20 minutes of
+    waiting, on two models that were both throttled, while gpt-oss-120b and DeepSeek answered in the same minute.
+    A provider that declares switch_model_on_rate_limit must move to the next model on the FIRST 429, with no pause.
+    """
+    a = GPTAgent("sys", load_registry().resolve("deepseek-v4.1-flash-ovh"))
+    assert a.resolved.provider.switch_model_on_rate_limit is True
+    a._client = Transport(status_error(429), "ok", clock=clock)
+    assert a.query_text("hi") == "ok"
+    assert clock.sleeps == [], "a per-model cap must not wait out a window the other model can answer in"
+    assert a.model == "gpt-oss-120b"
+    assert "switching to the fallback model gpt-oss-120b" in capsys.readouterr().out
+
+
+def test_a_provider_without_the_flag_still_waits_out_a_rate_limit(clock):
+    """The per-model switch is opt-in: a per-key cap (NVIDIA NIM) must keep waiting, because every model shares it."""
+    a = agent(clock, status_error(429), status_error(429), "ok")
+    assert a.resolved.provider.switch_model_on_rate_limit is False
+    assert a.query_text("hi") == "ok"
+    assert clock.sleeps == [10.0, 30.0]

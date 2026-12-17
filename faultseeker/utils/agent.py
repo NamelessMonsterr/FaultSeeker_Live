@@ -316,6 +316,11 @@ class AbstractAgent(abc.ABC):
                 traceback.print_exc()
                 label, status, transient = describe_provider_exception(exc)
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
+                if status == 429 and getattr(self.resolved.provider, 'switch_model_on_rate_limit', False) \
+                        and transient_used == 0 and self._switch_to_fallback_model(label):
+                    # The cap is per model, so another model has its own capacity right now: switching beats waiting
+                    # out a window on the throttled one. The switch is printed, so the log says which model answered.
+                    continue
                 if status == 429 and transient_used >= len(RATE_LIMIT_RETRY_DELAYS):
                     switched = self._switch_to_fallback_model(label)
                     if switched:
