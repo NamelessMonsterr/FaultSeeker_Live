@@ -238,8 +238,14 @@ async def model_probe(request: Request):
         return _error(400, "missing_key", f"{provider.label} needs an API key for this model.")
     started = time.monotonic()
     try:
+        from ..utils import agent as agent_module
         agent = utils.build_agent("You are a connectivity probe. Reply with exactly: OK", model["id"])
-        reply = agent.query_text("Reply with exactly: OK")
+        # One attempt, no retry ladder: a probe reports what this host gets right now, in seconds.
+        token = agent_module._STRICT_SINGLE_PROVIDER_REQUEST.set(True)
+        try:
+            reply = agent.query_text("Reply with exactly: OK")
+        finally:
+            agent_module._STRICT_SINGLE_PROVIDER_REQUEST.reset(token)
         return {"ok": True, "model": model["id"], "served": getattr(agent, "model", ""),
                 "latency_ms": round((time.monotonic() - started) * 1000), "reply": (reply or "")[:200]}
     except Exception as exc:
