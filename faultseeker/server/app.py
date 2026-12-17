@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import logging
+import time
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -11,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 
 from . import keepalive, keycheck, presets, results, settings
+from ..utils import utils
 from .auth import COOKIE_NAME, AccessControl
 from .runs import BusyError, RunManager
 from .security import ValidationError, resolve_rpc, text_field, validate_hash, validate_secret
@@ -210,6 +212,40 @@ async def config():
         "limits": {"concurrent_runs": settings.MAX_CONCURRENT_RUNS, "timeout_seconds": settings.RUN_TIMEOUT_SECONDS},
         "active_run": next(iter(manager.active), None),
     }
+
+
+@app.post("/api/model-probe")
+async def model_probe(request: Request):
+    """One real call to a configured model, so a lane can be measured from THIS host's egress before a chain uses it.
+
+    A free tier's limit can be per egress IP: OVHcloud's anonymous lane answers 200 from a home connection and 429
+    from a shared datacenter address, which no amount of client-side pacing can fix. This endpoint reports what the
+    deployed host actually gets - status, latency, and the model that answered - without starting a run.
+    """
+    try:
+        body = await read_json_body(request)
+    except ValueError:
+        return _error(400, "invalid_json", "Request body must be JSON.")
+    if not isinstance(body, dict):
+        return _error(400, "invalid_json", "Request body must be a JSON object.")
+    model_id = text_field(body, "mode").lower()
+    model = next((m for m in settings.models() if m["id"] == model_id), None)
+    if not model:
+        raise ValidationError("mode", "Choose an available analysis model.")
+    resolved = settings.registry().resolve(model["id"])
+    provider = resolved.provider
+    if provider.api_key_env and not os.environ.get(provider.api_key_env, "").strip():
+        return _error(400, "missing_key", f"{provider.label} needs an API key for this model.")
+    started = time.monotonic()
+    try:
+        agent = utils.build_agent("You are a connectivity probe. Reply with exactly: OK", model["id"])
+        reply = agent.query_text("Reply with exactly: OK")
+        return {"ok": True, "model": model["id"], "served": getattr(agent, "model", ""),
+                "latency_ms": round((time.monotonic() - started) * 1000), "reply": (reply or "")[:200]}
+    except Exception as exc:
+        return {"ok": False, "model": model["id"], "served": getattr(locals().get("agent"), "model", "") or "",
+                "latency_ms": round((time.monotonic() - started) * 1000),
+                "error": f"{type(exc).__name__}: {str(exc)[:240]}"}
 
 
 @app.post("/api/runs", status_code=201)

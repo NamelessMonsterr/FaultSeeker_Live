@@ -27,8 +27,11 @@ def test_config_contents(client):
     assert len(cfg["presets"]["eth"]) == 101 and len(cfg["presets"]["bsc"]) == 13
     assert cfg["models"][0]["key_required"] is True and sum(m["default"] for m in cfg["models"]) == 1
     # fixed-endpoint providers are always listed; providers whose endpoint comes from the environment appear only when it is set
-    assert {m["provider"] for m in cfg["models"]} == {"openai", "milionseek", "nvidia"}
-    assert {m["id"] for m in cfg["models"]} == {"gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "deepseek-v4.1-flash-free", "glm-5.3-flash-nim", "nemotron-3-ultra-nim", "qwen4-35b-nim"}
+    assert {m["provider"] for m in cfg["models"]} == {"openai", "milionseek", "nvidia", "ovh", "pollinations", "freeai"}
+    assert {m["id"] for m in cfg["models"]} == {"gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "deepseek-v4.1-flash-free",
+                                                "glm-5.3-flash-nim", "nemotron-3-ultra-nim", "qwen4-35b-nim",
+                                                "qwen3.8-27b-ovh", "qwen3.6-27b-ovh", "deepseek-v4.1-flash-ovh",
+                                                "pollinations-gpt6-luna", "freeai-auto-coding"}
     assert next(m for m in cfg["models"] if m["id"] == "deepseek-v4.1-flash-free")["key_required"] is True      # per-run user key, no server secret
     assert cfg["auth"] == {"required": False}
     assert cfg["environment"]["ready"] is True and cfg["active_run"] is None
@@ -158,3 +161,32 @@ def test_environment_report_names_the_cast_version_and_flags_untested_ones(clien
         assert settings.environment_report()["notes"] == []
     assert settings.PINNED_FOUNDRY_VERSION in settings.TESTED_FOUNDRY_VERSIONS
     assert f"FOUNDRY_VERSION=v{settings.PINNED_FOUNDRY_VERSION}" in (settings.ROOT / "Dockerfile").read_text()
+
+
+def test_model_probe_reports_what_this_host_actually_gets(client, monkeypatch):
+    """A lane's limit can be per egress IP, so the deployed host has to be able to measure itself.
+
+    Provenance: OVHcloud's anonymous lane answered 200 from a home connection and 429 from Render's shared egress,
+    which killed two runs. This endpoint makes one real call and reports status, latency and the model that answered.
+    """
+    from faultseeker.server import app as app_module
+
+    class FakeAgent:
+        model = "Qwen3.8-27B"
+        def query_text(self, message):
+            return "OK"
+
+    monkeypatch.setattr(app_module.utils, "build_agent", lambda task, model: FakeAgent())
+    ok = client.post("/api/model-probe", json={"mode": "qwen3.8-27b-ovh"}).json()
+    assert ok["ok"] is True and ok["served"] == "Qwen3.8-27B" and ok["reply"] == "OK" and ok["latency_ms"] >= 0
+
+    class FailingAgent:
+        model = "Qwen3.8-27B"
+        def query_text(self, message):
+            raise RuntimeError("RateLimitError HTTP 429")
+
+    monkeypatch.setattr(app_module.utils, "build_agent", lambda task, model: FailingAgent())
+    bad = client.post("/api/model-probe", json={"mode": "qwen3.8-27b-ovh"}).json()
+    assert bad["ok"] is False and "429" in bad["error"]
+
+    assert client.post("/api/model-probe", json={"mode": "nope"}).json()["error"]["field"] == "mode"

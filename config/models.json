@@ -77,6 +77,15 @@
       "fallback_models": [
         "auto/chat:free"
       ]
+    },
+    "pollinations": {
+      "label": "Pollinations (anonymous)",
+      "type": "openai_compatible",
+      "base_url": "https://text.pollinations.ai/openai",
+      "key_validation": "none",
+      "public_endpoint": true,
+      "timeout_seconds": 300,
+      "requests_per_minute": 1.2
     }
   },
   "models": [
@@ -286,6 +295,21 @@
         "context_tokens": 1048576,
         "max_output_tokens": 32768,
         "source": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models (context_length, max_completion_tokens)",
+        "verified": "2026-12-18"
+      }
+    },
+    {
+      "id": "pollinations-gpt6-luna",
+      "label": "GPT-6 Luna (Pollinations, anonymous)",
+      "provider": "pollinations",
+      "model": "openai-fast",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 65536,
+        "max_output_tokens": 16384,
+        "source": "https://text.pollinations.ai/models (no context length published; conservative)",
         "verified": "2026-12-18"
       }
     }
