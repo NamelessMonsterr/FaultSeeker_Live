@@ -77,11 +77,18 @@ def agent(clock, *script):
 # ------------------------------------------------------------------------------------------------ transient errors
 
 @pytest.mark.parametrize("error", [openai.APITimeoutError(request=REQ), openai.APIConnectionError(request=REQ), status_error(503),
-                                   status_error(500), status_error(429), httpx.ReadTimeout("The read operation timed out")])
+                                   status_error(500), httpx.ReadTimeout("The read operation timed out")])
 def test_transient_errors_are_retried_with_backoff_then_succeed(clock, error):
     a = agent(clock, error, error, "ok")
     assert a.query_text("hi") == "ok"
     assert a._client.calls == 3 and clock.sleeps == [2.0, 6.0]
+
+
+def test_a_rate_limit_gets_the_longer_ladder_because_seconds_cannot_outlast_a_minute_cap(clock):
+    # A 429 is a per-minute cap, not a hiccup: it waits on RATE_LIMIT_RETRY_DELAYS rather than the 2s/6s transient ladder.
+    a = agent(clock, status_error(429), status_error(429), "ok")
+    assert a.query_text("hi") == "ok"
+    assert clock.sleeps == [10.0, 30.0]
 
 
 @pytest.mark.parametrize("code", [400, 401, 404, 422])
