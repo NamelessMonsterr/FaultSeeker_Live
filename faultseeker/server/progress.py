@@ -116,6 +116,7 @@ FATAL_PATTERNS = [
      "The provider rejected a request parameter configured for this model.",
      "The run was stopped, not retried. The operator should adjust this model's params in config/models.json."),
 ]
+CANDIDATES_LINE = re.compile(r"\[candidates\] (\d+) recorded")
 PROVIDER_UNREACHABLE = {"code": "provider_unreachable", "message": "The model provider could not be reached.",
                         "hint": "Check the provider's base URL and status, then run again. Requests are not retried automatically."}
 CONNECTION_ERROR = re.compile(r"^openai\.(APIConnectionError|APITimeoutError|InternalServerError)")

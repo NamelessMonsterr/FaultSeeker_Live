@@ -74,6 +74,49 @@ def push(document: dict, run_id: str) -> bool:
         return False
 
 
+def candidates_path(run_id: str) -> str:
+    return f"runs/{run_id}.candidates.jsonl"
+
+
+def push_candidates(run_id: str, text: str) -> bool:
+    """Store the per-candidate record off the box, so a container restart costs one candidate rather than the run."""
+    token = os.environ.get("FAULTSEEKER_HISTORY_TOKEN", "").strip()
+    if not token or not text:
+        return False
+    path = candidates_path(run_id)
+    body = {
+        "message": f"run {run_id}: {len(text.splitlines())} candidate(s) recorded",
+        "content": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+    }
+    try:
+        sha = _current_sha(path, token)
+        if sha:
+            body["sha"] = sha
+        _request(f"{API}/repos/{repo()}/contents/{path}", token, "PUT", body)
+        return True
+    except Exception as exc:                                  # noqa: BLE001 - never let history break a run
+        log.warning("could not push the candidate record of run %s: %s", run_id, exc)
+        return False
+
+
+def fetch_candidates(run_id: str):
+    """The candidate record an earlier run left off the box, or None when there is none."""
+    token = os.environ.get("FAULTSEKER_HISTORY_TOKEN", "").strip()
+    if not token or not run_id:
+        return None
+    try:
+        body = _request(f"{API}/repos/{repo()}/contents/{candidates_path(run_id)}", token, "GET")
+        return base64.b64decode(body.get("content", "")).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        log.warning("could not fetch the candidate record of run %s: %s", run_id, exc)
+        return None
+    except Exception as exc:                                  # noqa: BLE001 - a missing record is a cold run
+        log.warning("could not fetch the candidate record of run %s: %s", run_id, exc)
+        return None
+
+
 def document(run) -> dict:
     """The record: what the run is, where it got to, and what it was holding when it got there."""
     meta = run.meta()
@@ -87,4 +130,8 @@ def document(run) -> dict:
         "memory": meta.get("memory"), "current": meta.get("current"), "stages": stages,
         "current_stage": reached[-1].get("label") if reached else "",
         "events": (run.events or [])[-200:],
+        # What the run cost and what it has settled so far: a record without these could not answer "where did it get to".
+        "tokens_total": meta.get("tokens_total"),
+        "resume_from": meta.get("resume_from"),
+        "candidates": list(getattr(run, "candidates", []) or []),
     }

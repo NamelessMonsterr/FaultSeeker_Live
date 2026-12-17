@@ -19,7 +19,8 @@ from faultseeker.prompts.function_analysis import (
     LocalTaskPrompts,
 )
 from faultseeker.budget import Part, REQUIRED
-from faultseeker.utils.agent import AbstractAgent, InputLimitExceeded, ModelResponseError, ProviderFailure, deadline, remaining_seconds
+from faultseeker.utils.agent import (AbstractAgent, InputLimitExceeded, ModelResponseError, ProviderFailure, deadline,
+                                     remaining_seconds, tokens_spent)
 from faultseeker.utils.evidence import normalize_confidence, normalize_evidence
 from faultseeker.utils.identity import IdentityError, parse_identity, resolve_identity
 from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
@@ -1680,71 +1681,117 @@ class FunctionAnalyzer:
         return (identity not in self.examined_function_memo
                 and self.failed_function_memo.get(identity, 0) < self.MAX_CANDIDATE_ATTEMPTS)
 
-    # -- resuming a chain across runs ------------------------------------------------------------------------
-    def _carry_load(self):
-        """Take the candidates an earlier run finished, when this run is the same transaction on the same chain.
+    # -- durable per-candidate records, and resuming a chain from them -------------------------------------------
+    # A container restart used to erase a whole run: fifteen hours of analysis lived only in this process. Each finished
+    # candidate is now written to a JSON line the moment it finishes, and a later run reads those lines back and carries
+    # on from the first candidate that has no line. One candidate is the shortest thing that can be lost.
 
-        Never raises: an unreadable, foreign or older-format carry is reported and the run goes on cold, because a
-        resume that cannot be trusted must not quietly change what the report means."""
+    def _candidate_record(self, identities, ok, reason, tokens):
+        """What one finished candidate leaves behind: its verdicts, why it failed when it did, and what it cost."""
+        findings = {}
+        for identity in identities:
+            if identity in self.potentially_vulnerable_functions:
+                findings[identity] = deepcopy(self.potentially_vulnerable_functions[identity])
+        log = self.__dict__.get('reduction_log', {}) or {}
+        rejections = self.__dict__.get('verdict_rejections', {}) or {}
+        return {
+            # The transaction and chain ride on every line: a record of another transaction must never be carried in,
+            # because the findings were grounded in that transaction's trace.
+            'txn_hash': getattr(self, 'txn_hash', ''),
+            'chain': getattr(self, 'chain', ''),
+            'identities': list(identities),
+            'ok': bool(ok),
+            'reason': str(reason or '')[:300],
+            'tokens': int(tokens or 0),
+            'finished_at': time.time(),
+            'findings': findings,
+            'reduction_log': {i: deepcopy(log[i]) for i in identities if i in log},
+            'verdict_rejections': {k: deepcopy(v) for k, v in rejections.items()
+                                   if any(i in str(k) for i in identities)},
+        }
+
+    def _carry_append(self, record):
+        """Append one finished candidate to this run's record file, so a restart costs that candidate at most."""
+        carry_out = getattr(self, 'carry_out', '')
+        if not carry_out:
+            return
+        try:
+            os.makedirs(os.path.dirname(carry_out) or '.', exist_ok=True)
+            with open(carry_out, 'a', encoding='utf-8') as fh:
+                fh.write(json.dumps(record, default=str) + '\n')
+                fh.flush()
+                os.fsync(fh.fileno())
+            self.candidates_done = getattr(self, 'candidates_done', 0) + 1
+            print(f"         [candidates] {self.candidates_done} recorded "
+                  f"({'analysed' if record['ok'] else 'failed'}, {record['tokens']} tokens)", flush=True)
+        except Exception as exc:                       # noqa: BLE001 - losing the record costs time, never the run
+            print(f"         ! could not write the candidate record ({type(exc).__name__}): a restart would lose this run",
+                  flush=True)
+
+    def _carry_load(self):
+        """Take the candidates an earlier run of this same transaction and chain already finished.
+
+        Never raises: an unreadable, foreign or older record is reported and the run goes on cold, because a resume that
+        cannot be trusted must not quietly change what the report means."""
         self.resumed_from = None
         self.carried_identities = set()
+        self.candidates_done = 0
         carry_in = getattr(self, 'carry_in', '')
         if not carry_in:
             return
         try:
-            with open(carry_in, 'rb') as fh:
-                payload = pickle.load(fh)
+            with open(carry_in, 'r', encoding='utf-8') as fh:
+                lines = [line for line in fh.read().splitlines() if line.strip()]
         except FileNotFoundError:
-            print(f"         ↺ no carry file at {os.path.basename(carry_in)}: running cold", flush=True)
+            print(f"         \u21ba no candidate record at {os.path.basename(carry_in)}: running cold", flush=True)
             return
-        except Exception as exc:                       # noqa: BLE001 - a damaged carry is a cold run, never a crash
-            print(f"         ↺ carry file could not be read ({type(exc).__name__}): running cold", flush=True)
+        except Exception as exc:                       # noqa: BLE001 - a damaged record is a cold run, never a crash
+            print(f"         \u21ba candidate record could not be read ({type(exc).__name__}): running cold", flush=True)
             return
-        if not isinstance(payload, dict) or payload.get('version') != CARRY_VERSION:
-            print("         ↺ carry file is from another version: running cold", flush=True)
+        carried, skipped = 0, 0
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                skipped += 1
+                continue
+            identities = [i for i in (record.get('identities') or []) if isinstance(i, str)]
+            if not identities:
+                skipped += 1
+                continue
+            if (str(record.get('txn_hash') or '').lower() != str(getattr(self, 'txn_hash', '')).lower()
+                    or record.get('chain') != getattr(self, 'chain', '')):
+                skipped += 1
+                continue
+            for identity, findings in (record.get('findings') or {}).items():
+                self.potentially_vulnerable_functions[identity] = findings
+            for identity, entry in (record.get('reduction_log') or {}).items():
+                self.reduction_log[identity] = entry
+            for key, entry in (record.get('verdict_rejections') or {}).items():
+                self.verdict_rejections[key] = entry
+            if record.get('ok'):
+                for identity in identities:
+                    if identity not in self.examined_function_memo:
+                        self.examined_function_memo.append(identity)
+                    self.carried_identities.add(identity)
+            else:
+                # A candidate that failed in the earlier run is still a named gap, not a retry: it keeps its reason.
+                for identity in identities:
+                    self.failed_function_memo[identity] = self.MAX_CANDIDATE_ATTEMPTS
+                    self.unresolved_failures[identity] = record.get('reason') or 'failed in an earlier run'
+                    self.carried_identities.add(identity)
+            carried += 1
+        if not carried:
+            print("         \u21ba candidate record held nothing usable: running cold", flush=True)
             return
-        if payload.get('txn_hash', '').lower() != (self.txn_hash or '').lower() or payload.get('chain') != self.chain:
-            print(f"         ↺ carry file is for {payload.get('txn_hash', '?')[:12]} on {payload.get('chain', '?')}: "
-                  f"running cold", flush=True)
-            return
-        state = payload.get('state') or {}
-        for field in _CARRY_STATE_FIELDS:
-            if field in state:
-                setattr(self, field, deepcopy(state[field]))
-        examined = [i for i in (payload.get('examined') or []) if isinstance(i, str)]
-        for identity in examined:
-            if identity not in self.examined_function_memo:
-                self.examined_function_memo.append(identity)
-        self.carried_identities = set(examined)
         self.resumed_from = {
             'run': getattr(self, 'carry_in_label', '') or 'an earlier run',
-            'saved_at': payload.get('saved_at'),
-            'candidates': len(examined),
+            'candidates': carried,
+            'analysed': len([i for i in self.examined_function_memo if i in self.carried_identities]),
+            'skipped_lines': skipped,
         }
-        print(f"         ↺ resuming from {self.resumed_from['run']}: {len(examined)} candidate(s) already analysed, "
-              f"skipping them", flush=True)
-
-    def _carry_save(self):
-        """Write the candidates finished so far, so a run that is stopped later still hands them on."""
-        carry_out = getattr(self, 'carry_out', '')
-        if not carry_out:
-            return
-        payload = {
-            'version': CARRY_VERSION,
-            'txn_hash': self.txn_hash,
-            'chain': self.chain,
-            'saved_at': time.time(),
-            'examined': list(self.examined_function_memo),
-            'state': {field: getattr(self, field, None) for field in _CARRY_STATE_FIELDS},
-        }
-        tmp = carry_out + '.tmp'
-        try:
-            os.makedirs(os.path.dirname(carry_out) or '.', exist_ok=True)
-            with open(tmp, 'wb') as fh:
-                pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp, carry_out)
-        except Exception as exc:                       # noqa: BLE001 - losing the carry costs time, never the run
-            print(f"         ! could not write the carry file ({type(exc).__name__}): the next run will start cold", flush=True)
+        print(f"         \u21ba resuming from {self.resumed_from['run']}: {carried} candidate(s) already recorded "
+              f"({self.resumed_from['analysed']} analysed), skipping them", flush=True)
 
     def _capture_candidate_attempt_state(self):
         """Capture an isolated baseline of mutable per-candidate analysis state."""
@@ -1791,6 +1838,7 @@ class FunctionAnalyzer:
         last_detail = "candidate analysis did not complete"
         attempts_used = 0
 
+        tokens_at_start = tokens_spent()
         for attempt in range(self.MAX_CANDIDATE_ATTEMPTS):
             attempts_used += 1
 
@@ -1831,7 +1879,7 @@ class FunctionAnalyzer:
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
                 self._record_evidence_gaps()
-                self._carry_save()
+                self._carry_append(self._candidate_record(identities, True, '', tokens_spent() - tokens_at_start))
                 return None
 
         # Restore the original state after total failure. In particular, findings
@@ -1849,6 +1897,7 @@ class FunctionAnalyzer:
             f"{attempts_used} attempt(s) used "
             f"(maximum {self.MAX_CANDIDATE_ATTEMPTS})."
         )
+        self._carry_append(self._candidate_record(identities, False, last_detail, tokens_spent() - tokens_at_start))
         return last_detail
 
     # A candidate that only ever failed on the provider is skipped, not fatal: the run finishes with a partial report that

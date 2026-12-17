@@ -1,62 +1,81 @@
-"""Resuming a chain across runs: the candidates an earlier run finished are carried into the next one, and only then."""
-import os
+"""A container restart costs one candidate, not the run: every finished candidate is written as it lands, and a later
+run of the same transaction carries on from the first candidate with no record."""
+import json
 
-from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer, CARRY_VERSION, _CARRY_STATE_FIELDS
+from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer, _CARRY_STATE_FIELDS
 
 
-def _bare_analyzer(txn_hash="0x" + "ab" * 32, chain="ethereum", carry_out="", carry_in="", label=""):
-    """An analyzer with no agents: the carry helpers only read and write the fields this test sets."""
+def _bare_analyzer(txn_hash="0x" + "ab" * 32, chain="eth", carry_out="", carry_in="", label=""):
+    """An analyzer with no agents: the record helpers only read and write the fields this test sets."""
     a = object.__new__(FunctionAnalyzer)
     a.txn_hash, a.chain = txn_hash, chain
     a.carry_out, a.carry_in, a.carry_in_label = carry_out, carry_in, label
     a.resumed_from = None
     a.carried_identities = set()
+    a.candidates_done = 0
     a.examined_function_memo = []
+    a.failed_function_memo = {}
+    a.unresolved_failures = {}
     for field in _CARRY_STATE_FIELDS:
         setattr(a, field, {})
     return a
 
 
-def test_a_finished_candidate_is_carried_into_the_next_run(tmp_path):
-    carry = str(tmp_path / "carry.pkl")
-    first = _bare_analyzer(carry_out=carry)
-    first.potentially_vulnerable_functions = {"mint@0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
-    first.reduction_log = {"mint@0xabc": ["reduced to fit"]}
-    first.examined_function_memo = ["mint@0xabc", "swap@0xdef"]
-    first._carry_save()
+def test_a_finished_candidate_is_written_the_moment_it_finishes(tmp_path):
+    record = str(tmp_path / "candidates.jsonl")
+    a = _bare_analyzer(carry_out=record)
+    a.potentially_vulnerable_functions = {"mint@0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
+    a.reduction_log = {"mint@0xabc": ["reduced to fit"]}
+    a._carry_append(a._candidate_record(["mint@0xabc"], True, "", 1234))
 
-    second = _bare_analyzer(carry_in=carry, label="run-one")
+    lines = [json.loads(l) for l in open(record).read().splitlines() if l.strip()]
+    assert len(lines) == 1
+    assert lines[0]["identities"] == ["mint@0xabc"] and lines[0]["ok"] is True and lines[0]["tokens"] == 1234
+    assert lines[0]["findings"]["mint@0xabc"][0]["evidence"] == "reentrancy"
+
+
+def test_the_next_run_carries_the_recorded_candidates_and_their_verdicts(tmp_path):
+    record = str(tmp_path / "candidates.jsonl")
+    first = _bare_analyzer(carry_out=record)
+    first.potentially_vulnerable_functions = {"mint@0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
+    first._carry_append(first._candidate_record(["mint@0xabc"], True, "", 900))
+    first._carry_append(first._candidate_record(["swap@0xdef"], False, "ProviderFailure: timeout", 300))
+
+    second = _bare_analyzer(carry_in=record, label="run-one")
     second._carry_load()
 
     assert second.resumed_from["run"] == "run-one" and second.resumed_from["candidates"] == 2
-    assert second.examined_function_memo == ["mint@0xabc", "swap@0xdef"]
+    assert "mint@0xabc" in second.examined_function_memo
     assert second.potentially_vulnerable_functions["mint@0xabc"][0]["evidence"] == "reentrancy"
+    # A candidate that failed keeps its reason instead of being silently retried or silently dropped.
+    assert second.unresolved_failures["swap@0xdef"] == "ProviderFailure: timeout"
+    assert second.failed_function_memo["swap@0xdef"] == second.MAX_CANDIDATE_ATTEMPTS
     assert second.carried_identities == {"mint@0xabc", "swap@0xdef"}
 
 
-def test_a_carry_for_another_transaction_is_refused(tmp_path):
-    carry = str(tmp_path / "carry.pkl")
-    first = _bare_analyzer(carry_out=carry)
-    first.examined_function_memo = ["mint@0xabc"]
-    first._carry_save()
+def test_a_record_of_another_transaction_is_refused(tmp_path):
+    record = str(tmp_path / "candidates.jsonl")
+    first = _bare_analyzer(carry_out=record)
+    first._carry_append(first._candidate_record(["mint@0xabc"], True, "", 10))
 
-    other = _bare_analyzer(txn_hash="0x" + "cd" * 32, carry_in=carry, label="run-one")
+    other = _bare_analyzer(txn_hash="0x" + "cd" * 32, carry_in=record, label="run-one")
     other._carry_load()
     assert other.resumed_from is None and other.examined_function_memo == []
 
 
-def test_a_carry_from_another_version_is_refused(tmp_path):
-    import pickle
-    carry = str(tmp_path / "carry.pkl")
-    with open(carry, "wb") as fh:
-        pickle.dump({"version": CARRY_VERSION + 1, "txn_hash": "0x" + "ab" * 32, "chain": "ethereum",
-                     "examined": ["mint@0xabc"], "state": {}}, fh)
-    a = _bare_analyzer(carry_in=carry, label="run-one")
-    a._carry_load()
-    assert a.resumed_from is None and a.examined_function_memo == []
+def test_a_damaged_line_does_not_lose_the_rest(tmp_path):
+    record = str(tmp_path / "candidates.jsonl")
+    first = _bare_analyzer(carry_out=record)
+    first._carry_append(first._candidate_record(["mint@0xabc"], True, "", 10))
+    with open(record, "a") as fh:
+        fh.write("{not json\n")
+
+    second = _bare_analyzer(carry_in=record, label="run-one")
+    second._carry_load()
+    assert second.resumed_from["candidates"] == 1 and second.resumed_from["skipped_lines"] == 1
 
 
-def test_a_missing_carry_file_is_a_cold_run_not_an_error(tmp_path):
-    a = _bare_analyzer(carry_in=str(tmp_path / "nope.pkl"), label="run-one")
+def test_a_missing_record_is_a_cold_run_not_an_error(tmp_path):
+    a = _bare_analyzer(carry_in=str(tmp_path / "nope.jsonl"), label="run-one")
     a._carry_load()
     assert a.resumed_from is None

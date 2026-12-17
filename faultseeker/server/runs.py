@@ -58,6 +58,8 @@ class Run:
         self.provider = ""
         self.key_check = ""
         self.resume_from = ""            # id of the run whose finished candidates this run carries, when resuming
+        self.candidates = []             # one compact record per finished candidate, for the off-box record
+        self.candidates_pushed = 0       # how many of them the history repository already has
         self.connection_errors = 0
         self.state = "running"
         self.created_at = time.time()
@@ -416,6 +418,8 @@ class RunManager:
             # so a timeout that our own retry ladder then recovered from, or one that only ended one candidate, must not add
             # up across a healthy run: three such lines used to end a 79-minute scroll run at function 3 of 70.
             run.connection_errors = 0
+        if progress.CANDIDATES_LINE.match(stripped):
+            self._collect_candidates(run)
         memory = progress.MEMORY_LINE.match(stripped)
         if memory:
             run.memory = f"{memory.group(1).strip()}: peak RSS {memory.group(2)} MB"
@@ -465,10 +469,20 @@ class RunManager:
         out_path = self._dir(run.id) / "result.raw.json"
         cmd = [sys.executable, "-u", "-m", settings.WORKER_MODULE, "--hash", run.txn_hash,
                "--chain", run.chain, "--model", run.model, "--out", str(out_path),
-               "--carry-out", str(self._dir(run.id) / "carry.pkl")]
+               "--carry-out", str(self._dir(run.id) / "candidates.jsonl")]
         if run.resume_from:
             # The candidates an earlier run finished travel with the transaction, not with the run: same hash, same chain.
-            cmd += ["--carry-in", str(self._dir(run.resume_from) / "carry.pkl"), "--carry-in-label", run.resume_from]
+            # The instance has no disk, so the record comes back from the history repository when it is not on the box.
+            source = self._dir(run.resume_from) / "candidates.jsonl"
+            if not source.exists():
+                text = await asyncio.to_thread(history.fetch_candidates, run.resume_from)
+                if text:
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_text(text, encoding="utf-8")
+                    self._event(run, f"Recovered {len(text.splitlines())} candidate record(s) of run {run.resume_from}", "info")
+                else:
+                    self._event(run, f"No candidate record for run {run.resume_from}: this run starts cold", "warn")
+            cmd += ["--carry-in", str(source), "--carry-in-label", run.resume_from]
         timed_out = False
         try:
             if not self._stop_requested(run):               # cancelled / shutting down before spawn: never launch
@@ -521,6 +535,40 @@ class RunManager:
             await asyncio.wait_for(run.proc.stdout.read(), timeout=2)
         except Exception:    # noqa: BLE001 - best effort; the process is already dead
             pass
+
+    def _collect_candidates(self, run: Run):
+        """Keep the run's finished candidates in the record and push them off the box as they land.
+
+        One candidate is the shortest thing that can be lost to a container restart, so the push follows each one rather
+        than the five-minute record flush."""
+        path = self._dir(run.id) / "candidates.jsonl"
+        try:
+            lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except OSError:
+            return
+        records = []
+        for line in lines:
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                continue
+        run.candidates = [{"identities": r.get("identities"), "ok": r.get("ok"), "reason": r.get("reason"),
+                           "tokens": r.get("tokens"), "finished_at": r.get("finished_at")} for r in records]
+        if len(records) > run.candidates_pushed and history.enabled():
+            run.candidates_pushed = len(records)
+            self._spawn_candidates_push(run, "\n".join(lines) + "\n")
+
+    def _spawn_candidates_push(self, run: Run, text: str):
+        if not history.enabled():
+            return
+
+        async def push():
+            try:
+                await asyncio.to_thread(history.push_candidates, run.id, text)
+            except Exception as exc:                      # noqa: BLE001 - best effort only
+                log.warning("candidate record push failed for run %s: %s", run.id, exc)
+
+        self._tasks.add(asyncio.get_running_loop().create_task(push()))
 
     def _spawn_history_push(self, run: Run):
         """Push the run's record to the private history repository, without blocking the run."""

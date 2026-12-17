@@ -19,6 +19,16 @@ from datetime import datetime
 PROVIDER_ERROR_TEXT = "An error occurred."      # what _send_message returns when the provider call itself failed
 
 
+# Tokens charged by this process so far. The per-candidate persistence needs to know what one candidate cost, and the
+# provider only tells us per call.
+_TOKENS_SPENT = 0
+
+
+def tokens_spent() -> int:
+    """Total tokens every provider call in this process has been charged for."""
+    return _TOKENS_SPENT
+
+
 def _report_usage(completion, label=""):
     """One line per provider call with the tokens the provider says it charged.
 
@@ -34,6 +44,8 @@ def _report_usage(completion, label=""):
     total = getattr(usage, "total_tokens", None)
     if prompt is None and completion_tokens is None:
         return
+    global _TOKENS_SPENT
+    _TOKENS_SPENT += int(total if total is not None else (prompt or 0) + (completion_tokens or 0))
     step = f"{label} " if label else ""
     print(f"      [tokens] {step}prompt {prompt or 0}, completion {completion_tokens or 0}, total {total or ((prompt or 0) + (completion_tokens or 0))}", flush=True)
 
