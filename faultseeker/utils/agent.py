@@ -636,6 +636,11 @@ class GPTAgent(AbstractAgent):
             raise ProviderConfigError(f"No API key for provider '{model.provider.id}': set {key_env} in the environment or in .env.")
         self._client = OpenAI(api_key=api_key or 'no-key-required', base_url=model.base_url,
                               max_retries=model.provider.max_retries, timeout=model.provider.timeout_seconds)
+        if not api_key:
+            # A keyless provider serves anonymous calls and refuses any Authorization header it did not issue:
+            # OVHcloud answers "Bearer no-key-required" with 403 authentication failed. An empty api_key makes the
+            # client send no Authorization header at all, which is the anonymous request the endpoint expects.
+            self._client.api_key = ""
         super().__init__(task, model_name=model.model_id)
 
     def _request_params(self, temperature):

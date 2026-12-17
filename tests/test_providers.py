@@ -40,7 +40,8 @@ def agent_for(monkeypatch, model_id, **env):
 def test_shipped_registry_has_no_secrets_and_no_invented_endpoints():
     text = (providers.DEFAULT_MODELS_FILE).read_text()
     data = json.loads(text)
-    assert set(data["providers"]) == {"openai", "ollama", "codex_proxy", "mercury", "milionseek", "nvidia"}
+    assert set(data["providers"]) == {"openai", "ollama", "codex_proxy", "mercury", "milionseek", "nvidia",
+                                      "ovh", "freeai"}
     assert "sk-" not in text and "Bearer" not in text
     for pid in ("codex_proxy", "mercury"):
         p = data["providers"][pid]
@@ -248,3 +249,39 @@ def test_an_unknown_model_is_an_error_not_a_silent_ollama_call():
 def test_function_hash_check_is_anchored():
     assert utils.is_function_hash("2fbebd38") and utils.is_function_hash("0x2fbebd38") and utils.is_function_hash("A9059CBB")
     assert not utils.is_function_hash("deadbeefToken") and not utils.is_function_hash("transfer") and not utils.is_function_hash("2fbebd3")
+
+
+# ---- keyless (anonymous) providers --------------------------------------------------------------------
+def test_keyless_provider_sends_no_authorization_header(monkeypatch):
+    """A provider with no api_key_env is anonymous: it refuses any Authorization header it did not issue.
+
+    Provenance: OVHcloud AI Endpoints answered the OpenAI SDK's placeholder "Bearer no-key-required" with
+    403 authentication failed, killing the run at the address-classification stage with provider_forbidden.
+    The client must send no Authorization header at all for a keyless provider.
+    """
+    import httpx
+    import faultseeker.utils.agent as agent_module
+
+    path = write_registry(pathlib_tmp := __import__("pathlib").Path(__import__("tempfile").mkdtemp()), {
+        "providers": {"anon": {"label": "Anonymous", "type": "openai_compatible",
+                               "base_url": "https://anon.invalid/v1", "key_validation": "none"}},
+        "models": [{"id": "anon-model", "label": "Anon", "provider": "anon", "model": "Anon-1"}],
+    })
+    monkeypatch.setenv("FAULTSEEKER_MODELS_FILE", str(path))
+    agent = agent_for(monkeypatch, "anon-model")
+    assert agent._client.api_key == ""
+    seen = {}
+
+    def spy(request):
+        seen["auth"] = request.headers.get("authorization")
+        raise httpx.ConnectError("spy", request=request)
+
+    agent._client = agent_module.OpenAI(api_key="no-key-required", base_url="https://anon.invalid/v1",
+                                       max_retries=0, timeout=5,
+                                       http_client=httpx.Client(transport=httpx.MockTransport(spy)))
+    agent._client.api_key = ""
+    try:
+        agent._client.chat.completions.create(model="Anon-1", messages=[{"role": "user", "content": "x"}], max_tokens=5)
+    except Exception:
+        pass
+    assert seen.get("auth") is None
