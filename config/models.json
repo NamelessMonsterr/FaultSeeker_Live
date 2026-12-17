@@ -45,19 +45,231 @@
       "public_endpoint": true,
       "timeout_seconds": 600,
       "requests_per_minute": 36,
-      "fallback_models": ["stepfun-ai/step-5-preview"]
+      "fallback_models": [
+        "stepfun-ai/step-5-preview"
+      ]
+    },
+    "ovh": {
+      "label": "OVHcloud AI Endpoints (anonymous)",
+      "type": "openai_compatible",
+      "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+      "key_validation": "none",
+      "public_endpoint": true,
+      "timeout_seconds": 300,
+      "requests_per_minute": 1.8,
+      "fallback_models": [
+        "Qwen3.6-27B",
+        "Qwen3.5-397B-A17B"
+      ]
+    },
+    "freeai": {
+      "label": "FreeAI",
+      "type": "openai_compatible",
+      "base_url": "https://www.freeai.com/api/v1",
+      "api_key_env": "FREEAI_API_KEY",
+      "key_validation": "models_list",
+      "public_endpoint": true,
+      "timeout_seconds": 600,
+      "requests_per_minute": 60,
+      "fallback_models": [
+        "auto/chat:free"
+      ]
     }
   },
   "models": [
-    {"id": "gpt-4o-mini", "label": "GPT-4o mini", "provider": "openai", "model": "gpt-4o-mini", "params": {"temperature": "pass"}, "limits": {"context_tokens": 128000, "max_output_tokens": 16384, "source": "https://developers.openai.com/api/docs/models/gpt-4o-mini", "verified": "2026-11-18"}},
-    {"id": "gpt-4o", "label": "GPT-4o", "provider": "openai", "model": "gpt-4o", "params": {"temperature": "pass"}, "limits": {"context_tokens": 128000, "max_output_tokens": 16384, "source": "https://developers.openai.com/api/docs/models/gpt-4o", "verified": "2026-11-18"}},
-    {"id": "gpt-4.1-mini", "label": "GPT-4.1 mini", "provider": "openai", "model": "gpt-4.1-mini", "params": {"temperature": "pass"}, "limits": {"context_tokens": 1047576, "max_output_tokens": 32768, "source": "https://developers.openai.com/api/docs/models/gpt-4.1-mini", "verified": "2026-11-18"}},
-    {"id": "gpt-4.1", "label": "GPT-4.1", "provider": "openai", "model": "gpt-4.1", "params": {"temperature": "pass"}, "limits": {"context_tokens": 1047576, "max_output_tokens": 32768, "source": "https://developers.openai.com/api/docs/models/gpt-4.1", "verified": "2026-11-18"}},
-    {"id": "codex-proxy", "label": "Codex proxy", "provider": "codex_proxy", "model_env": "CODEX_PROXY_MODEL", "params": {"temperature": {"env": "CODEX_PROXY_TEMPERATURE", "type": "float", "when_unset": "omit"}}},
-    {"id": "mercury", "label": "Inception Mercury", "provider": "mercury", "model_env": "MERCURY_MODEL", "params": {"temperature": {"env": "MERCURY_TEMPERATURE", "type": "float", "when_unset": "omit"}}},
-    {"id": "deepseek-v4.1-flash-free", "label": "DeepSeek V4.1 Flash (100milionseek)", "provider": "milionseek", "model": "deepseek-v4.1-flash-free", "params": {"temperature": "pass"}, "limits": {"context_tokens": 198000, "max_output_tokens": 65536, "source": "https://100milionseek.top/v1/models", "verified": "2026-11-23"}},
-    {"id": "glm-5.3-flash-nim", "label": "GLM-5.3 Flash (NVIDIA NIM)", "provider": "nvidia", "model": "z-ai/glm-5.3-flash", "params": {"temperature": "pass", "reasoning_effort": "low"}, "limits": {"context_tokens": 1048576, "max_output_tokens": 4096, "source": "https://docs.api.nvidia.com/nim/reference/z-ai-glm-5-3-flash", "verified": "2026-12-16"}},
-    {"id": "nemotron-3-ultra-nim", "label": "Nemotron 3 Ultra (NVIDIA NIM)", "provider": "nvidia", "model": "nvidia/nemotron-3-ultra-550b-a55b", "params": {"temperature": "pass", "reasoning_effort": "low"}, "limits": {"context_tokens": 1048576, "max_output_tokens": 32768, "source": "https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-ultra-550b-a55b", "verified": "2026-12-16"}},
-    {"id": "qwen4-35b-nim", "label": "Qwen 4 35B A3B (NVIDIA NIM)", "provider": "nvidia", "model": "qwen/qwen4-35b-a3b", "params": {"temperature": "pass", "reasoning_effort": "low"}, "limits": {"context_tokens": 1048576, "max_output_tokens": 32768, "source": "https://integrate.api.nvidia.com/v1/models (context_window field)", "verified": "2026-12-16"}}
+    {
+      "id": "gpt-4o-mini",
+      "label": "GPT-4o mini",
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 128000,
+        "max_output_tokens": 16384,
+        "source": "https://developers.openai.com/api/docs/models/gpt-4o-mini",
+        "verified": "2026-11-18"
+      }
+    },
+    {
+      "id": "gpt-4o",
+      "label": "GPT-4o",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 128000,
+        "max_output_tokens": 16384,
+        "source": "https://developers.openai.com/api/docs/models/gpt-4o",
+        "verified": "2026-11-18"
+      }
+    },
+    {
+      "id": "gpt-4.1-mini",
+      "label": "GPT-4.1 mini",
+      "provider": "openai",
+      "model": "gpt-4.1-mini",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 1047576,
+        "max_output_tokens": 32768,
+        "source": "https://developers.openai.com/api/docs/models/gpt-4.1-mini",
+        "verified": "2026-11-18"
+      }
+    },
+    {
+      "id": "gpt-4.1",
+      "label": "GPT-4.1",
+      "provider": "openai",
+      "model": "gpt-4.1",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 1047576,
+        "max_output_tokens": 32768,
+        "source": "https://developers.openai.com/api/docs/models/gpt-4.1",
+        "verified": "2026-11-18"
+      }
+    },
+    {
+      "id": "codex-proxy",
+      "label": "Codex proxy",
+      "provider": "codex_proxy",
+      "model_env": "CODEX_PROXY_MODEL",
+      "params": {
+        "temperature": {
+          "env": "CODEX_PROXY_TEMPERATURE",
+          "type": "float",
+          "when_unset": "omit"
+        }
+      }
+    },
+    {
+      "id": "mercury",
+      "label": "Inception Mercury",
+      "provider": "mercury",
+      "model_env": "MERCURY_MODEL",
+      "params": {
+        "temperature": {
+          "env": "MERCURY_TEMPERATURE",
+          "type": "float",
+          "when_unset": "omit"
+        }
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-free",
+      "label": "DeepSeek V4.1 Flash (100milionseek)",
+      "provider": "milionseek",
+      "model": "deepseek-v4.1-flash-free",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 198000,
+        "max_output_tokens": 65536,
+        "source": "https://100milionseek.top/v1/models",
+        "verified": "2026-11-23"
+      }
+    },
+    {
+      "id": "glm-5.3-flash-nim",
+      "label": "GLM-5.3 Flash (NVIDIA NIM)",
+      "provider": "nvidia",
+      "model": "z-ai/glm-5.3-flash",
+      "params": {
+        "temperature": "pass",
+        "reasoning_effort": "low"
+      },
+      "limits": {
+        "context_tokens": 1048576,
+        "max_output_tokens": 4096,
+        "source": "https://docs.api.nvidia.com/nim/reference/z-ai-glm-5-3-flash",
+        "verified": "2026-12-16"
+      }
+    },
+    {
+      "id": "nemotron-3-ultra-nim",
+      "label": "Nemotron 3 Ultra (NVIDIA NIM)",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "params": {
+        "temperature": "pass",
+        "reasoning_effort": "low"
+      },
+      "limits": {
+        "context_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "source": "https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-ultra-550b-a55b",
+        "verified": "2026-12-16"
+      }
+    },
+    {
+      "id": "qwen4-35b-nim",
+      "label": "Qwen 4 35B A3B (NVIDIA NIM)",
+      "provider": "nvidia",
+      "model": "qwen/qwen4-35b-a3b",
+      "params": {
+        "temperature": "pass",
+        "reasoning_effort": "low"
+      },
+      "limits": {
+        "context_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "source": "https://integrate.api.nvidia.com/v1/models (context_window field)",
+        "verified": "2026-12-16"
+      }
+    },
+    {
+      "id": "qwen3.8-27b-ovh",
+      "label": "Qwen 3.8 27B (OVHcloud AI Endpoints, anonymous)",
+      "provider": "ovh",
+      "model": "Qwen3.8-27B",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 262144,
+        "max_output_tokens": 32768,
+        "source": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models (context_length, max_completion_tokens)",
+        "verified": "2026-12-18"
+      }
+    },
+    {
+      "id": "qwen3.6-27b-ovh",
+      "label": "Qwen 3.6 27B (OVHcloud AI Endpoints, anonymous)",
+      "provider": "ovh",
+      "model": "Qwen3.6-27B",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 262144,
+        "max_output_tokens": 32768,
+        "source": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models (context_length, max_completion_tokens)",
+        "verified": "2026-12-18"
+      }
+    },
+    {
+      "id": "freeai-auto-coding",
+      "label": "FreeAI auto (best free coding model with capacity)",
+      "provider": "freeai",
+      "model": "auto/coding:free",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 128000,
+        "max_output_tokens": 32768,
+        "source": "https://www.freeai.com/api/v1/models (context_length)",
+        "verified": "2026-12-18"
+      }
+    }
   ]
 }
