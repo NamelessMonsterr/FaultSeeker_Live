@@ -555,16 +555,21 @@ class RunManager:
         run.candidates = [{"identities": r.get("identities"), "ok": r.get("ok"), "reason": r.get("reason"),
                            "tokens": r.get("tokens"), "finished_at": r.get("finished_at")} for r in records]
         if len(records) > run.candidates_pushed and history.enabled():
-            run.candidates_pushed = len(records)
-            self._spawn_candidates_push(run, "\n".join(lines) + "\n")
+            # Only a successful push advances the counter: a failed one used to be skipped for good, so the off-box
+            # record could lag a candidate behind - and that record is what a resume after a restart reads.
+            self._spawn_candidates_push(run, "\n".join(lines) + "\n", len(records))
 
-    def _spawn_candidates_push(self, run: Run, text: str):
+    def _spawn_candidates_push(self, run: Run, text: str, count: int = 0):
         if not history.enabled():
             return
 
         async def push():
             try:
-                await asyncio.to_thread(history.push_candidates, run.id, text)
+                pushed = await asyncio.to_thread(history.push_candidates, run.id, text)
+                if pushed:
+                    run.candidates_pushed = max(run.candidates_pushed, count)
+                else:
+                    log.warning("candidate record push for run %s did not land; it is retried on the next candidate", run.id)
             except Exception as exc:                      # noqa: BLE001 - best effort only
                 log.warning("candidate record push failed for run %s: %s", run.id, exc)
 
