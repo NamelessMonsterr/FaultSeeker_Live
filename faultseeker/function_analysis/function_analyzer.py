@@ -1157,6 +1157,35 @@ class FunctionAnalyzer:
                 retryable=retryable
             ) from None  # no chaining: the raw provider text stays out of tracebacks
 
+    def _implementation_candidates(self):
+        """Functions the transaction calls that the candidate selection dropped, as candidates in their own right.
+
+        Two things get lost otherwise. A proxy's call is recorded against the proxy address, so the code that runs is
+        never a candidate (the Euler chain analysed donateToReserves only as "36f022aa@0xe025e3ca", a forwarder). And
+        selection keeps one representative per pattern, so a called contract can vanish entirely: the model itself named
+        36f022aa_0xbb0d4bb6 in its verdict and the analysis rejected it as "not a candidate of this analysis", because
+        0xbb0d4bb6 was never in the list even though the trace calls it and its verified ABI names the function.
+
+        Every call the trace records whose selector its own contract's ABI can name becomes a candidate at that
+        address, so nothing the transaction actually calls is left unnamed and unjudged.
+        """
+        out = []
+        calls = (self.txn_seq or {}).get('address_calls') or {}
+        edges = getattr(self, 'proxy_implementations', None) or {}
+        for address, functions in calls.items():
+            for function in functions or []:
+                if not is_bare_selector(function):
+                    continue
+                named = signature_lookup.name_for_selector(self._chain_id(), address, function)
+                if not named and address in edges:
+                    named = signature_lookup.name_for_selector(self._chain_id(), edges[address], function)
+                if not named:
+                    continue
+                identity = self._identity(named, address)
+                if identity not in out:
+                    out.append(identity)
+        return out
+
     @staticmethod
     def _source_entries_for_selector(by_name, selector):
         """The parsed functions of one contract whose signature hashes to `selector` (empty when none can be proven)."""
@@ -1565,7 +1594,16 @@ class FunctionAnalyzer:
                             if f in self.address_calls_with_created_contract_in_params
                             or self._split_function_key(f)[0] in self.address_calls_with_created_contract_in_params]
 
-        total_functions = len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params) + len(selected_functions)
+        implementation_candidates = [i for i in self._implementation_candidates()
+                                    if self._candidate_pending(i)]
+        total_functions = (len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params)
+                           + len(selected_functions) + len(implementation_candidates))
+        print('candidates to be analyzed (named, by address):', {
+            'repeated_patterns': [self._call_identity(i) for pat in self.repeated_patterns for i in (pat.get('pattern') or [])],
+            'selected_functions': sorted(selected_functions),
+            'created_contract_params': sorted(selected_functions_with_created_contract_in_params),
+            'trace_functions_kept_whole': implementation_candidates,
+        })
         current = 0
         print('repeated patterns to be analyzed:', self.repeated_patterns)
         for repeated_pattern in self.repeated_patterns:
@@ -1602,6 +1640,24 @@ class FunctionAnalyzer:
                 'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
                 'current_understanding': self.understanding_result
             }
+        print('implementation functions to be analyzed (proxy -> code that runs):', implementation_candidates)
+        for identity in implementation_candidates:
+            function, address = identity.rsplit('@', 1)
+            current += 1
+            print(f"         [{current}/{total_functions}] Analyzing {function} (proxy implementation)...")
+            self.task_tree = ''
+            self.function_call_info_summary = {}
+            self.current_task = ''
+            self.processing_result = ''
+            self.children_call_memo_single = {}
+            related = self._retrieve_related_info(address, function)
+            self.function_call_info_summary = {
+                'function': function, 'address': address,
+                'function_call_related_info': {f"{function}::{address}": related} if related else {},
+            }
+            self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+            if self._run_candidate([identity], 'proxy implementation'):
+                continue
         print('functions with created contract in params to be analyzed:', selected_functions_with_created_contract_in_params)
         for function in selected_functions_with_created_contract_in_params:
             # Keys of this mapping are bare function names; an underscore is part of the name, never a separator.
