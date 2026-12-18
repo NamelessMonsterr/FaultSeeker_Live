@@ -46,3 +46,16 @@ def test_an_unnamable_selector_does_not_become_a_candidate():
 def test_a_named_call_is_not_duplicated():
     a = _analyzer({}, {ETOKEN: ["donateToReserves"]}, None)
     assert a._implementation_candidates() == []
+
+
+def test_the_candidate_list_print_does_not_use_a_ranker_only_helper():
+    """The list is printed from the analyzer, which has no _call_identity: that helper lives on the ranker.
+
+    It crashed a live run with AttributeError before the first candidate started. The identity is built inline now, so
+    this pins that the analyzer's source contains no such call.
+    """
+    import inspect
+    from faultseeker.function_analysis import function_analyzer as mod
+    src = inspect.getsource(mod)
+    assert "self._call_identity(" not in src
+    assert "candidates to be analyzed (named, by address):" in src

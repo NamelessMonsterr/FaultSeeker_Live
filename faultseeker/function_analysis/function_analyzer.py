@@ -1599,7 +1599,7 @@ class FunctionAnalyzer:
         total_functions = (len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params)
                            + len(selected_functions) + len(implementation_candidates))
         print('candidates to be analyzed (named, by address):', {
-            'repeated_patterns': [self._call_identity(i) for pat in self.repeated_patterns for i in (pat.get('pattern') or [])],
+            'repeated_patterns': [f"{i.get('function')}@{str(i.get('address') or '').lower()}" for pat in self.repeated_patterns for i in (pat.get('pattern') or [])],
             'selected_functions': sorted(selected_functions),
             'created_contract_params': sorted(selected_functions_with_created_contract_in_params),
             'trace_functions_kept_whole': implementation_candidates,
