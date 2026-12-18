@@ -99,9 +99,36 @@ def push_candidates(run_id: str, text: str) -> bool:
         return False
 
 
+def _token() -> str:
+    """The history token, under the name the deployment actually sets.
+
+    fetch_candidates used to read "FAULTSEKER_HISTORY_TOKEN" (one E), a name nothing sets, so the off-box
+    candidate record could never be read back and every resume after a restart started cold.
+    """
+    return os.environ.get("FAULTSEEKER_HISTORY_TOKEN", "").strip() or os.environ.get("FAULTSEKER_HISTORY_TOKEN", "").strip()
+
+
+def fetch_record(run_id: str):
+    """The run record an earlier run left off the box, or None when there is none."""
+    token = _token()
+    if not token or not run_id:
+        return None
+    try:
+        body = _request(f"{API}/repos/{repo()}/contents/{record_path(run_id)}", token, "GET")
+        return json.loads(base64.b64decode(body.get("content", "")).decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        log.warning("could not fetch the record of run %s: %s", run_id, exc)
+        return None
+    except Exception as exc:                                  # noqa: BLE001 - a missing record is a cold run
+        log.warning("could not fetch the record of run %s: %s", run_id, exc)
+        return None
+
+
 def fetch_candidates(run_id: str):
     """The candidate record an earlier run left off the box, or None when there is none."""
-    token = os.environ.get("FAULTSEKER_HISTORY_TOKEN", "").strip()
+    token = _token()
     if not token or not run_id:
         return None
     try:

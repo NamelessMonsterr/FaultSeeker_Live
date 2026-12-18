@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import keepalive, keycheck, presets, results, settings
+from . import history, keepalive, keycheck, presets, results, settings
 from ..utils import utils
 from .auth import COOKIE_NAME, AccessControl
 from .runs import BusyError, RunManager
@@ -277,10 +277,18 @@ async def create_run(request: Request):
     # Resuming: carry the candidates an earlier run of the SAME transaction and chain finished. Anything else is a cold run.
     resume_from = text_field(body, "resume_from") if body.get("resume_from") is not None else ""
     if resume_from:
+        # A restart wipes the in-memory run list, which is exactly when a resume is needed. The finished candidates
+        # live off the box, so a run that is gone from memory can still be resumed when its record is there and names
+        # the same transaction and network.
         previous = manager.runs.get(resume_from)
-        if previous is None:
-            raise ValidationError("resume_from", "That run is not on this server any more, so there is nothing to resume from.")
-        if previous.txn_hash.lower() != txn_hash.lower() or previous.chain != chain:
+        if previous is not None:
+            previous_hash, previous_chain = previous.txn_hash, previous.chain
+        else:
+            record = await asyncio.to_thread(history.fetch_record, resume_from)
+            if not record:
+                raise ValidationError("resume_from", "That run is not on this server any more, so there is nothing to resume from.")
+            previous_hash, previous_chain = str(record.get("txn_hash") or ""), str(record.get("chain") or "")
+        if previous_hash.lower() != txn_hash.lower() or previous_chain != chain:
             raise ValidationError("resume_from", "That run is a different transaction or network; it cannot be resumed.")
 
     # Every input is validated BEFORE any external call: a malformed request never triggers key validation.
