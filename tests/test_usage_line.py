@@ -79,5 +79,11 @@ def test_a_candidate_labels_every_agent_it_uses():
 
     stub = _Stub()
     with stub._candidate_scope("candidate(abc)"):
-        assert all(a._usage_label == "candidate(abc)" for a in stub._candidate_agents())
+        labels = {name: getattr(stub, name)._usage_label for name in
+                  ("reasoning_agent", "generation_agent", "processing_agent",
+                   "organization_agent", "children_call_filtering_agent", "agent")}
+        # Every call names its candidate and the agent that made it, so the log says which step spent the tokens.
+        assert all(label.startswith("candidate(abc)/") for label in labels.values())
+        assert len(set(labels.values())) == 6, "each agent's calls stay distinguishable"
+        assert labels["reasoning_agent"] == "candidate(abc)/reasoning"
     assert all(a._usage_label == "" for a in stub._candidate_agents())

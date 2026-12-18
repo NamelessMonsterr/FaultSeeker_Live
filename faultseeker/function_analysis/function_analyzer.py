@@ -1280,9 +1280,18 @@ class FunctionAnalyzer:
 
     @contextmanager
     def _candidate_scope(self, label):
+        """Label every call a candidate makes with the candidate AND the agent that made it.
+
+        A single label for the whole candidate hides which of the six agents spent the tokens, and that
+        is what a cost reduction has to act on: the run log now reads "candidate(...)/reasoning".
+        """
+        names = ("reasoning_agent", "generation_agent", "processing_agent", "organization_agent",
+                 "children_call_filtering_agent", "agent")
         with ExitStack() as stack:
-            for agent in self._candidate_agents():
-                stack.enter_context(agent.params_override(_label=label))
+            for name in names:
+                agent = getattr(self, name, None)
+                if agent is not None:
+                    stack.enter_context(agent.params_override(_label=f"{label}/{name.replace('_agent', '')}"))
             yield
 
     def _ranking_reply(self, prompt_text, effort):
