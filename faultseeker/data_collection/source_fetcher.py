@@ -49,9 +49,61 @@ def _write(sources: dict, root: str) -> int:
     return count
 
 
+
+def _etherscan_sources(chain_id: int, address: str):
+    """(sources, implementation) from Etherscan's verified-source endpoint, or (None, None).
+
+    Sourcify does not carry every verified contract. Euler's EToken is verified on Etherscan with 26 functions in its
+    ABI and has no Sourcify match, so every function in the Euler exploit came out as a bare selector:
+    donateToReserves(uint256,uint256) was analysed as "36f022aa". The explorer's reply carries the same file map the
+    Sourcify one does, either as a standard-json input or as a single Solidity blob.
+    """
+    key = os.environ.get("ETHERSCAN_API_KEY", "").strip()
+    base = os.environ.get("FAULTSEEKER_ETHERSCAN_URL", "https://api.etherscan.io/v2/api").rstrip("/")
+    url = (f"{base}?chainid={int(chain_id)}&module=contract&action=getsourcecode"
+           f"&address={address}&apikey={key}")
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "faultseeker/1.0"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            payload = json.loads(resp.read())
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        raise SourceUnavailable(f"Etherscan could not be reached ({type(getattr(exc, 'reason', exc)).__name__})")
+    rows = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None, None
+    row = rows[0]
+    implementation = str(row.get("Implementation") or "").strip() or None
+    raw = row.get("SourceCode") or ""
+    if not raw.strip():
+        return None, implementation
+    if raw.strip().startswith("{{"):
+        try:
+            parsed = json.loads(raw.strip()[1:-1])
+            sources = (parsed.get("sources") or {}) if isinstance(parsed, dict) else {}
+            if sources:
+                return {name: {"content": (item or {}).get("content", "")} for name, item in sources.items()}, implementation
+        except ValueError:
+            return None, implementation
+    name = str(row.get("ContractName") or "Contract").strip() or "Contract"
+    return {f"{name}.sol": {"content": raw}}, implementation
+
+
 def fetch(chain_id: int, address: str, output_dir: str, _depth: int = 0) -> int:
     base = os.environ.get("FAULTSEEKER_SOURCIFY_URL", "https://sourcify.dev/server").rstrip("/")
     data = _get(f"{base}/v2/contract/{chain_id}/{address}?fields=sources,proxyResolution")
+    if not data or not data.get("sources"):
+        # Sourcify has no match: ask the explorer before giving up, or every function in this contract stays a selector.
+        sources, implementation = _etherscan_sources(chain_id, address)
+        if sources:
+            root = os.path.abspath(output_dir)
+            count = _write(sources, os.path.join(root, address.lower()) if _depth else root)
+            if _depth == 0 and implementation:
+                try:
+                    count += fetch(chain_id, implementation, os.path.join(root, "Implementation"), 1)
+                except SourceUnavailable:
+                    pass
+            if count:
+                return count
     # Sourcify v2 answers a perfect match without a `match` field (it is null on some replies) while still returning
     # `sources`. The files are the evidence, so they are written whenever they are present; a reply with no sources
     # is the one that means "no verified match".
