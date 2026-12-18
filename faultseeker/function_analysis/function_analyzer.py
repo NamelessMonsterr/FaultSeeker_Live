@@ -1184,6 +1184,11 @@ class FunctionAnalyzer:
                     if source_code['content'] not in output_memo:
                         output_memo.append(source_code['content'])
                         output.append({'path':source_code['path'],'source_code':source_code['content']})
+        if not output:
+            # A proxy has no functions of its own: the code that runs lives at the address its dispatch() call reaches.
+            implementation = (getattr(self, 'proxy_implementations', None) or {}).get(address)
+            if implementation and implementation != address:
+                return self._retrieve_source_code(implementation, function_name)
         return output
 
     def _retrieve_related_info(self, address, function_name):
@@ -2017,6 +2022,8 @@ class FunctionAnalyzer:
         # Store Stage 1 outputs
         self.analysis_result = forensics_result
         self.txn_seq = txn_seq
+        # proxy address -> implementation, so a candidate recorded against a proxy reads the code that runs there
+        self.proxy_implementations = (txn_seq or {}).get('proxy_implementations') or {}
         self.txn_info = txn_info
 
         # Store ranking results

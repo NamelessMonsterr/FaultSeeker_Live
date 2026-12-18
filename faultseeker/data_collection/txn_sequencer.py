@@ -13,6 +13,7 @@ class TransactionSequencer:
     
     def analyze_trace(self, trace_text, depth_limit=1000):
         root_node = self.parser.parse(trace_text,depth_limit)
+        self.proxy_implementations = dict(getattr(self.parser, 'proxy_implementations', {}) or {})
         if root_node:
             self.visualizer.build_graph_from_tree(root_node)
         return root_node.to_dict() if root_node else None
@@ -75,6 +76,7 @@ class TransactionSequencer:
             "address_relation": address_relation,
             "address_calls": self.parser.address_call_memo,
             "created_address": self.parser.created_address,
+            "proxy_implementations": dict(getattr(self.parser, 'proxy_implementations', {}) or {}),
         }
 
         return result

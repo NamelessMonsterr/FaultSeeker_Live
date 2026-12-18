@@ -62,6 +62,7 @@ class TraceParser:
         self.address_call_memo = {}
         self.created_address = []
         self.chain_id = chain_id          # lets a bare selector be named from the contract's own ABI
+        self.proxy_implementations = {}   # proxy address -> the implementation its dispatch() call reaches
 
         
     def parse(self, trace_text, depth_limit=1000):
@@ -141,6 +142,7 @@ class TraceParser:
 
         collect(root)
         apply(root)
+        self.proxy_implementations = targets
 
     def _parse_node(self, content):
         content = content.strip()
