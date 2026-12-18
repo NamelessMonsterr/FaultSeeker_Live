@@ -293,3 +293,29 @@ def test_a_provider_without_the_flag_still_waits_out_a_rate_limit(clock):
     assert a.resolved.provider.switch_model_on_rate_limit is False
     assert a.query_text("hi") == "ok"
     assert clock.sleeps == [10.0, 30.0]
+
+
+def test_an_empty_system_prompt_is_never_sent(clock):
+    """An empty system message is rejected outright by some gateways, and it carries nothing anyway.
+
+    Provenance: FreeAI answers a request whose system message is "" with HTTP 400 request_rejected. The trace
+    analyzer builds its agent with an empty task (build_agent('', model)), so every Euler run died on the first
+    classification call while the same model answered a normal prompt.
+    """
+    class Recorder:
+        def __init__(self, reply="ok"):
+            self.seen, self.reply = [], reply
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+        def _create(self, messages, model=None, **kw):
+            self.seen.append(messages)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.reply))])
+
+    empty = GPTAgent("", load_registry().resolve("gpt-4o-mini"))
+    empty._client = Recorder()
+    assert empty.query_text("hi") == "ok"
+    assert all(m["role"] != "system" for m in empty._client.seen[0])
+
+    real = GPTAgent("You are an analyst.", load_registry().resolve("gpt-4o-mini"))
+    real._client = Recorder()
+    assert real.query_text("hi") == "ok"
+    assert real._client.seen[0][0] == {"role": "system", "content": "You are an analyst."}

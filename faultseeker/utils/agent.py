@@ -212,6 +212,16 @@ class AbstractAgent(abc.ABC):
         """The messages actually retained for a request: the system message and the last `max_turns` exchanges."""
         return [history[0]] + history[1:][-(max_turns * 2):]
 
+    @staticmethod
+    def _drop_empty_system(messages):
+        """An empty system message carries nothing, and some gateways reject the whole request for it.
+
+        Provenance: FreeAI answers a request whose system message is "" with HTTP 400 request_rejected, which killed
+        every Euler run at the first classification call - the trace analyzer builds its agent with an empty task.
+        """
+        return [m for m in messages
+                if not (isinstance(m, dict) and m.get("role") == "system" and not str(m.get("content") or "").strip())]
+
     def _messages_for_request(self, user_message: str):
         """Exactly the messages a request with `user_message` would send (system + retained history + the new message)."""
         return self._truncate_history(self.memory + [{"role": "user", "content": user_message}])
@@ -669,7 +679,7 @@ class GPTAgent(AbstractAgent):
             if left is not None:                       # never wait longer than the stage has left
                 extra['timeout'] = max(5.0, min(float(getattr(getattr(self.resolved, 'provider', None), 'timeout_seconds', 120.0)), left))
             completion = self._client.chat.completions.create(
-                messages=self._truncate_history(self.memory),
+                messages=self._drop_empty_system(self._truncate_history(self.memory)),
                 model=self.model,
                 **self._request_params(temperature),
                 **extra
