@@ -86,6 +86,15 @@
       "public_endpoint": true,
       "timeout_seconds": 300,
       "requests_per_minute": 1.2
+    },
+    "deepseek": {
+      "label": "DeepSeek (direct)",
+      "type": "openai_compatible",
+      "base_url": "https://api.deepseek.com",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "key_validation": "models_list",
+      "public_endpoint": true,
+      "timeout_seconds": 600
     }
   },
   "models": [
@@ -343,6 +352,22 @@
         "context_tokens": 1048576,
         "max_output_tokens": 32768,
         "source": "https://www.freeai.com/api/v1/models (context_length)",
+        "verified": "2026-12-18"
+      }
+    },
+    {
+      "id": "deepseek-flash-direct",
+      "label": "DeepSeek V4.1 Flash (direct)",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "params": {
+        "temperature": "pass",
+        "max_tokens": 16384
+      },
+      "limits": {
+        "context_tokens": 1000000,
+        "max_output_tokens": 32768,
+        "source": "https://api-docs.deepseek.com/quick_start/pricing (context 1M, max output 384K)",
         "verified": "2026-12-18"
       }
     }
