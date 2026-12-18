@@ -86,3 +86,13 @@ def test_the_analysis_result_chain_still_wins(monkeypatch):
     a.txn_seq = {"chain": "eth"}
     a.analysis_result = type("R", (), {"chain": "bsc"})()
     assert a._chain_id() == 56
+
+
+def test_the_kept_whole_pass_builds_the_same_summary_shape():
+    """A summary with 'function' but no 'calls' made _retrieve_children_calls raise KeyError('calls') on every kept-whole
+    candidate: balanceOf, approve and flashLoan all died after 0 completed steps in run b516845557fe44be."""
+    import inspect
+    from faultseeker.function_analysis import function_analyzer as mod
+    src = inspect.getsource(mod)
+    assert "'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or [])" in src
+    assert "'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or [])" in src

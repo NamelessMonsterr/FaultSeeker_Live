@@ -1663,8 +1663,14 @@ class FunctionAnalyzer:
             self.processing_result = ''
             self.children_call_memo_single = {}
             related = self._retrieve_related_info(address, function)
+            # The same shape the ranked pass builds. A summary with 'function' but no 'calls' makes the child-call
+            # readers raise KeyError('calls') and the candidate dies before its first step.
+            key = f"{function}::{address}".lower()
             self.function_call_info_summary = {
-                'function': function, 'address': address,
+                'function': function,
+                'address': address,
+                'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
                 'function_call_related_info': {f"{function}::{address}": related} if related else {},
             }
             self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
