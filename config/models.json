@@ -72,7 +72,7 @@
       "api_key_env": "FREEAI_API_KEY",
       "key_validation": "models_list",
       "public_endpoint": true,
-      "timeout_seconds": 600,
+      "timeout_seconds": 1200,
       "requests_per_minute": 60,
       "fallback_models": [
         "cheaperinference/glyph-cluster"
@@ -274,7 +274,8 @@
       "provider": "freeai",
       "model": "auto/coding:free",
       "params": {
-        "temperature": "pass"
+        "temperature": "pass",
+        "max_tokens": 16384
       },
       "limits": {
         "context_tokens": 128000,
@@ -319,7 +320,8 @@
       "provider": "freeai",
       "model": "cheaperinference/glyph-cluster",
       "params": {
-        "temperature": "pass"
+        "temperature": "pass",
+        "max_tokens": 16384
       },
       "limits": {
         "context_tokens": 256000,
@@ -334,7 +336,8 @@
       "provider": "freeai",
       "model": "cheaperinference/beam-contributor",
       "params": {
-        "temperature": "pass"
+        "temperature": "pass",
+        "max_tokens": 16384
       },
       "limits": {
         "context_tokens": 1048576,
