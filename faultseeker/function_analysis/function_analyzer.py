@@ -1726,8 +1726,10 @@ class FunctionAnalyzer:
             'finished_at': time.time(),
             'findings': findings,
             'reduction_log': {i: deepcopy(log[i]) for i in identities if i in log},
+            # A failed candidate keeps every rejection: when the model named a function the parser could not use,
+            # the key it used is the only evidence of why, and filtering by identity used to drop exactly that case.
             'verdict_rejections': {k: deepcopy(v) for k, v in rejections.items()
-                                   if any(i in str(k) for i in identities)},
+                                   if (not ok) or any(i in str(k) for i in identities)},
         }
 
     def _carry_append(self, record):

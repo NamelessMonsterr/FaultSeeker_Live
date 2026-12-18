@@ -79,3 +79,27 @@ def test_a_missing_record_is_a_cold_run_not_an_error(tmp_path):
     a = _bare_analyzer(carry_in=str(tmp_path / "nope.jsonl"), label="run-one")
     a._carry_load()
     assert a.resumed_from is None
+
+
+def test_a_failed_candidate_keeps_the_rejections_that_explain_it(tmp_path):
+    """When the verdict named a function the parser could not use, the key it used is the only evidence of why.
+
+    Filtering rejections by candidate identity dropped exactly that case: the record showed an empty rejection map for
+    a candidate that failed on an unusable verdict key.
+    """
+    record = str(tmp_path / "candidates.jsonl")
+    a = _bare_analyzer(carry_out=record)
+    a.verdict_rejections = {"someModelSpelling(0xdead)": "not a <function>_<address> key"}
+    a._carry_append(a._candidate_record(["mint@0xabc"], False, "ModelResponseError: unusable verdict key", 10))
+    line = json.loads(open(record).read().splitlines()[0])
+    assert line["ok"] is False
+    assert line["verdict_rejections"] == {"someModelSpelling(0xdead)": "not a <function>_<address> key"}
+
+
+def test_a_finished_candidate_still_only_keeps_its_own_rejections(tmp_path):
+    record = str(tmp_path / "candidates.jsonl")
+    a = _bare_analyzer(carry_out=record)
+    a.verdict_rejections = {"mint@0xabc": "empty evidence", "burn@0xdef": "empty evidence"}
+    a._carry_append(a._candidate_record(["mint@0xabc"], True, "", 10))
+    line = json.loads(open(record).read().splitlines()[0])
+    assert list(line["verdict_rejections"]) == ["mint@0xabc"]
