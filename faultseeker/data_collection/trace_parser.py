@@ -1,6 +1,9 @@
 import re
 from faultseeker.data_collection import signature_lookup
 from faultseeker.utils.selectors import canonicalize
+
+# Euler-style proxies forward every call to their creator through dispatch().
+_DISPATCH_SELECTOR = "e9c4a3ac"
     
     
 class TraceNode:
@@ -100,8 +103,45 @@ class TraceParser:
                 stack[-1].children.append(node)
                 stack.append(node)
             prev_depth = depth
+        self._name_proxy_calls(root)
         return root
-    
+
+    def _name_proxy_calls(self, root):
+        """A proxy's call takes the name its implementation proves.
+
+        Euler's Proxy has a fallback and no functions: every call into it is re-sent to `creator` through dispatch().
+        Naming the proxy's call from the implementation is what lets donateToReserves(uint256,uint256) be analysed as
+        itself, with the implementation's source, instead of as "36f022aa" with nothing to read.
+        """
+        if root is None or not self.chain_id:
+            return
+        targets = {}
+
+        def collect(node, parent=None):
+            if getattr(node, "type", "") == "call":
+                if parent is not None and str(getattr(node, "selector", "") or "").lower() == _DISPATCH_SELECTOR:
+                    proxy = str(getattr(parent, "address", "") or "").lower()
+                    impl = str(getattr(node, "address", "") or "").lower()
+                    if proxy and impl and proxy != impl:
+                        targets.setdefault(proxy, impl)
+            for child in getattr(node, "children", []) or []:
+                collect(child, node)
+
+        def apply(node):
+            if getattr(node, "type", "") == "call":
+                address = str(getattr(node, "address", "") or "").lower()
+                selector = str(getattr(node, "selector", "") or "").lower()
+                if selector and getattr(node, "function", "") == selector and address in targets:
+                    named = signature_lookup.name_for_selector(self.chain_id, targets[address], selector)
+                    if named:
+                        node.function = named
+                        node.proxy_implementation = targets[address]
+            for child in getattr(node, "children", []) or []:
+                apply(child)
+
+        collect(root)
+        apply(root)
+
     def _parse_node(self, content):
         content = content.strip()
         call_match = self.call_pattern.match(content)
