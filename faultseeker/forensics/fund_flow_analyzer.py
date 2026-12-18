@@ -11,6 +11,7 @@ class FundFlowAnalyzer:
     def __init__(self, model='gpt-4o-mini'):
         self.prompts = FundFlowPrompts()
         self.agent = build_agent('', model)
+        self.agent._usage_label = 'stage1:fund flow'
         
         self.txn_info = None
         self.graph = None

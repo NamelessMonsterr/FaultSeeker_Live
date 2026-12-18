@@ -2,7 +2,8 @@ import json
 from copy import deepcopy
 from faultseeker.data_collection.txn_sequencer import TransactionSequencer
 from faultseeker.data_collection.txn_info_collector import TransactionInfoCollector
-from faultseeker.forensics.contracts import ask_list, is_flagged, parse_roles
+from faultseeker.forensics.contracts import ForensicsModelError, is_flagged
+from faultseeker.utils.agent import ModelResponseError, ProviderFailure
 from faultseeker.forensics.trace_analyzer import TraceAnalyzer
 from faultseeker.forensics.fund_flow_analyzer import FundFlowAnalyzer
 from faultseeker.prompts.forensics.address_classification_prompts import AddressClassificationPrompts
@@ -18,6 +19,7 @@ class AddressClassifier:
         self.txn_info_collector = TransactionInfoCollector()
         self.fundflow_analyzer = FundFlowAnalyzer(model=model)
         self.agent = build_agent('', model)
+        self.agent._usage_label = 'stage1:address roles'
         self.prompts = AddressClassificationPrompts()
         self.address_inspected = {}
         self.same_funciton_calls = {}
@@ -62,31 +64,87 @@ class AddressClassifier:
                     if addr in self.address_to_be_inspected:
                         del self.address_to_be_inspected[addr]
     
+    # Addresses classified per model call. One call per address cost ~35 calls and ~19K tokens on an
+    # address-heavy candidate; batching sends the same evidence once per batch instead.
+    ROLE_BATCH_SIZE = 8
+
+    def _role_summary(self, addr):
+        """The evidence for one address: its function calls by name, plus the label the fund-flow pass had."""
+        summary = deepcopy(self.address_to_be_inspected[addr])
+        summary['function_calls'] = list(self.address_to_be_inspected[addr]['function_calls'].keys())
+        summary['address'] = addr
+        return summary
+
+    def _ask_roles_batch(self, batch):
+        """{address: roles} for the addresses this one reply covered. ProviderFailure passes through.
+
+        A reply that covers none of the requested addresses is unusable (ForensicsModelError), never 'no roles':
+        an address silently dropped here would be a gap in the analysis. Addresses the reply leaves out are asked
+        again by the caller, once.
+        """
+        ids = {f"a{i + 1}": addr for i, addr in enumerate(batch)}
+        payload = [dict(self._role_summary(addr), id=key) for key, addr in ids.items()]
+        prompt = (self.prompts.identify_role_of_address_batch
+                  + '\nThe addresses are as follows:' + json.dumps(payload))
+        try:
+            reply = self.agent.query_json(prompt, expect=dict)
+        except ProviderFailure:
+            raise
+        except ModelResponseError as exc:      # an unusable reply is a typed failure, never a clean classification
+            raise ForensicsModelError("address role classification", str(exc)[:160]) from None
+        covered = {}
+        for key, value in (reply or {}).items():
+            addr = ids.get(str(key).strip())
+            if addr is None or not isinstance(value, (list, tuple)):
+                continue
+            roles = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+            if value and not roles:
+                continue
+            covered[addr] = roles
+        if batch and not covered:
+            raise ForensicsModelError("address role classification",
+                                      f"the reply covered none of the {len(batch)} addresses in the batch")
+        return covered
+
     def _identify_role_of_address(self):
         self._find_address_with_same_function_calls()
         common_address = get_common_address_lower(self.txn_seq['chain'])
-        for addr in self.address_to_be_inspected:
+        pending = []
+        for addr in list(self.address_to_be_inspected):
             if addr in common_address:
                 self.address_inspected[addr] = self.address_to_be_inspected[addr]
                 self.address_inspected[addr]['role'] = ['common_address']
                 continue
-            address_call_summary = deepcopy(self.address_to_be_inspected[addr])
-            address_call_summary['function_calls'] = list(self.address_to_be_inspected[addr]['function_calls'].keys())
-            address_call_summary['address'] = addr
-            addr_prompt = self.prompts.identify_role_of_address + 'The address call information is as follows:' + json.dumps(address_call_summary)
-            # Typed contract: a list of role strings. A provider failure or an unusable reply raises (it is never a classification);
-            # an explicit [] leaves the address unclassified, as before. 'unknown'/'vulnerable' match in any letter case.
-            addr_result = parse_roles(ask_list(self.agent, addr_prompt, "address role classification"))
-            if addr_result:
-                if not is_flagged(addr_result):
-                    self.address_inspected[addr] = address_call_summary
-                    self.address_inspected[addr]['role'] = addr_result
-                self.address_to_be_inspected[addr]['role'] = addr_result
+            pending.append(addr)
 
-        for addr in self.address_inspected:
+        def apply_roles(addresses, roles_by_address):
+            """Record what one reply said. Applied per reply, so a later failure never discards earlier answers."""
+            for addr in addresses:
+                addr_result = roles_by_address.get(addr, [])
+                if addr_result:
+                    if not is_flagged(addr_result):
+                        self.address_inspected[addr] = self._role_summary(addr)
+                        self.address_inspected[addr]['role'] = addr_result
+                    self.address_to_be_inspected[addr]['role'] = addr_result
+
+        size = max(1, int(self.ROLE_BATCH_SIZE))
+        answered = set()
+        for index in range(0, len(pending), size):
+            batch = pending[index:index + size]
+            with self.agent.params_override(_label=f'stage1:address roles x{len(batch)}'):
+                roles = self._ask_roles_batch(batch)
+            apply_roles(batch, roles)
+            answered.update(roles)
+        missing = [addr for addr in pending if addr not in answered]
+        if missing:
+            with self.agent.params_override(_label=f'stage1:address roles retry x{len(missing)}'):
+                roles = self._ask_roles_batch(missing)
+            apply_roles(missing, roles)
+
+        for addr in list(self.address_inspected):
             if addr in self.address_to_be_inspected:
                 del self.address_to_be_inspected[addr]
-    
+
     def run(self, txn_hash: str, chain: str) -> dict:
         """
         Classify addresses involved in the transaction.

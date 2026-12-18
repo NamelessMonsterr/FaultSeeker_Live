@@ -119,11 +119,17 @@ class FunctionAnalyzer:
 
         # Initialize agents with session prompts
         self.reasoning_agent = build_agent(self.session_prompts.function_call_reasoning_init, model)
+        self.reasoning_agent._usage_label = 'stage2:reasoning'
         self.generation_agent = build_agent(self.session_prompts.function_call_task_generation_init, model)
+        self.generation_agent._usage_label = 'stage2:generation'
         self.processing_agent = build_agent(self.session_prompts.function_call_info_processing_init, model)
+        self.processing_agent._usage_label = 'stage2:processing'
         self.organization_agent = build_agent(self.session_prompts.function_call_organization_init, model)
+        self.organization_agent._usage_label = 'stage2:organization'
         self.children_call_filtering_agent = build_agent(self.session_prompts.function_call_children_call_filtering_init, model)
+        self.children_call_filtering_agent._usage_label = 'stage2:children-filter'
         self.agent = build_agent("", model)
+        self.agent._usage_label = 'stage2:other'
         
         self.task_tree = ''
         self.function_call_info_summary = {}

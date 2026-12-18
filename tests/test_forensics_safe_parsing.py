@@ -167,15 +167,16 @@ def classifier(monkeypatch, *replies, addresses=(V1,)):
     return c, agent
 
 
-def test_a_plain_role_list_classifies_the_address(monkeypatch):
-    c, agent = classifier(monkeypatch, "['lending', 'stablecoin']")
+def test_a_plain_role_map_classifies_the_address(monkeypatch):
+    c, agent = classifier(monkeypatch, '{"a1": ["lending", "stablecoin"]}')
     c._identify_role_of_address()
     assert c.address_inspected[V1]["role"] == ["lending", "stablecoin"] and V1 not in c.address_to_be_inspected
     assert len(agent.prompts) == 1
 
 
-@pytest.mark.parametrize("reply", ['["unknown"]', '["lending", "vulnerable"]', '["Vulnerable", "lending"]', '["UNKNOWN"]',
-                                   "```json\n['flashloan', 'Vulnerable']\n```"])
+@pytest.mark.parametrize("reply", ['{"a1": ["unknown"]}', '{"a1": ["lending", "vulnerable"]}',
+                                   '{"a1": ["Vulnerable", "lending"]}', '{"a1": ["UNKNOWN"]}',
+                                   '```json\n{"a1": ["flashloan", "Vulnerable"]}\n```'])
 def test_unknown_or_vulnerable_addresses_stay_to_be_inspected_whatever_the_case(monkeypatch, reply):
     c, _ = classifier(monkeypatch, reply)
     c._identify_role_of_address()
@@ -203,9 +204,8 @@ def test_an_unusable_role_reply_is_a_typed_failure_not_a_clean_classification(mo
     assert len(agent.prompts) == 3 and PROBE not in os.environ
 
 
-def test_a_role_object_without_a_list_is_a_typed_failure_after_one_request(monkeypatch):
-    """A dict is now accepted at the type level (a single-list wrapper is unwrapped), so an object that carries no list is
-    rejected once, without spending the three structured-reply attempts on a shape that will not change."""
+def test_a_role_object_without_any_requested_id_is_a_typed_failure_after_one_request(monkeypatch):
+    """The batch reply is a map of id -> roles; an object that carries none of the ids asked for answers nothing."""
     c, agent = classifier(monkeypatch, '{"role": "lending"}')
     with pytest.raises(ForensicsModelError):
         c._identify_role_of_address()
@@ -213,21 +213,21 @@ def test_a_role_object_without_a_list_is_a_typed_failure_after_one_request(monke
     assert len(agent.prompts) == 1
 
 
-def test_a_well_formed_list_without_any_role_text_is_unusable_after_one_request(monkeypatch):
-    c, agent = classifier(monkeypatch, "[1, 2]")
+def test_a_well_formed_map_without_any_role_text_is_unusable_after_one_request(monkeypatch):
+    c, agent = classifier(monkeypatch, '{"a1": [1, 2]}')
     with pytest.raises(ForensicsModelError):
         c._identify_role_of_address()
     assert c.address_inspected == {} and len(agent.prompts) == 1, "valid structure is not re-asked: the budget is not amplified"
 
 
 def test_an_empty_role_list_leaves_the_address_unclassified_as_before(monkeypatch):
-    c, _ = classifier(monkeypatch, "[]")
+    c, _ = classifier(monkeypatch, '{"a1": []}')
     c._identify_role_of_address()
     assert V1 in c.address_to_be_inspected and V1 not in c.address_inspected
 
 
 def test_one_failing_address_does_not_leave_earlier_ones_unaccounted(monkeypatch):
-    c, agent = classifier(monkeypatch, "['lending']", "not a list", addresses=(V1, V2))
+    c, agent = classifier(monkeypatch, '{"a1": ["lending"]}', "not a map", addresses=(V1, V2))
     with pytest.raises(ForensicsModelError):
         c._identify_role_of_address()
     assert V1 in c.address_inspected and V2 not in c.address_inspected, "the failure is surfaced; nothing is faked for the failed address"

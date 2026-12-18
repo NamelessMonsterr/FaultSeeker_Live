@@ -22,6 +22,7 @@ class TraceAnalyzer:
         self.memo = []
 
         self.agent = build_agent('', model)
+        self.agent._usage_label = 'stage1:trace'
         self.repeated_patterns = {
             'keys': [],
             'keys_function_only': []

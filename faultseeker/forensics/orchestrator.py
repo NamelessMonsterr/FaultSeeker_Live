@@ -23,6 +23,7 @@ class ForensicsOrchestrator:
         self.txn_info_collector = TransactionInfoCollector()
         self.address_classifier = AddressClassifier(model)
         self.agent = build_agent('', model)
+        self.agent._usage_label = 'stage1:orchestrator'
         
         self.address_inspected = {}
         self.same_funciton_calls = {}
