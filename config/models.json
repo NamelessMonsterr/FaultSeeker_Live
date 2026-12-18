@@ -75,7 +75,7 @@
       "timeout_seconds": 600,
       "requests_per_minute": 60,
       "fallback_models": [
-        "auto/chat:free"
+        "cheaperinference/glyph-cluster"
       ]
     },
     "pollinations": {
@@ -310,6 +310,36 @@
         "context_tokens": 65536,
         "max_output_tokens": 16384,
         "source": "https://text.pollinations.ai/models (no context length published; conservative)",
+        "verified": "2026-12-18"
+      }
+    },
+    {
+      "id": "freeai-glyph-cluster",
+      "label": "Glyph Cluster (FreeAI)",
+      "provider": "freeai",
+      "model": "cheaperinference/glyph-cluster",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 256000,
+        "max_output_tokens": 32768,
+        "source": "https://www.freeai.com/api/v1/models (context_length)",
+        "verified": "2026-12-18"
+      }
+    },
+    {
+      "id": "freeai-beam-contributor",
+      "label": "Beam Contributor (FreeAI)",
+      "provider": "freeai",
+      "model": "cheaperinference/beam-contributor",
+      "params": {
+        "temperature": "pass"
+      },
+      "limits": {
+        "context_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "source": "https://www.freeai.com/api/v1/models (context_length)",
         "verified": "2026-12-18"
       }
     }
