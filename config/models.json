@@ -95,6 +95,16 @@
       "key_validation": "models_list",
       "public_endpoint": true,
       "timeout_seconds": 600
+    },
+    "google": {
+      "label": "Google Gemini (AI Studio)",
+      "type": "openai_compatible",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "key_validation": "models_list",
+      "public_endpoint": true,
+      "timeout_seconds": 600,
+      "requests_per_minute": 10
     }
   },
   "models": [
@@ -368,6 +378,22 @@
         "context_tokens": 1000000,
         "max_output_tokens": 32768,
         "source": "https://api-docs.deepseek.com/quick_start/pricing (context 1M, max output 384K)",
+        "verified": "2026-12-18"
+      }
+    },
+    {
+      "id": "gemini-flash-latest",
+      "label": "Gemini Flash (AI Studio, free tier)",
+      "provider": "google",
+      "model": "gemini-flash-latest",
+      "params": {
+        "temperature": "pass",
+        "max_tokens": 8192
+      },
+      "limits": {
+        "context_tokens": 1000000,
+        "max_output_tokens": 8192,
+        "source": "https://ai.google.dev/gemini-api/docs/rate-limits (free tier; quotas are per project, not per key)",
         "verified": "2026-12-18"
       }
     }
