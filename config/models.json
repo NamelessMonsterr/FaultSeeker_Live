@@ -382,10 +382,10 @@
       }
     },
     {
-      "id": "gemini-flash-latest",
-      "label": "Gemini Flash (AI Studio, free tier)",
+      "id": "gemini-3.8-flash",
+      "label": "Gemini 3.8 Flash (AI Studio, free tier)",
       "provider": "google",
-      "model": "gemini-flash-latest",
+      "model": "gemini-3.8-flash",
       "params": {
         "temperature": "pass",
         "max_tokens": 8192
@@ -393,7 +393,7 @@
       "limits": {
         "context_tokens": 1000000,
         "max_output_tokens": 8192,
-        "source": "https://ai.google.dev/gemini-api/docs/rate-limits (free tier; quotas are per project, not per key)",
+        "source": "https://ai.google.dev/gemini-api/docs/rate-limits; model list checked 2026-12-18 (gemini-flash-latest answered 503, the pinned id answers in 3s)",
         "verified": "2026-12-18"
       }
     }
