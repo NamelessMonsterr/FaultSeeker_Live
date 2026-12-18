@@ -5,9 +5,9 @@ from faultseeker.data_collection.trace_visualizer import TraceGraphGenerator, Tr
 
 
 class TransactionSequencer:
-    def __init__(self):
+    def __init__(self, chain_id=None):
         self.replayer = TransactionReplayer()
-        self.parser = TraceParser()
+        self.parser = TraceParser(chain_id=chain_id)
         self.generator = TraceGraphGenerator()
         self.visualizer = TransactionTraceVisualizer()
     
@@ -50,6 +50,12 @@ class TransactionSequencer:
         Returns:
             Dictionary containing transaction sequence analysis results
         """
+        # The numeric chain id lets the parser name a bare selector from the contract's own ABI.
+        try:
+            from faultseeker import chains as _chains
+            self.parser.chain_id = (_chains.get(chain) or {}).get('chain_id')
+        except Exception:
+            self.parser.chain_id = None
         # Get trace from replayer (uses cache internally)
         trace_text = self.replayer.run(txn_hash, chain)
         if not trace_text:

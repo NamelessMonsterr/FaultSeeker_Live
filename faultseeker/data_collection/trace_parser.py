@@ -1,4 +1,5 @@
 import re
+from faultseeker.data_collection import signature_lookup
 from faultseeker.utils.selectors import canonicalize
     
     
@@ -50,13 +51,14 @@ class TraceNode:
         return node
 
 class TraceParser:    
-    def __init__(self):
+    def __init__(self, chain_id=None):
         self.line_pattern = re.compile(r'^(?P<prefix>(?:\s*│\s*)*(?:\s*├─\s*|\s*└─\s*)?)?(?P<content>.+)$')
         self.call_pattern = re.compile(r'^\[(\d+)\]\s+(0x[a-fA-F0-9]+)::([^(]+)\((.*)\)(?:\s+\[([^\]]+)\])?$')
         self.return_pattern = re.compile(r'^←\s+\[Return\]\s+(.+)$')
         self.contract_creation_pattern = re.compile(r'^\[(\d+)\]\s*→\s+new\s+([^@]+)@(0x[a-fA-F0-9]{40})$')
         self.address_call_memo = {}
         self.created_address = []
+        self.chain_id = chain_id          # lets a bare selector be named from the contract's own ABI
 
         
     def parse(self, trace_text, depth_limit=1000):
@@ -106,6 +108,11 @@ class TraceParser:
         if call_match:
             gas, address, function, params, call_type = call_match.groups()
             function, selector = canonicalize(function)   # same identity whether cast printed a selector or a name
+            if selector and function == selector and self.chain_id:
+                # Still a bare selector: the bundled table does not know it, so ask the contract's own ABI.
+                named = signature_lookup.name_for_selector(self.chain_id, address, selector)
+                if named:
+                    function = named
             if address.lower() not in self.address_call_memo:
                 self.address_call_memo[address.lower()] = []
             if function not in self.address_call_memo[address.lower()]:

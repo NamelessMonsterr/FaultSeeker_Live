@@ -102,3 +102,18 @@ def selectors_at(chain_id, address: str) -> Dict[str, str]:
 def selector_for_name(chain_id, address: str, name: str) -> Optional[str]:
     """The selector a source proves for this function name at this address, or None."""
     return selectors_at(chain_id, address).get(str(name or ""))
+
+def name_for_selector(chain_id, address: str, selector: str) -> Optional[str]:
+    """The function name the contract's own ABI gives this selector, or None when it is unknown or ambiguous.
+
+    The trace prints a raw selector whenever Foundry has no name for it, and canonicalize() can only resolve the
+    selectors in its bundled table. Euler's EToken is verified and has donateToReserves(uint256,uint256) in its ABI,
+    yet the exploit's own function came out as "36f022aa": the contract's ABI was never consulted.
+    """
+    selector = str(selector or "").lower()
+    if not selector:
+        return None
+    if not selector.startswith("0x"):
+        selector = "0x" + selector
+    names = [name for name, sel in selectors_at(chain_id, address).items() if str(sel).lower() == selector]
+    return names[0] if len(names) == 1 else None
