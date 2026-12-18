@@ -43,9 +43,17 @@ def test_an_unnamable_selector_does_not_become_a_candidate():
     assert a._implementation_candidates() == []
 
 
-def test_a_named_call_is_not_duplicated():
+def test_an_identity_the_selection_already_covers_is_not_duplicated():
     a = _analyzer({}, {ETOKEN: ["donateToReserves"]}, None)
-    assert a._implementation_candidates() == []
+    assert a._implementation_candidates() == [f"donateToReserves@{ETOKEN}"]
+    assert a._implementation_candidates(exclude={f"donateToReserves@{ETOKEN}"}) == []
+
+
+def test_a_named_trace_call_survives_selection_dropping_it():
+    """The EToken was called, named from its own ABI, and still never analysed because selection kept the proxy copy."""
+    a = _analyzer({}, {ETOKEN: ["deposit", "donateToReserves", "withdraw"]}, None)
+    got = a._implementation_candidates(exclude={f"deposit@{ETOKEN}"})
+    assert got == [f"donateToReserves@{ETOKEN}", f"withdraw@{ETOKEN}"]
 
 
 def test_the_candidate_list_print_does_not_use_a_ranker_only_helper():
@@ -59,3 +67,22 @@ def test_the_candidate_list_print_does_not_use_a_ranker_only_helper():
     src = inspect.getsource(mod)
     assert "self._call_identity(" not in src
     assert "candidates to be analyzed (named, by address):" in src
+
+
+def test_the_chain_id_falls_back_to_the_trace(monkeypatch):
+    """A candidate list is built before the analysis result is populated: the ABI lookup must still know the chain.
+
+    Without the fallback _chain_id() returned None, selectors_at skipped both the explorer and Sourcify, and every name
+    came back empty - the list printed an empty trace_functions_kept_whole and the EToken was missing again.
+    """
+    a = object.__new__(FunctionAnalyzer)
+    a.txn_seq = {"chain": "eth"}
+    a.analysis_result = type("R", (), {"chain": ""})()
+    assert a._chain_id() == 1
+
+
+def test_the_analysis_result_chain_still_wins(monkeypatch):
+    a = object.__new__(FunctionAnalyzer)
+    a.txn_seq = {"chain": "eth"}
+    a.analysis_result = type("R", (), {"chain": "bsc"})()
+    assert a._chain_id() == 56

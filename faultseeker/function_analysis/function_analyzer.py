@@ -677,11 +677,18 @@ class FunctionAnalyzer:
         return named[0] if len(named) == 1 else None
 
     def _chain_id(self):
-        """The numeric chain id of the transaction under analysis, or None when it is not known."""
+        """The numeric chain id of the transaction under analysis, or None when it is not known.
+
+        The trace carries the chain string as well, and the analysis result may not be populated yet when a candidate
+        list is being built: without this fallback the ABI lookup silently had no chain and every name came back empty.
+        """
         from faultseeker import chains
         result = getattr(self, 'analysis_result', None)
-        known = chains.get(getattr(result, 'chain', '') or '')
-        return known.get('chain_id') if known else None
+        for name in (getattr(result, 'chain', '') or '', (self.txn_seq or {}).get('chain') or ''):
+            known = chains.get(name) if name else None
+            if known:
+                return known.get('chain_id')
+        return None
 
     def _resolve_verdict_key(self, key, context):
         """The identifier of THE ONE allowed identity a model-supplied key names, or ValueError.
@@ -1157,32 +1164,31 @@ class FunctionAnalyzer:
                 retryable=retryable
             ) from None  # no chaining: the raw provider text stays out of tracebacks
 
-    def _implementation_candidates(self):
-        """Functions the transaction calls that the candidate selection dropped, as candidates in their own right.
+    def _implementation_candidates(self, exclude=None):
+        """Every function the transaction actually calls, as a candidate at the address that runs it.
 
-        Two things get lost otherwise. A proxy's call is recorded against the proxy address, so the code that runs is
-        never a candidate (the Euler chain analysed donateToReserves only as "36f022aa@0xe025e3ca", a forwarder). And
-        selection keeps one representative per pattern, so a called contract can vanish entirely: the model itself named
-        36f022aa_0xbb0d4bb6 in its verdict and the analysis rejected it as "not a candidate of this analysis", because
-        0xbb0d4bb6 was never in the list even though the trace calls it and its verified ABI names the function.
-
-        Every call the trace records whose selector its own contract's ABI can name becomes a candidate at that
-        address, so nothing the transaction actually calls is left unnamed and unjudged.
+        Selection keeps one representative per repeated pattern and one list from the narrowing round, so a contract the
+        transaction calls can vanish from the candidate list entirely: in the Euler chain donateToReserves at the EToken
+        (0xbb0d4bb6) was called, named from its own ABI, and still never analysed - the model named
+        36f022aa_0xbb0d4bb6 in a verdict and the analysis rejected it as "not a candidate of this analysis".
+        `exclude` holds the identities the selection already covers.
         """
+        skip = set(exclude or ())
         out = []
         calls = (self.txn_seq or {}).get('address_calls') or {}
         edges = getattr(self, 'proxy_implementations', None) or {}
         for address, functions in calls.items():
             for function in functions or []:
-                if not is_bare_selector(function):
-                    continue
-                named = signature_lookup.name_for_selector(self._chain_id(), address, function)
-                if not named and address in edges:
-                    named = signature_lookup.name_for_selector(self._chain_id(), edges[address], function)
-                if not named:
+                named = function
+                if is_bare_selector(function):
+                    named = (signature_lookup.name_for_selector(self._chain_id(), address, function)
+                             or signature_lookup.name_for_selector(self._chain_id(), edges.get(address), function)
+                             if address in edges else
+                             signature_lookup.name_for_selector(self._chain_id(), address, function))
+                if not named or is_bare_selector(named):
                     continue
                 identity = self._identity(named, address)
-                if identity not in out:
+                if identity not in skip and identity not in out:
                     out.append(identity)
         return out
 
@@ -1594,7 +1600,13 @@ class FunctionAnalyzer:
                             if f in self.address_calls_with_created_contract_in_params
                             or self._split_function_key(f)[0] in self.address_calls_with_created_contract_in_params]
 
-        implementation_candidates = [i for i in self._implementation_candidates()
+        covered = {self._identity(*self._split_function_key(f)) for f in
+                   list(selected_functions) + list(selected_functions_with_created_contract_in_params)}
+        for pattern in self.repeated_patterns:
+            for call in pattern.get('pattern') or []:
+                if call.get('function'):
+                    covered.add(self._identity(call['function'], call.get('address')))
+        implementation_candidates = [i for i in self._implementation_candidates(exclude=covered)
                                     if self._candidate_pending(i)]
         total_functions = (len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params)
                            + len(selected_functions) + len(implementation_candidates))
