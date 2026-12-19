@@ -78,6 +78,8 @@ class CustomizedSolidityListener(SolidityListener):
             self.first_line_of_function = ctx.start.line
         if ctx.identifier():
             function_name = ctx.identifier().getText()
+        elif 'constructor' in ctx.getText()[:40]:
+            function_name = 'constructor'
         else:
             function_name = ''
         # if function_name.startswith('test'):
@@ -98,6 +100,45 @@ class CustomizedSolidityListener(SolidityListener):
                     "start_line": block_start_line,
                     "end_line": block_end_line
                 }
+
+    def enterConstructorDefinition(self, ctx: SolidityParser.ConstructorDefinitionContext):
+        """The constructor is source too: it sets the guard and the storage the analysis reasons about."""
+        if not self.current_contract:
+            return
+        start_line, end_line = self.get_position(ctx)
+        self.contracts[self.current_contract]["functions"].setdefault("constructor", {
+            "start_line": start_line,
+            "end_line": end_line,
+            "kind": "constructor",
+        })
+
+    def enterModifierDefinition(self, ctx: SolidityParser.ModifierDefinitionContext):
+        """A modifier is indexed beside the functions, so a question about `nonReentrant` has an answer."""
+        name = ctx.identifier().getText() if ctx.identifier() else ''
+        if not name or not self.current_contract:
+            return
+        start_line, end_line = self.get_position(ctx)
+        self.contracts[self.current_contract]["functions"].setdefault(name, {
+            "start_line": start_line,
+            "end_line": end_line,
+            "kind": "modifier",
+        })
+
+    def enterStateVariableDeclaration(self, ctx: SolidityParser.StateVariableDeclarationContext):
+        """State variables are indexed too: storage layout decides what a guard or a balance actually protects."""
+        if not self.current_contract:
+            return
+        identifier = ctx.identifier()
+        names = [identifier.getText()] if identifier else []
+        if not names:
+            return
+        start_line, end_line = self.get_position(ctx)
+        for name in names:
+            self.contracts[self.current_contract]["functions"].setdefault(name, {
+                "start_line": start_line,
+                "end_line": end_line,
+                "kind": "state variable",
+            })
 
     def enterEventDefinition(self, ctx:SolidityParser.EventDefinitionContext):
         self.contracts[self.current_contract]["events"].append(ctx.getText())

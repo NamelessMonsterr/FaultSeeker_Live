@@ -5,6 +5,7 @@ from contextvars import ContextVar
 import json
 from typing import Dict, List, Any, Union
 import threading
+from collections import deque
 import traceback
 from ollama import Client as OllamaClient, chat
 from openai import OpenAI
@@ -60,8 +61,8 @@ _transcript = ContextVar("faultseeker_transcript", default=None)
 
 
 def begin_transcript():
-    """Start recording this candidate's prompts and replies (bounded)."""
-    _transcript.set([])
+    """Start recording this candidate's prompts and replies (bounded ring: the LAST exchanges are the ones kept)."""
+    _transcript.set(deque(maxlen=_TRANSCRIPT_LIMIT_ENTRIES))
 
 
 def transcript():
@@ -75,7 +76,7 @@ def end_transcript():
 
 def _record_transcript(role, text):
     entries = _transcript.get()
-    if entries is None or len(entries) >= _TRANSCRIPT_LIMIT_ENTRIES:
+    if entries is None:
         return
     body = str(text or "")
     if len(body) > _TRANSCRIPT_MAX_CHARS:

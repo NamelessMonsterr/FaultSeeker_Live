@@ -43,3 +43,31 @@ def test_only_candidates_restricts_the_implementation_pass(monkeypatch):
     from faultseeker.function_analysis import function_analyzer as mod
     src = inspect.getsource(mod)
     assert "(not only or i in only)" in src, "the implementation pass must honour FAULTSEEKER_ONLY_CANDIDATES"
+
+
+def test_the_transcript_keeps_the_last_exchanges_not_the_first():
+    """The verdict prompt and reply are the ones that decide a false negative; a first-twelve cap dropped them."""
+    agent_module.begin_transcript()
+    for i in range(30):
+        agent_module._record_transcript("prompt", f"p{i}")
+        agent_module._record_transcript("reply", f"r{i}")
+    texts = [e["text"] for e in agent_module.transcript()]
+    assert len(texts) == agent_module._TRANSCRIPT_LIMIT_ENTRIES
+    assert texts[-1] == "r29" and texts[-2] == "p29"
+
+
+def test_modifiers_state_variables_and_the_constructor_are_indexed():
+    """nonReentrant is the modifier that decides reentrancy: a request for it used to return nothing at all."""
+    from faultseeker.utils.solidityParser.loc_parser import get_loc_info
+    src = ("pragma solidity ^0.8.0;\ncontract A { uint256 private reentrancyLock; constructor() { reentrancyLock = 1; } "
+           "modifier nonReentrant() { require(reentrancyLock == 1); _; } function donateToReserves(uint a) external nonReentrant {} }\n")
+    keys = get_loc_info(src)["A"]["functions"]
+    assert "nonReentrant" in keys and keys["nonReentrant"]["kind"] == "modifier"
+    assert "reentrancyLock" in keys and keys["reentrancyLock"]["kind"] == "state variable"
+    assert "constructor" in keys
+
+
+def test_the_parse_cache_is_versioned():
+    """A cache written before modifiers were indexed would answer 'source not found' for the guard itself."""
+    from faultseeker.data_collection.contract_downloader import ContractDownloader
+    assert ContractDownloader.PARSE_VERSION >= 2
