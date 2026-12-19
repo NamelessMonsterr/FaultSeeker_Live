@@ -71,3 +71,17 @@ def test_the_parse_cache_is_versioned():
     """A cache written before modifiers were indexed would answer 'source not found' for the guard itself."""
     from faultseeker.data_collection.contract_downloader import ContractDownloader
     assert ContractDownloader.PARSE_VERSION >= 2
+
+
+def test_an_accepted_verdict_reaches_the_candidate_record():
+    """Verdicts are stored as <name>_<address>; candidates are <name>@<address>. The record lookup used the '@' form,
+    so an accepted finding at 0.95 was written to the record as {}."""
+    a = object.__new__(FunctionAnalyzer)
+    a.potentially_vulnerable_functions = {
+        "donateToReserves_0xbb0d4bb654a21054af95456a3b29c63e8d1f4c0a": {
+            "confidence_score": [0.95], "evidence": ["storage layout unverified"], "depth": 3}}
+    a.reduction_log = {}
+    a.verdict_rejections = {}
+    record = a._candidate_record(["donateToReserves@0xbb0d4bb654a21054af95456a3b29c63e8d1f4c0a"], True, "", 100)
+    assert record["findings"], "an accepted verdict must not be written to the record as an empty object"
+    assert list(record["findings"])[0].startswith("donateToReserves@")

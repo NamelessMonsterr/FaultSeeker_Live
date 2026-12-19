@@ -1802,8 +1802,14 @@ class FunctionAnalyzer:
         """What one finished candidate leaves behind: its verdicts, why it failed when it did, and what it cost."""
         findings = {}
         for identity in identities:
-            if identity in self.potentially_vulnerable_functions:
-                findings[identity] = deepcopy(self.potentially_vulnerable_functions[identity])
+            # Verdicts are stored under the analysis's own identifier form (<name>_<address>); a candidate is named
+            # <name>@<address>. Looking the record up by the '@' form silently dropped every accepted finding - the
+            # Euler control's verdict came back at 0.95 and the record still said {}.
+            name, _, address = str(identity).partition('@')
+            key = f"{name}_{address.lower()}" if address else identity
+            stored = self.potentially_vulnerable_functions.get(key)
+            if stored is not None:
+                findings[identity] = deepcopy(stored)
         log = self.__dict__.get('reduction_log', {}) or {}
         rejections = self.__dict__.get('verdict_rejections', {}) or {}
         return {
