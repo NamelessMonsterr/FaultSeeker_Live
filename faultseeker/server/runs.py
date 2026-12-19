@@ -159,7 +159,7 @@ class RunManager:
 
     # -- public API --------------------------------------------------------------------------------
     def start(self, *, txn_hash: str, chain: str, model: str, model_key: str, rpc_url: str,
-              key_check: str = "", resume_from: str = "") -> Run:
+              key_check: str = "", resume_from: str = "", only_candidates=None) -> Run:
         if len(self.active) >= settings.MAX_CONCURRENT_RUNS:
             current = next(iter(self.active.values()))
             raise BusyError(current.id, current.created_at)
@@ -182,7 +182,11 @@ class RunManager:
             self._prune()
             self._write_meta(run)
             self._event(run, "Run accepted", "info")
-            supervisor = self._supervise(run, self._worker_env(reg, provider, effective_key, rpc_url))
+            worker_env = self._worker_env(reg, provider, effective_key, rpc_url)
+            if only_candidates:
+                # A diagnosis re-runs one candidate, not a chain: the worker analyses only these identities.
+                worker_env["FAULTSEEKER_ONLY_CANDIDATES"] = ",".join(str(c) for c in only_candidates)
+            supervisor = self._supervise(run, worker_env)
             task = asyncio.get_running_loop().create_task(supervisor)
         except BaseException:
             # ... so it must be given back on any failure before the supervisor owns the run.

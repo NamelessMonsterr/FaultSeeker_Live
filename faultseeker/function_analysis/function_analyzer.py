@@ -9,6 +9,7 @@ import networkx as nx
 from copy import deepcopy
 import time
 from faultseeker.data_collection import signature_lookup
+from faultseeker.utils.agent import transcript as _agent_transcript
 from faultseeker.data_collection.contract_downloader import ContractDownloader
 from faultseeker.function_analysis.function_ranker import RankingResult
 from faultseeker.prompts.function_analysis import (
@@ -94,6 +95,12 @@ def scrub_error(text, limit=200):
         if len(value) >= 8 and re.search(r'KEY|TOKEN|SECRET|PASSWORD', name, re.I):
             text = text.replace(value, '[redacted]')
     return ' '.join(text.split())[:limit]
+
+
+# A verdict only counts as a finding at or above this score. Below it the model has said, in its own scale, that the
+# function is not the fault: the Euler chain filed DAI's transfer and approve at 0.05, which are noise, alongside the
+# real 0.95 on donateToReserves. One constant, so the bar can be tuned in one place.
+FINDING_CONFIDENCE_THRESHOLD = float(os.environ.get("FAULTSEEKER_FINDING_THRESHOLD", "0.5") or 0.5)
 
 
 class FunctionAnalyzer:
@@ -750,6 +757,14 @@ class FunctionAnalyzer:
         merged['evidence'] = named[0][1]
         return {identity: merged}
 
+    def _flat_verdict_is_below_the_bar(self, result):
+        """True when an unkeyed single verdict rates the item below FINDING_CONFIDENCE_THRESHOLD (or zero)."""
+        score = next((result[k] for k in ('confidence_score', 'confidence', 'score') if k in result), None)
+        verdict = self._verdict_confidence(score)
+        if verdict is None:
+            return False
+        return verdict[0] == 'none' or verdict[1] < FINDING_CONFIDENCE_THRESHOLD
+
     @staticmethod
     def _is_one_verdict(value):
         """True for a verdict object that names no function and carries the evidence and score directly."""
@@ -789,6 +804,30 @@ class FunctionAnalyzer:
         if 1 < number <= 100:
             return 'ok', number / 100
         return None
+
+    @staticmethod
+    def _no_claim(value):
+        """True when a verdict entry carries neither evidence nor a score.
+
+        A model told that an empty answer is complete may key a candidate to an empty object or null instead of leaving
+        it out. That names the function and claims nothing: a finished analysis with no finding, exactly like an explicit
+        zero. It is not an unreadable reply, and it must not fail the candidate."""
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        if isinstance(value, (list, tuple)):
+            return not value
+        if isinstance(value, dict):
+            score = next((value[k] for k in ('confidence_score', 'confidence', 'score') if k in value), None)
+            if score is not None and score != '':
+                return False
+            evidence = value.get('evidence')
+            if evidence is None:
+                return True
+            texts, _ = normalize_evidence(evidence)
+            return not texts
+        return False
 
     @staticmethod
     def _adequacy_verdict(reply):
@@ -842,10 +881,23 @@ class FunctionAnalyzer:
             context = self._candidate_context()
             if len(context) == 1:
                 result = {context[0][0]: result}
+            elif self._flat_verdict_is_below_the_bar(result):
+                # Several candidates and one unkeyed verdict: which function it means cannot be known. Below the bar it
+                # means none of them is a finding, which is the same answer as naming no candidate, so the item is a
+                # finished analysis. At or above the bar it is left alone and the step fails, because guessing the
+                # function would file a real finding against the wrong one. Cost of not doing this: run 49e9de6f4e2c4623
+                # item 1, where the model answered {"evidence": ..., "confidence_score": ...} for a two-candidate item and
+                # every retry was rejected as "the key is not <function>_<address>".
+                result = {k: v for k, v in result.items() if k == '__assessment'}
+                print("         verdict answered once for a multi-candidate item, below the bar: analyzed, no finding",
+                      flush=True)
         else:
             result = self._fold_a_flat_verdict(result)
+        if isinstance(result, dict) and "__assessment" in result:
+            # The invariant answer is required of every verdict, including an empty one, and is not a candidate.
+            self.last_assessment = result.pop("__assessment")
         logging.info(f"Vulnerable function: {result}")
-        accepted, ignored, seen, rejected = 0, 0, set(), []
+        accepted, ignored, seen, rejected, named_empty = 0, 0, set(), [], []
         for raw_key in result:
             try:
                 value = result[raw_key]
@@ -857,6 +909,16 @@ class FunctionAnalyzer:
                 if key in seen:
                     self._note_rejection("duplicate entry for the same function")
                     raise ValueError("duplicate")
+                if self._no_claim(value):
+                    # The model named a candidate and returned nothing for it: no evidence and no score. That is the
+                    # model saying this function is not the fault, the same answer as leaving the key out. Rejecting it
+                    # made a clean candidate unreadable and cost run 8ec6e43bd9b64aa2 its first candidate
+                    # (computeInterestRate at 0x42ec0eb1, analyzed clean on the previous build).
+                    seen.add(key)
+                    accepted += 1
+                    named_empty.append(key)
+                    print(f"         verdict entry for {key} carries no evidence and no score: analyzed, no finding", flush=True)
+                    continue
                 if isinstance(value, (list, tuple)):
                     if len(value) < 2:
                         self._note_rejection("evidence or confidence missing")
@@ -887,6 +949,12 @@ class FunctionAnalyzer:
                     accepted += 1
                     continue
                 confidence_score = verdict[1]
+                if confidence_score < FINDING_CONFIDENCE_THRESHOLD:
+                    # Below the bar the model is saying this function is not the fault. Filing it as a finding makes a
+                    # 0.05 look the same as a 0.95 in every record and report.
+                    seen.add(key)
+                    accepted += 1
+                    continue
 
                 seen.add(key)
                 if key not in self.potentially_vulnerable_functions:
@@ -913,6 +981,9 @@ class FunctionAnalyzer:
                                      f"evidence and confidence score (rejected {detail})")
         if ignored:
             print(f"         {ignored} verdict entr{'y' if ignored == 1 else 'ies'} without a usable key, evidence or confidence ignored")
+        if named_empty:
+            print(f"         {len(named_empty)} verdict entr{'y' if len(named_empty) == 1 else 'ies'} named a candidate with no evidence "
+                  f"and no score: counted as analyzed with no finding", flush=True)
 
     _INPUT_LIMIT_GAP = 'evidence reduced to fit the model input budget'
 
@@ -1600,6 +1671,20 @@ class FunctionAnalyzer:
                             if f in self.address_calls_with_created_contract_in_params
                             or self._split_function_key(f)[0] in self.address_calls_with_created_contract_in_params]
 
+        # A diagnosis re-runs one candidate, not a chain: FAULTSEEKER_ONLY_CANDIDATES names the identities to analyse.
+        only = {c.strip() for c in (os.environ.get('FAULTSEEKER_ONLY_CANDIDATES') or '').split(',') if c.strip()}
+        if only:
+            def _kept(identity):
+                return identity in only
+            selected_functions = [f for f in selected_functions
+                                  if _kept(self._identity(*self._split_function_key(f)))]
+            selected_functions_with_created_contract_in_params = [
+                f for f in selected_functions_with_created_contract_in_params
+                if _kept(self._identity(*self._split_function_key(f)))]
+            self.repeated_patterns = [
+                pat for pat in self.repeated_patterns
+                if any(_kept(self._identity(c['function'], c.get('address')))
+                       for c in (pat.get('pattern') or []) if c.get('function'))]
         covered = {self._identity(*self._split_function_key(f)) for f in
                    list(selected_functions) + list(selected_functions_with_created_contract_in_params)}
         for pattern in self.repeated_patterns:
@@ -1607,7 +1692,7 @@ class FunctionAnalyzer:
                 if call.get('function'):
                     covered.add(self._identity(call['function'], call.get('address')))
         implementation_candidates = [i for i in self._implementation_candidates(exclude=covered)
-                                    if self._candidate_pending(i)]
+                                    if self._candidate_pending(i) and (not only or i in only)]
         total_functions = (len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params)
                            + len(selected_functions) + len(implementation_candidates))
         print('candidates to be analyzed (named, by address):', {
@@ -1784,8 +1869,14 @@ class FunctionAnalyzer:
         """What one finished candidate leaves behind: its verdicts, why it failed when it did, and what it cost."""
         findings = {}
         for identity in identities:
-            if identity in self.potentially_vulnerable_functions:
-                findings[identity] = deepcopy(self.potentially_vulnerable_functions[identity])
+            # Verdicts are stored under the analysis's own identifier form (<name>_<address>); a candidate is named
+            # <name>@<address>. Looking the record up by the '@' form silently dropped every accepted finding - the
+            # Euler control's verdict came back at 0.95 and the record still said {}.
+            name, _, address = str(identity).partition('@')
+            key = f"{name}_{address.lower()}" if address else identity
+            stored = self.potentially_vulnerable_functions.get(key)
+            if stored is not None:
+                findings[identity] = deepcopy(stored)
         log = self.__dict__.get('reduction_log', {}) or {}
         rejections = self.__dict__.get('verdict_rejections', {}) or {}
         return {
@@ -1802,6 +1893,8 @@ class FunctionAnalyzer:
             'reduction_log': {i: deepcopy(log[i]) for i in identities if i in log},
             # A failed candidate keeps every rejection: when the model named a function the parser could not use,
             # the key it used is the only evidence of why, and filtering by identity used to drop exactly that case.
+            'transcript': _agent_transcript(),
+            'invariant_assessment': deepcopy(getattr(self, 'last_assessment', None)),
             'verdict_rejections': {k: deepcopy(v) for k, v in rejections.items()
                                    if (not ok) or any(i in str(k) for i in identities)},
         }
@@ -1860,7 +1953,10 @@ class FunctionAnalyzer:
                 skipped += 1
                 continue
             for identity, findings in (record.get('findings') or {}).items():
-                self.potentially_vulnerable_functions[identity] = findings
+                # The record names a candidate <name>@<address>; the analysis stores verdicts as <name>_<address>.
+                name, _, address = str(identity).partition('@')
+                key = f"{name}_{address.lower()}" if address else identity
+                self.potentially_vulnerable_functions[key] = findings
             for identity, entry in (record.get('reduction_log') or {}).items():
                 self.reduction_log[identity] = entry
             for key, entry in (record.get('verdict_rejections') or {}).items():
@@ -1942,7 +2038,10 @@ class FunctionAnalyzer:
             # partial state left by a previous failed attempt.
             self._restore_candidate_attempt_state(baseline)
 
+            self.last_assessment = None
             try:
+                from faultseeker.utils import agent as _agent_module
+                _agent_module.begin_transcript()
                 with deadline(self._candidate_seconds()), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
                     self._function_analysis_init()
 

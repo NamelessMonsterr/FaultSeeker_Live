@@ -71,6 +71,7 @@ def _classify_lookup(outcome: dict) -> str:
 
 
 class ContractDownloader:
+    PARSE_VERSION = 2          # bump when the parsed shape changes (v2 adds modifiers, state variables, constructor)
     # address(lower) -> what each lookup reported for the contracts looked up in THIS process (never persisted, never contains a key).
     lookup_outcomes = {}
 
@@ -263,7 +264,9 @@ class ContractDownloader:
     def run(self):
         output = {}
         for address in self.address:
-            path = os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}.json')
+            # The cache is versioned: a parse that predates modifiers and state variables would silently answer
+            # 'source not found' for the exact guard the analysis asks about.
+            path = os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}_{self.PARSE_VERSION}.json')
             if os.path.exists(path):
                 with open(path, 'r', encoding='utf-8') as f:
                     output[address.lower()] = json.load(f)
