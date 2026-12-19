@@ -24,7 +24,7 @@ def _bare_analyzer(txn_hash="0x" + "ab" * 32, chain="eth", carry_out="", carry_i
 def test_a_finished_candidate_is_written_the_moment_it_finishes(tmp_path):
     record = str(tmp_path / "candidates.jsonl")
     a = _bare_analyzer(carry_out=record)
-    a.potentially_vulnerable_functions = {"mint@0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
+    a.potentially_vulnerable_functions = {"mint_0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
     a.reduction_log = {"mint@0xabc": ["reduced to fit"]}
     a._carry_append(a._candidate_record(["mint@0xabc"], True, "", 1234))
 
@@ -37,7 +37,7 @@ def test_a_finished_candidate_is_written_the_moment_it_finishes(tmp_path):
 def test_the_next_run_carries_the_recorded_candidates_and_their_verdicts(tmp_path):
     record = str(tmp_path / "candidates.jsonl")
     first = _bare_analyzer(carry_out=record)
-    first.potentially_vulnerable_functions = {"mint@0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
+    first.potentially_vulnerable_functions = {"mint_0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
     first._carry_append(first._candidate_record(["mint@0xabc"], True, "", 900))
     first._carry_append(first._candidate_record(["swap@0xdef"], False, "ProviderFailure: timeout", 300))
 
@@ -46,7 +46,7 @@ def test_the_next_run_carries_the_recorded_candidates_and_their_verdicts(tmp_pat
 
     assert second.resumed_from["run"] == "run-one" and second.resumed_from["candidates"] == 2
     assert "mint@0xabc" in second.examined_function_memo
-    assert second.potentially_vulnerable_functions["mint@0xabc"][0]["evidence"] == "reentrancy"
+    assert second.potentially_vulnerable_functions["mint_0xabc"][0]["evidence"] == "reentrancy"
     # A candidate that failed keeps its reason instead of being silently retried or silently dropped.
     assert second.unresolved_failures["swap@0xdef"] == "ProviderFailure: timeout"
     assert second.failed_function_memo["swap@0xdef"] == second.MAX_CANDIDATE_ATTEMPTS

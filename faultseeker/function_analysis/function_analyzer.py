@@ -1886,7 +1886,10 @@ class FunctionAnalyzer:
                 skipped += 1
                 continue
             for identity, findings in (record.get('findings') or {}).items():
-                self.potentially_vulnerable_functions[identity] = findings
+                # The record names a candidate <name>@<address>; the analysis stores verdicts as <name>_<address>.
+                name, _, address = str(identity).partition('@')
+                key = f"{name}_{address.lower()}" if address else identity
+                self.potentially_vulnerable_functions[key] = findings
             for identity, entry in (record.get('reduction_log') or {}).items():
                 self.reduction_log[identity] = entry
             for key, entry in (record.get('verdict_rejections') or {}).items():
