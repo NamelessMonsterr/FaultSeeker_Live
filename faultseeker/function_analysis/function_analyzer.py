@@ -798,6 +798,30 @@ class FunctionAnalyzer:
         return None
 
     @staticmethod
+    def _no_claim(value):
+        """True when a verdict entry carries neither evidence nor a score.
+
+        A model told that an empty answer is complete may key a candidate to an empty object or null instead of leaving
+        it out. That names the function and claims nothing: a finished analysis with no finding, exactly like an explicit
+        zero. It is not an unreadable reply, and it must not fail the candidate."""
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        if isinstance(value, (list, tuple)):
+            return not value
+        if isinstance(value, dict):
+            score = next((value[k] for k in ('confidence_score', 'confidence', 'score') if k in value), None)
+            if score is not None and score != '':
+                return False
+            evidence = value.get('evidence')
+            if evidence is None:
+                return True
+            texts, _ = normalize_evidence(evidence)
+            return not texts
+        return False
+
+    @staticmethod
     def _adequacy_verdict(reply):
         """True ONLY for an explicit completion response: exactly Yes (any case, optional final . or !) or a JSON object
         {"adequate": true}. Everything else, including text that merely contains 'yes', is not completion."""
@@ -855,7 +879,7 @@ class FunctionAnalyzer:
             # The invariant answer is required of every verdict, including an empty one, and is not a candidate.
             self.last_assessment = result.pop("__assessment")
         logging.info(f"Vulnerable function: {result}")
-        accepted, ignored, seen, rejected = 0, 0, set(), []
+        accepted, ignored, seen, rejected, named_empty = 0, 0, set(), [], []
         for raw_key in result:
             try:
                 value = result[raw_key]
@@ -867,6 +891,16 @@ class FunctionAnalyzer:
                 if key in seen:
                     self._note_rejection("duplicate entry for the same function")
                     raise ValueError("duplicate")
+                if self._no_claim(value):
+                    # The model named a candidate and returned nothing for it: no evidence and no score. That is the
+                    # model saying this function is not the fault, the same answer as leaving the key out. Rejecting it
+                    # made a clean candidate unreadable and cost run 8ec6e43bd9b64aa2 its first candidate
+                    # (computeInterestRate at 0x42ec0eb1, analyzed clean on the previous build).
+                    seen.add(key)
+                    accepted += 1
+                    named_empty.append(key)
+                    print(f"         verdict entry for {key} carries no evidence and no score: analyzed, no finding", flush=True)
+                    continue
                 if isinstance(value, (list, tuple)):
                     if len(value) < 2:
                         self._note_rejection("evidence or confidence missing")
@@ -929,6 +963,9 @@ class FunctionAnalyzer:
                                      f"evidence and confidence score (rejected {detail})")
         if ignored:
             print(f"         {ignored} verdict entr{'y' if ignored == 1 else 'ies'} without a usable key, evidence or confidence ignored")
+        if named_empty:
+            print(f"         {len(named_empty)} verdict entr{'y' if len(named_empty) == 1 else 'ies'} named a candidate with no evidence "
+                  f"and no score: counted as analyzed with no finding", flush=True)
 
     _INPUT_LIMIT_GAP = 'evidence reduced to fit the model input budget'
 

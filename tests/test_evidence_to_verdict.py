@@ -215,6 +215,34 @@ def test_an_empty_verdict_is_still_a_valid_no_finding(reply):
     assert verdict(reply).potentially_vulnerable_functions == {}
 
 
+@pytest.mark.parametrize("value", [{}, None, "", [], {"note": "not the fault"}])
+def test_a_candidate_keyed_to_nothing_is_a_finished_no_finding_not_an_unreadable_reply(value, capsys):
+    """Run 8ec6e43bd9b64aa2: told that empty is a valid answer, the model keyed its candidates to {} and the verdict step
+    failed the candidate (computeInterestRate at 0x42ec0eb1, analyzed clean on the previous build). Naming a candidate
+    and claiming nothing is a finished analysis with no finding."""
+    a = verdict(json.dumps({KEY: value}))
+    assert a.potentially_vulnerable_functions == {}
+    out = capsys.readouterr().out
+    assert "carries no evidence and no score" in out and "counted as analyzed with no finding" in out
+
+
+def test_a_candidate_keyed_to_nothing_beside_a_real_finding_keeps_the_finding():
+    a = verdict(json.dumps({KEY: {}, f"other_{OTHER}": ["e", 0.8]}), {"pattern": [{"function": SELECTOR, "address": VULN}, {"function": "other", "address": OTHER}]})
+    assert list(a.potentially_vulnerable_functions) == [f"other_{OTHER}"]
+
+
+def test_a_key_that_is_not_a_candidate_is_still_rejected_even_with_no_value():
+    with pytest.raises(ModelResponseError, match="none had a usable"):
+        verdict(json.dumps({"performOperations": {}}))
+
+
+def test_the_verdict_prompt_tells_the_model_to_omit_a_candidate_it_does_not_support():
+    from faultseeker.prompts.function_analysis.vulnerability_analysis_prompts import VulnerabilityAnalysisPrompts
+    prompt = VulnerabilityAnalysisPrompts().update_potentially_vulnerable_function
+    assert "leave its key out of the object entirely" in prompt
+    assert "return {} for it" not in prompt
+
+
 # ------------------------------------------------------------------------------------------ the ranker (checked, not changed)
 
 def test_the_ranker_keeps_both_selector_named_candidates_with_normalized_addresses_and_no_other_loss():
