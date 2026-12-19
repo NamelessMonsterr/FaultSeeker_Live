@@ -9,6 +9,7 @@ import networkx as nx
 from copy import deepcopy
 import time
 from faultseeker.data_collection import signature_lookup
+from faultseeker.utils.agent import transcript as _agent_transcript
 from faultseeker.data_collection.contract_downloader import ContractDownloader
 from faultseeker.function_analysis.function_ranker import RankingResult
 from faultseeker.prompts.function_analysis import (
@@ -844,6 +845,9 @@ class FunctionAnalyzer:
                 result = {context[0][0]: result}
         else:
             result = self._fold_a_flat_verdict(result)
+        if isinstance(result, dict) and "__assessment" in result:
+            # The invariant answer is required of every verdict, including an empty one, and is not a candidate.
+            self.last_assessment = result.pop("__assessment")
         logging.info(f"Vulnerable function: {result}")
         accepted, ignored, seen, rejected = 0, 0, set(), []
         for raw_key in result:
@@ -1600,6 +1604,20 @@ class FunctionAnalyzer:
                             if f in self.address_calls_with_created_contract_in_params
                             or self._split_function_key(f)[0] in self.address_calls_with_created_contract_in_params]
 
+        # A diagnosis re-runs one candidate, not a chain: FAULTSEEKER_ONLY_CANDIDATES names the identities to analyse.
+        only = {c.strip() for c in (os.environ.get('FAULTSEEKER_ONLY_CANDIDATES') or '').split(',') if c.strip()}
+        if only:
+            def _kept(identity):
+                return identity in only
+            selected_functions = [f for f in selected_functions
+                                  if _kept(self._identity(*self._split_function_key(f)))]
+            selected_functions_with_created_contract_in_params = [
+                f for f in selected_functions_with_created_contract_in_params
+                if _kept(self._identity(*self._split_function_key(f)))]
+            self.repeated_patterns = [
+                pat for pat in self.repeated_patterns
+                if any(_kept(self._identity(c['function'], c.get('address')))
+                       for c in (pat.get('pattern') or []) if c.get('function'))]
         covered = {self._identity(*self._split_function_key(f)) for f in
                    list(selected_functions) + list(selected_functions_with_created_contract_in_params)}
         for pattern in self.repeated_patterns:
@@ -1802,6 +1820,8 @@ class FunctionAnalyzer:
             'reduction_log': {i: deepcopy(log[i]) for i in identities if i in log},
             # A failed candidate keeps every rejection: when the model named a function the parser could not use,
             # the key it used is the only evidence of why, and filtering by identity used to drop exactly that case.
+            'transcript': _agent_transcript(),
+            'invariant_assessment': deepcopy(getattr(self, 'last_assessment', None)),
             'verdict_rejections': {k: deepcopy(v) for k, v in rejections.items()
                                    if (not ok) or any(i in str(k) for i in identities)},
         }
@@ -1942,7 +1962,10 @@ class FunctionAnalyzer:
             # partial state left by a previous failed attempt.
             self._restore_candidate_attempt_state(baseline)
 
+            self.last_assessment = None
             try:
+                from faultseeker.utils import agent as _agent_module
+                _agent_module.begin_transcript()
                 with deadline(self._candidate_seconds()), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
                     self._function_analysis_init()
 
