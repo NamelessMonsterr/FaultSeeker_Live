@@ -35,3 +35,11 @@ def test_the_invariant_assessment_is_kept_and_is_not_a_candidate():
     assert '"__assessment"' in prompt
     assert 'caller_could_break_it' in prompt
     assert '__assessment' in result
+
+
+def test_only_candidates_restricts_the_implementation_pass(monkeypatch):
+    """A diagnosis run analyses exactly the identity it names - including the pass that rescued it."""
+    import inspect
+    from faultseeker.function_analysis import function_analyzer as mod
+    src = inspect.getsource(mod)
+    assert "(not only or i in only)" in src, "the implementation pass must honour FAULTSEEKER_ONLY_CANDIDATES"

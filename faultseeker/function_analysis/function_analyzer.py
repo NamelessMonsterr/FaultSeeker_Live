@@ -1625,7 +1625,7 @@ class FunctionAnalyzer:
                 if call.get('function'):
                     covered.add(self._identity(call['function'], call.get('address')))
         implementation_candidates = [i for i in self._implementation_candidates(exclude=covered)
-                                    if self._candidate_pending(i)]
+                                    if self._candidate_pending(i) and (not only or i in only)]
         total_functions = (len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params)
                            + len(selected_functions) + len(implementation_candidates))
         print('candidates to be analyzed (named, by address):', {
