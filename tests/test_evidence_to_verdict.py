@@ -236,6 +236,24 @@ def test_a_key_that_is_not_a_candidate_is_still_rejected_even_with_no_value():
         verdict(json.dumps({"performOperations": {}}))
 
 
+BOTH = {"pattern": [{"function": SELECTOR, "address": VULN}, {"function": "other", "address": OTHER}]}
+
+
+def test_an_unkeyed_verdict_below_the_bar_for_a_multi_candidate_item_is_a_finished_no_finding(capsys):
+    """Run 49e9de6f4e2c4623 item 1: a two-candidate item answered {"evidence": ..., "confidence_score": ...} with no key.
+    Which candidate it means cannot be known, but below the bar it means neither is a finding."""
+    a = verdict(json.dumps({"evidence": "the trace shows no accounting change here", "confidence_score": 0.3,
+                            "__assessment": {"protects": "reserves", "who_may_call": "anyone", "caller_could_break_it": "no", "why": "read-only"}}), BOTH)
+    assert a.potentially_vulnerable_functions == {}
+    assert a.last_assessment["caller_could_break_it"] == "no"
+    assert "below the bar: analyzed, no finding" in capsys.readouterr().out
+
+
+def test_an_unkeyed_verdict_at_or_above_the_bar_for_a_multi_candidate_item_is_not_guessed():
+    with pytest.raises(ModelResponseError, match="none had a usable"):
+        verdict(json.dumps({"evidence": "shares credited, underlying moved", "confidence_score": 0.9}), BOTH)
+
+
 def test_the_verdict_prompt_tells_the_model_to_omit_a_candidate_it_does_not_support():
     from faultseeker.prompts.function_analysis.vulnerability_analysis_prompts import VulnerabilityAnalysisPrompts
     prompt = VulnerabilityAnalysisPrompts().update_potentially_vulnerable_function

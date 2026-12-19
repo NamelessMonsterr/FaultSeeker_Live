@@ -757,6 +757,14 @@ class FunctionAnalyzer:
         merged['evidence'] = named[0][1]
         return {identity: merged}
 
+    def _flat_verdict_is_below_the_bar(self, result):
+        """True when an unkeyed single verdict rates the item below FINDING_CONFIDENCE_THRESHOLD (or zero)."""
+        score = next((result[k] for k in ('confidence_score', 'confidence', 'score') if k in result), None)
+        verdict = self._verdict_confidence(score)
+        if verdict is None:
+            return False
+        return verdict[0] == 'none' or verdict[1] < FINDING_CONFIDENCE_THRESHOLD
+
     @staticmethod
     def _is_one_verdict(value):
         """True for a verdict object that names no function and carries the evidence and score directly."""
@@ -873,6 +881,16 @@ class FunctionAnalyzer:
             context = self._candidate_context()
             if len(context) == 1:
                 result = {context[0][0]: result}
+            elif self._flat_verdict_is_below_the_bar(result):
+                # Several candidates and one unkeyed verdict: which function it means cannot be known. Below the bar it
+                # means none of them is a finding, which is the same answer as naming no candidate, so the item is a
+                # finished analysis. At or above the bar it is left alone and the step fails, because guessing the
+                # function would file a real finding against the wrong one. Cost of not doing this: run 49e9de6f4e2c4623
+                # item 1, where the model answered {"evidence": ..., "confidence_score": ...} for a two-candidate item and
+                # every retry was rejected as "the key is not <function>_<address>".
+                result = {k: v for k, v in result.items() if k == '__assessment'}
+                print("         verdict answered once for a multi-candidate item, below the bar: analyzed, no finding",
+                      flush=True)
         else:
             result = self._fold_a_flat_verdict(result)
         if isinstance(result, dict) and "__assessment" in result:
