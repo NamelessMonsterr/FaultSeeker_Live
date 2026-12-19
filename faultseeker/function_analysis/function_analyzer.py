@@ -97,6 +97,12 @@ def scrub_error(text, limit=200):
     return ' '.join(text.split())[:limit]
 
 
+# A verdict only counts as a finding at or above this score. Below it the model has said, in its own scale, that the
+# function is not the fault: the Euler chain filed DAI's transfer and approve at 0.05, which are noise, alongside the
+# real 0.95 on donateToReserves. One constant, so the bar can be tuned in one place.
+FINDING_CONFIDENCE_THRESHOLD = float(os.environ.get("FAULTSEEKER_FINDING_THRESHOLD", "0.5") or 0.5)
+
+
 class FunctionAnalyzer:
 
     def __init__(self,
@@ -891,6 +897,12 @@ class FunctionAnalyzer:
                     accepted += 1
                     continue
                 confidence_score = verdict[1]
+                if confidence_score < FINDING_CONFIDENCE_THRESHOLD:
+                    # Below the bar the model is saying this function is not the fault. Filing it as a finding makes a
+                    # 0.05 look the same as a 0.95 in every record and report.
+                    seen.add(key)
+                    accepted += 1
+                    continue
 
                 seen.add(key)
                 if key not in self.potentially_vulnerable_functions:
