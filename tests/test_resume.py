@@ -2,6 +2,7 @@
 run of the same transaction carries on from the first candidate with no record."""
 import json
 
+import faultseeker.function_analysis.function_analyzer as fa
 from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer, _CARRY_STATE_FIELDS
 
 
@@ -81,6 +82,38 @@ def test_a_missing_record_is_a_cold_run_not_an_error(tmp_path):
     assert a.resumed_from is None
 
 
+def test_a_wall_clock_stop_is_retried_once_with_a_raised_budget_then_frozen(tmp_path):
+    """A candidate its own budget cut short was not judged, so it gets one attempt at double the budget.
+
+    Run 6b1b4b3aafbc4797 lost computeLiquidity@0x3297c8db that way. If it stops on budget again at the raised setting it
+    is frozen as a named gap, so a candidate that can never finish cannot loop across runs.
+    """
+    record = str(tmp_path / "candidates.jsonl")
+    first = _bare_analyzer(carry_out=record)
+    first._carry_append(first._candidate_record(["mint@0xabc"], False,
+                                                "CandidateIncomplete: stopped because the candidate's wall-clock budget ended", 10))
+    first._budget_raised_attempt = True
+    first._carry_append(first._candidate_record(["burn@0x123"], False,
+                                                "CandidateIncomplete: stopped because the candidate's wall-clock budget ended", 10))
+
+    second = _bare_analyzer(carry_in=record, label="run-one")
+    second._carry_load()
+
+    assert second._candidate_pending("mint@0xabc") is True
+    assert "mint@0xabc" in second.deferred_budget_retry          # retried once, at the end of the run, with a raised budget
+    assert second._candidate_pending("burn@0x123") is False      # already had the raised budget: frozen as a named gap
+    assert second.unresolved_failures["burn@0x123"].startswith("CandidateIncomplete:")
+
+
+def test_the_raised_budget_is_double_the_default_and_capped(monkeypatch):
+    a = _bare_analyzer()
+    monkeypatch.setenv("FAULTSEEKER_CANDIDATE_SECONDS", "900")
+    assert a._candidate_budget_seconds() == 900
+    assert a._candidate_budget_seconds(budget_raised=True) == 1800
+    monkeypatch.setenv("FAULTSEEKER_CANDIDATE_SECONDS", "7000")
+    assert a._candidate_budget_seconds(budget_raised=True) == 7200          # capped, never unbounded
+
+
 def test_a_candidate_the_provider_killed_stays_pending_instead_of_becoming_a_permanent_gap(tmp_path):
     """Run 3e37e2babde844f3 lost 39 candidates to the provider answering "DEGRADED function cannot be invoked".
 
@@ -126,3 +159,26 @@ def test_a_finished_candidate_still_only_keeps_its_own_rejections(tmp_path):
     a._carry_append(a._candidate_record(["mint@0xabc"], True, "", 10))
     line = json.loads(open(record).read().splitlines()[0])
     assert list(line["verdict_rejections"]) == ["mint@0xabc"]
+
+
+def test_the_deferred_retry_runs_at_the_end_and_only_for_pending_candidates(tmp_path, monkeypatch):
+    """The raised-budget retry happens after the normal loop, so a slow candidate cannot eat the run."""
+    record = str(tmp_path / "candidates.jsonl")
+    first = _bare_analyzer(carry_out=record)
+    first._carry_append(first._candidate_record(["mint@0xabc"], False,
+                                                "CandidateIncomplete: stopped because the candidate's wall-clock budget ended", 10))
+    second = _bare_analyzer(carry_in=record, label="run-one")
+    second._carry_load()
+
+    ran = []
+    second._retrieve_related_info = lambda address, function: {}
+    second.tx_analysis = {}
+    second._run_candidate = lambda identities, label, budget_raised=False: ran.append((identities, label, budget_raised))
+    second._run_deferred_budget_retries()
+    assert ran == [(["mint@0xabc"], "mint (raised budget)", True)]
+
+    # A candidate that finished elsewhere is not retried again.
+    second.examined_function_memo.append("mint@0xabc")
+    ran.clear()
+    second._run_deferred_budget_retries()
+    assert ran == []

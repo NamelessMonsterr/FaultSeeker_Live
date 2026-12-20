@@ -1844,7 +1844,37 @@ class FunctionAnalyzer:
                     'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
                     'current_understanding': self.understanding_result
                 }
+        self._run_deferred_budget_retries()
         self._compute_coverage(coverage_inspected, coverage_created)
+
+    def _run_deferred_budget_retries(self):
+        """Retry, at the END of the run, the candidates an earlier run's wall-clock budget cut short.
+
+        At the end and not inline, because a slow candidate that eats the run is exactly what a budget stop means. Each
+        one gets a single attempt at double the budget; a second budget stop is frozen as a named gap by the record's
+        budget_raised flag.
+        """
+        for identity in sorted(getattr(self, 'deferred_budget_retry', set())):
+            if not self._candidate_pending(identity):
+                continue
+            function, _, address = identity.rpartition('@')
+            if not function or not address:
+                continue
+            print(f"         [deferred] retrying {function} with a raised budget", flush=True)
+            self.task_tree = ''
+            self.current_task = ''
+            self.processing_result = ''
+            self.children_call_memo_single = {}
+            related = self._retrieve_related_info(address, function)
+            key = f"{function}::{address}".lower()
+            self.function_call_info_summary = {
+                'function': function,
+                'address': address,
+                'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                'function_call_related_info': {f"{function}::{address}": related} if related else {},
+            }
+            self._run_candidate([identity], f"{function} (raised budget)", budget_raised=True)
 
     # -- candidate identity and outcomes -----------------------------------------------------------------------
     MAX_CANDIDATE_ATTEMPTS = 2
@@ -1887,6 +1917,9 @@ class FunctionAnalyzer:
             'identities': list(identities),
             'ok': bool(ok),
             'reason': str(reason or '')[:300],
+            # A candidate retried with a raised wall-clock budget says so, so a second budget stop is final instead of
+            # being retried forever across runs.
+            'budget_raised': bool(getattr(self, '_budget_raised_attempt', False)),
             'tokens': int(tokens or 0),
             'finished_at': time.time(),
             'findings': findings,
@@ -1918,6 +1951,12 @@ class FunctionAnalyzer:
                   flush=True)
 
     @staticmethod
+    def _is_budget_reason(reason):
+        """True when a recorded failure was the candidate's own wall-clock budget ending."""
+        text = str(reason or '').lower()
+        return 'wall-clock budget' in text or 'wall-clock' in text and 'budget' in text
+
+    @staticmethod
     def _is_provider_reason(reason):
         """True when a recorded failure was the provider failing, not the analysis concluding."""
         text = str(reason or '').lower()
@@ -1931,6 +1970,7 @@ class FunctionAnalyzer:
         cannot be trusted must not quietly change what the report means."""
         self.resumed_from = None
         self.carried_identities = set()
+        self.deferred_budget_retry = set()
         self.candidates_done = 0
         carry_in = getattr(self, 'carry_in', '')
         if not carry_in:
@@ -1973,6 +2013,13 @@ class FunctionAnalyzer:
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
                     self.carried_identities.add(identity)
+            elif self._is_budget_reason(record.get('reason')) and not record.get('budget_raised'):
+                # The candidate's own wall-clock budget ended: the model was too slow, which is not a verdict on the
+                # candidate. It is retried ONCE at the end of the next run with double the budget; if it stops on budget
+                # again at that setting it is frozen as a named gap, so a candidate that can never finish cannot loop.
+                for identity in identities:
+                    self.unresolved_failures[identity] = str(record.get('reason'))
+                    self.deferred_budget_retry.add(identity)
             elif self._is_provider_reason(record.get('reason')):
                 # A provider outage is not a verdict on the candidate. It stays pending so a later run can analyse it, and
                 # keeps the earlier reason in case it fails again. Freezing it as a named gap makes an outage permanent:
@@ -2026,7 +2073,11 @@ class FunctionAnalyzer:
             value = 900
         return min(max(value, 30), 7200)
 
-    def _run_candidate(self, identities, label):
+    def _candidate_budget_seconds(self, budget_raised=False):
+        """Wall-clock budget of one attempt: the default, or double it for a deferred retry, capped at two hours."""
+        return min(self._candidate_seconds() * (2 if budget_raised else 1), 7200)
+
+    def _run_candidate(self, identities, label, budget_raised=False):
         """Run a candidate with bounded real attempts and isolated per-attempt state.
 
         Retry only explicitly retryable CandidateIncomplete failures. ProviderFailure
@@ -2046,6 +2097,10 @@ class FunctionAnalyzer:
         attempts_used = 0
 
         tokens_at_start = tokens_spent()
+        self._budget_raised_attempt = bool(budget_raised)
+        # A deferred candidate gets ONE attempt at double the budget: enough for a complex contract the default budget
+        # cut short, bounded so a candidate that can never finish does not loop across runs.
+        budget_seconds = self._candidate_budget_seconds(budget_raised)
         for attempt in range(self.MAX_CANDIDATE_ATTEMPTS):
             attempts_used += 1
 
@@ -2057,7 +2112,7 @@ class FunctionAnalyzer:
             try:
                 from faultseeker.utils import agent as _agent_module
                 _agent_module.begin_transcript()
-                with deadline(self._candidate_seconds()), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
+                with deadline(budget_seconds), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
                     self._function_analysis_init()
 
             except ProviderFailure as exc:
@@ -2090,12 +2145,14 @@ class FunctionAnalyzer:
                         self.examined_function_memo.append(identity)
                 self._record_evidence_gaps()
                 self._carry_append(self._candidate_record(identities, True, '', tokens_spent() - tokens_at_start))
+                self._budget_raised_attempt = False
                 return None
 
         # Restore the original state after total failure. In particular, findings
         # produced during an unsuccessful attempt must not leak into later candidates.
         self._restore_candidate_attempt_state(baseline)
 
+        self._budget_raised_attempt = False
         for identity in identities:
             self.failed_function_memo[identity] = (
                 self.failed_function_memo.get(identity, 0) + attempts_used
