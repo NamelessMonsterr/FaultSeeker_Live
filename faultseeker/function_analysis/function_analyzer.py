@@ -1932,6 +1932,17 @@ class FunctionAnalyzer:
                                    if (not ok) or any(i in str(k) for i in identities)},
         }
 
+    def _carry_append_raw(self, line):
+        """Copy one record line from an earlier run into this run's record, unchanged."""
+        carry_out = getattr(self, 'carry_out', '')
+        if not carry_out:
+            return
+        try:
+            with open(carry_out, 'a', encoding='utf-8') as fh:
+                fh.write(str(line).rstrip('\n') + '\n')
+        except OSError:
+            pass
+
     def _carry_append(self, record):
         """Append one finished candidate to this run's record file, so a restart costs that candidate at most."""
         carry_out = getattr(self, 'carry_out', '')
@@ -1985,6 +1996,7 @@ class FunctionAnalyzer:
             print(f"         \u21ba candidate record could not be read ({type(exc).__name__}): running cold", flush=True)
             return
         carried, skipped = 0, 0
+        keep_lines = []          # lines this run will never write itself, so it must pass them on
         for line in lines:
             try:
                 record = json.loads(line)
@@ -2013,6 +2025,7 @@ class FunctionAnalyzer:
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
                     self.carried_identities.add(identity)
+                keep_lines.append(line)
             elif self._is_budget_reason(record.get('reason')) and not record.get('budget_raised'):
                 # The candidate's own wall-clock budget ended: the model was too slow, which is not a verdict on the
                 # candidate. It is retried ONCE at the end of the next run with double the budget; if it stops on budget
@@ -2034,10 +2047,18 @@ class FunctionAnalyzer:
                     self.failed_function_memo[identity] = self.MAX_CANDIDATE_ATTEMPTS
                     self.unresolved_failures[identity] = record.get('reason') or 'failed in an earlier run'
                     self.carried_identities.add(identity)
+                keep_lines.append(line)
             carried += 1
         if not carried:
             print("         \u21ba candidate record held nothing usable: running cold", flush=True)
             return
+        for line in keep_lines:
+            # A resume carries the record it read, it does not consume it. Without this, a second resume in the same
+            # chain lost everything the first one had carried: run 868334228aba47e9 resumed from 6b1b4b3aafbc4797 and
+            # saw only its 5 lines, so glm's 14 analysed candidates from 3e37e2babde844f3 were put back on the work list
+            # and would have been judged again by a different model. Only the lines this run will never write itself are
+            # copied - a candidate being retried gets a fresh line of its own.
+            self._carry_append_raw(line)
         self.resumed_from = {
             'run': getattr(self, 'carry_in_label', '') or 'an earlier run',
             'candidates': carried,

@@ -182,3 +182,29 @@ def test_the_deferred_retry_runs_at_the_end_and_only_for_pending_candidates(tmp_
     ran.clear()
     second._run_deferred_budget_retries()
     assert ran == []
+
+
+def test_a_second_resume_keeps_what_the_first_one_carried(tmp_path):
+    """Run 868334228aba47e9 resumed from 6b1b4b3aafbc4797 and saw only its own 5 lines.
+
+    glm's 14 analysed candidates, carried into 6b1b4b3aafbc4797 from 3e37e2babde844f3, were back on the work list and
+    would have been judged again by a different model. A resume passes on what it carries.
+    """
+    first = str(tmp_path / "first.jsonl")
+    a = _bare_analyzer(carry_out=first)
+    a.potentially_vulnerable_functions = {"mint_0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
+    a._carry_append(a._candidate_record(["mint@0xabc"], True, "", 10))
+    a._carry_append(a._candidate_record(["swap@0xdef"], False, "ProviderFailure: timeout", 5))
+
+    second = str(tmp_path / "second.jsonl")
+    b = _bare_analyzer(carry_out=second, carry_in=first, label="run-one")
+    b._carry_load()
+    # The provider-killed candidate is retried here, so it gets a fresh line; the analysed one is passed on.
+    b._carry_append(b._candidate_record(["swap@0xdef"], True, "", 7))
+
+    third = _bare_analyzer(carry_in=second, label="run-two")
+    third._carry_load()
+    assert "mint@0xabc" in third.examined_function_memo
+    assert third.potentially_vulnerable_functions["mint_0xabc"][0]["evidence"] == "reentrancy"
+    assert "swap@0xdef" in third.examined_function_memo
+    assert third.resumed_from["candidates"] == 2
