@@ -39,7 +39,7 @@ def test_the_next_run_carries_the_recorded_candidates_and_their_verdicts(tmp_pat
     first = _bare_analyzer(carry_out=record)
     first.potentially_vulnerable_functions = {"mint_0xabc": [{"confidence": "high", "evidence": "reentrancy"}]}
     first._carry_append(first._candidate_record(["mint@0xabc"], True, "", 900))
-    first._carry_append(first._candidate_record(["swap@0xdef"], False, "ProviderFailure: timeout", 300))
+    first._carry_append(first._candidate_record(["swap@0xdef"], False, "ModelResponseError: unusable verdict key", 300))
 
     second = _bare_analyzer(carry_in=record, label="run-one")
     second._carry_load()
@@ -48,7 +48,7 @@ def test_the_next_run_carries_the_recorded_candidates_and_their_verdicts(tmp_pat
     assert "mint@0xabc" in second.examined_function_memo
     assert second.potentially_vulnerable_functions["mint_0xabc"][0]["evidence"] == "reentrancy"
     # A candidate that failed keeps its reason instead of being silently retried or silently dropped.
-    assert second.unresolved_failures["swap@0xdef"] == "ProviderFailure: timeout"
+    assert second.unresolved_failures["swap@0xdef"] == "ModelResponseError: unusable verdict key"
     assert second.failed_function_memo["swap@0xdef"] == second.MAX_CANDIDATE_ATTEMPTS
     assert second.carried_identities == {"mint@0xabc", "swap@0xdef"}
 
@@ -79,6 +79,29 @@ def test_a_missing_record_is_a_cold_run_not_an_error(tmp_path):
     a = _bare_analyzer(carry_in=str(tmp_path / "nope.jsonl"), label="run-one")
     a._carry_load()
     assert a.resumed_from is None
+
+
+def test_a_candidate_the_provider_killed_stays_pending_instead_of_becoming_a_permanent_gap(tmp_path):
+    """Run 3e37e2babde844f3 lost 39 candidates to the provider answering "DEGRADED function cannot be invoked".
+
+    Carrying those as named gaps would have made a provider outage permanent: no later run would ever analyse them.
+    """
+    record = str(tmp_path / "candidates.jsonl")
+    first = _bare_analyzer(carry_out=record)
+    first._carry_append(first._candidate_record(["mint@0xabc"], False,
+                                                "ProviderFailure: the provider call failed (BadRequestError HTTP 400)", 0))
+    first._carry_append(first._candidate_record(["swap@0xdef"], False,
+                                                "CandidateIncomplete: stopped by a provider failure without an adequacy confirmation", 0))
+    first._carry_append(first._candidate_record(["burn@0x123"], False, "ModelResponseError: unusable verdict key", 10))
+
+    second = _bare_analyzer(carry_in=record, label="run-one")
+    second._carry_load()
+
+    assert second._candidate_pending("mint@0xabc") is True and second._candidate_pending("swap@0xdef") is True
+    assert second.unresolved_failures["mint@0xabc"].startswith("ProviderFailure:")
+    # A failure that was the analysis concluding is still a gap, not a retry.
+    assert second._candidate_pending("burn@0x123") is False
+    assert "burn@0x123" in second.carried_identities and "mint@0xabc" not in second.carried_identities
 
 
 def test_a_failed_candidate_keeps_the_rejections_that_explain_it(tmp_path):

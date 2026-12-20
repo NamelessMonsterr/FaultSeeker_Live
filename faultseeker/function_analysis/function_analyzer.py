@@ -1917,6 +1917,13 @@ class FunctionAnalyzer:
             print(f"         ! could not write the candidate record ({type(exc).__name__}): a restart would lose this run",
                   flush=True)
 
+    @staticmethod
+    def _is_provider_reason(reason):
+        """True when a recorded failure was the provider failing, not the analysis concluding."""
+        text = str(reason or '').lower()
+        return ('providerfailure' in text or 'provider failure' in text
+                or 'provider call failed' in text or 'providertimeout' in text)
+
     def _carry_load(self):
         """Take the candidates an earlier run of this same transaction and chain already finished.
 
@@ -1966,8 +1973,16 @@ class FunctionAnalyzer:
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
                     self.carried_identities.add(identity)
+            elif self._is_provider_reason(record.get('reason')):
+                # A provider outage is not a verdict on the candidate. It stays pending so a later run can analyse it, and
+                # keeps the earlier reason in case it fails again. Freezing it as a named gap makes an outage permanent:
+                # run 3e37e2babde844f3 lost 39 candidates to the provider answering "DEGRADED function cannot be invoked",
+                # and carrying those as gaps would have meant no resume ever analysed them.
+                for identity in identities:
+                    self.unresolved_failures[identity] = str(record.get('reason'))
             else:
-                # A candidate that failed in the earlier run is still a named gap, not a retry: it keeps its reason.
+                # A candidate that failed on its own merits in the earlier run is still a named gap, not a retry: it keeps
+                # its reason.
                 for identity in identities:
                     self.failed_function_memo[identity] = self.MAX_CANDIDATE_ATTEMPTS
                     self.unresolved_failures[identity] = record.get('reason') or 'failed in an earlier run'
