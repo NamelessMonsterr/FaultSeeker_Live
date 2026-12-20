@@ -1727,7 +1727,7 @@ class FunctionAnalyzer:
                         function_call_related_info[f"{f['function']}::{f['address']}"] = related_info
             self.function_call_info_summary['function_call_related_info'] = function_call_related_info
             self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-            if identities and not any(self._candidate_pending(i) for i in identities):
+            if identities and not any(self._candidate_inline_pending(i) for i in identities):
                 continue                            # every candidate of this pattern was analysed in an earlier run
             if self._run_candidate(identities, 'repeated pattern'):
                 continue
@@ -1770,7 +1770,7 @@ class FunctionAnalyzer:
                     continue
                 function = bare
             addresses = [a for a in self.address_calls_with_created_contract_in_params[function]['address']
-                         if self._candidate_pending(self._identity(function, a))]
+                         if self._candidate_inline_pending(self._identity(function, a))]
             if not addresses:
                 continue
             current += 1
@@ -1818,7 +1818,7 @@ class FunctionAnalyzer:
                 self.processing_result = ''
                 # self.understanding_result = ''
                 function_name, address = self._split_function_key(function)
-                if not self._candidate_pending(self._identity(function_name, address)):
+                if not self._candidate_inline_pending(self._identity(function_name, address)):
                     continue
                 current += 1
                 print(f"         [{current}/{total_functions}] Analyzing {function_name}...")
@@ -1889,6 +1889,16 @@ class FunctionAnalyzer:
         """True unless it was already analyzed successfully or has used up its attempts."""
         return (identity not in self.examined_function_memo
                 and self.failed_function_memo.get(identity, 0) < self.MAX_CANDIDATE_ATTEMPTS)
+
+    def _candidate_inline_pending(self, identity):
+        """Pending, and not waiting for its raised-budget retry.
+
+        A candidate whose earlier wall-clock budget cut it short is retried ONCE at double the budget, at the end of the
+        run. Without this the normal loop picks it up first at the default budget, spends the whole budget again, marks it
+        failed, and the deferred pass then finds it no longer pending - so the raised-budget retry the rule promises would
+        never happen. Run bbceb2d7fdd54624 hit exactly that with computeLiquidity@0x3297c8db.
+        """
+        return self._candidate_pending(identity) and identity not in getattr(self, 'deferred_budget_retry', set())
 
     # -- durable per-candidate records, and resuming a chain from them -------------------------------------------
     # A container restart used to erase a whole run: fifteen hours of analysis lived only in this process. Each finished

@@ -208,3 +208,17 @@ def test_a_second_resume_keeps_what_the_first_one_carried(tmp_path):
     assert third.potentially_vulnerable_functions["mint_0xabc"][0]["evidence"] == "reentrancy"
     assert "swap@0xdef" in third.examined_function_memo
     assert third.resumed_from["candidates"] == 2
+
+
+def test_a_deferred_candidate_is_not_taken_by_the_normal_loop_first(tmp_path):
+    """Run bbceb2d7fdd54624 hit this: the inline loop retried computeLiquidity at the default budget, spent it again,
+    marked the candidate failed, and the deferred pass then found it no longer pending - so the raised-budget retry the
+    rule promises would never have happened."""
+    record = str(tmp_path / "candidates.jsonl")
+    first = _bare_analyzer(carry_out=record)
+    first._carry_append(first._candidate_record(["mint@0xabc"], False,
+                                                "CandidateIncomplete: stopped because the candidate's wall-clock budget ended", 10))
+    second = _bare_analyzer(carry_in=record, label="run-one")
+    second._carry_load()
+    assert second._candidate_pending("mint@0xabc") is True            # still owed an analysis
+    assert second._candidate_inline_pending("mint@0xabc") is False    # but only at the end, at the raised budget
