@@ -10,7 +10,7 @@ from copy import deepcopy
 import time
 from faultseeker.data_collection import signature_lookup
 from faultseeker.utils.agent import transcript as _agent_transcript
-from faultseeker.data_collection.contract_downloader import ContractDownloader
+from faultseeker.data_collection.contract_downloader import ContractDownloader, ContractInfoStore
 from faultseeker.function_analysis.function_ranker import RankingResult
 from faultseeker.prompts.function_analysis import (
     OrchestrationSessionPrompts,
@@ -2345,7 +2345,10 @@ class FunctionAnalyzer:
         self.address_relation = nx.node_link_graph(self.txn_seq['address_relation'], directed=True, edges='edges')
 
         print("      → Downloading contract source code...")
-        self.contract_info = ContractDownloader(self.analysis_result.chain, self.address_list).run()
+        # One address at a time: holding every address's parsed source at once is what OOM-killed the optimism run
+        # on a 512 MiB box. The store keeps a few in memory and reads the rest back from the versioned cache.
+        self.contract_info = ContractInfoStore(self.analysis_result.chain, self.address_list,
+                                                downloader=ContractDownloader)
 
         print("      → Reviewing function calls...")
         self._review_function_calls()
