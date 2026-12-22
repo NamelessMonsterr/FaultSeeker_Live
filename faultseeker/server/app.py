@@ -319,8 +319,11 @@ async def create_run(request: Request):
     if not report["ready"]:
         return _error(503, "environment_not_ready", "The analysis environment is not ready.", issues=report["issues"])
     try:
+        only_candidates = body.get("only_candidates") or []
+        if not isinstance(only_candidates, list) or any(not isinstance(c, str) for c in only_candidates):
+            raise ValidationError("only_candidates", "Send a list of <function>@<address> identities.")
         run = manager.start(txn_hash=txn_hash, chain=chain, model=model["id"], model_key=user_key, rpc_url=rpc_url,
-                            key_check=key_status, resume_from=resume_from)
+                            key_check=key_status, resume_from=resume_from, only_candidates=only_candidates)
     except BusyError as busy:
         return _error(409, "busy", "Another analysis is already running. Wait for it to finish or open it.",
                       active_run=busy.active_id)

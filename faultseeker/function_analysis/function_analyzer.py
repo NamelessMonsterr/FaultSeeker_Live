@@ -9,7 +9,8 @@ import networkx as nx
 from copy import deepcopy
 import time
 from faultseeker.data_collection import signature_lookup
-from faultseeker.data_collection.contract_downloader import ContractDownloader
+from faultseeker.utils.agent import transcript as _agent_transcript
+from faultseeker.data_collection.contract_downloader import ContractDownloader, ContractInfoStore
 from faultseeker.function_analysis.function_ranker import RankingResult
 from faultseeker.prompts.function_analysis import (
     OrchestrationSessionPrompts,
@@ -94,6 +95,12 @@ def scrub_error(text, limit=200):
         if len(value) >= 8 and re.search(r'KEY|TOKEN|SECRET|PASSWORD', name, re.I):
             text = text.replace(value, '[redacted]')
     return ' '.join(text.split())[:limit]
+
+
+# A verdict only counts as a finding at or above this score. Below it the model has said, in its own scale, that the
+# function is not the fault: the Euler chain filed DAI's transfer and approve at 0.05, which are noise, alongside the
+# real 0.95 on donateToReserves. One constant, so the bar can be tuned in one place.
+FINDING_CONFIDENCE_THRESHOLD = float(os.environ.get("FAULTSEEKER_FINDING_THRESHOLD", "0.5") or 0.5)
 
 
 class FunctionAnalyzer:
@@ -750,6 +757,14 @@ class FunctionAnalyzer:
         merged['evidence'] = named[0][1]
         return {identity: merged}
 
+    def _flat_verdict_is_below_the_bar(self, result):
+        """True when an unkeyed single verdict rates the item below FINDING_CONFIDENCE_THRESHOLD (or zero)."""
+        score = next((result[k] for k in ('confidence_score', 'confidence', 'score') if k in result), None)
+        verdict = self._verdict_confidence(score)
+        if verdict is None:
+            return False
+        return verdict[0] == 'none' or verdict[1] < FINDING_CONFIDENCE_THRESHOLD
+
     @staticmethod
     def _is_one_verdict(value):
         """True for a verdict object that names no function and carries the evidence and score directly."""
@@ -789,6 +804,30 @@ class FunctionAnalyzer:
         if 1 < number <= 100:
             return 'ok', number / 100
         return None
+
+    @staticmethod
+    def _no_claim(value):
+        """True when a verdict entry carries neither evidence nor a score.
+
+        A model told that an empty answer is complete may key a candidate to an empty object or null instead of leaving
+        it out. That names the function and claims nothing: a finished analysis with no finding, exactly like an explicit
+        zero. It is not an unreadable reply, and it must not fail the candidate."""
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        if isinstance(value, (list, tuple)):
+            return not value
+        if isinstance(value, dict):
+            score = next((value[k] for k in ('confidence_score', 'confidence', 'score') if k in value), None)
+            if score is not None and score != '':
+                return False
+            evidence = value.get('evidence')
+            if evidence is None:
+                return True
+            texts, _ = normalize_evidence(evidence)
+            return not texts
+        return False
 
     @staticmethod
     def _adequacy_verdict(reply):
@@ -842,10 +881,23 @@ class FunctionAnalyzer:
             context = self._candidate_context()
             if len(context) == 1:
                 result = {context[0][0]: result}
+            elif self._flat_verdict_is_below_the_bar(result):
+                # Several candidates and one unkeyed verdict: which function it means cannot be known. Below the bar it
+                # means none of them is a finding, which is the same answer as naming no candidate, so the item is a
+                # finished analysis. At or above the bar it is left alone and the step fails, because guessing the
+                # function would file a real finding against the wrong one. Cost of not doing this: run 49e9de6f4e2c4623
+                # item 1, where the model answered {"evidence": ..., "confidence_score": ...} for a two-candidate item and
+                # every retry was rejected as "the key is not <function>_<address>".
+                result = {k: v for k, v in result.items() if k == '__assessment'}
+                print("         verdict answered once for a multi-candidate item, below the bar: analyzed, no finding",
+                      flush=True)
         else:
             result = self._fold_a_flat_verdict(result)
+        if isinstance(result, dict) and "__assessment" in result:
+            # The invariant answer is required of every verdict, including an empty one, and is not a candidate.
+            self.last_assessment = result.pop("__assessment")
         logging.info(f"Vulnerable function: {result}")
-        accepted, ignored, seen, rejected = 0, 0, set(), []
+        accepted, ignored, seen, rejected, named_empty = 0, 0, set(), [], []
         for raw_key in result:
             try:
                 value = result[raw_key]
@@ -857,6 +909,16 @@ class FunctionAnalyzer:
                 if key in seen:
                     self._note_rejection("duplicate entry for the same function")
                     raise ValueError("duplicate")
+                if self._no_claim(value):
+                    # The model named a candidate and returned nothing for it: no evidence and no score. That is the
+                    # model saying this function is not the fault, the same answer as leaving the key out. Rejecting it
+                    # made a clean candidate unreadable and cost run 8ec6e43bd9b64aa2 its first candidate
+                    # (computeInterestRate at 0x42ec0eb1, analyzed clean on the previous build).
+                    seen.add(key)
+                    accepted += 1
+                    named_empty.append(key)
+                    print(f"         verdict entry for {key} carries no evidence and no score: analyzed, no finding", flush=True)
+                    continue
                 if isinstance(value, (list, tuple)):
                     if len(value) < 2:
                         self._note_rejection("evidence or confidence missing")
@@ -887,6 +949,12 @@ class FunctionAnalyzer:
                     accepted += 1
                     continue
                 confidence_score = verdict[1]
+                if confidence_score < FINDING_CONFIDENCE_THRESHOLD:
+                    # Below the bar the model is saying this function is not the fault. Filing it as a finding makes a
+                    # 0.05 look the same as a 0.95 in every record and report.
+                    seen.add(key)
+                    accepted += 1
+                    continue
 
                 seen.add(key)
                 if key not in self.potentially_vulnerable_functions:
@@ -913,6 +981,9 @@ class FunctionAnalyzer:
                                      f"evidence and confidence score (rejected {detail})")
         if ignored:
             print(f"         {ignored} verdict entr{'y' if ignored == 1 else 'ies'} without a usable key, evidence or confidence ignored")
+        if named_empty:
+            print(f"         {len(named_empty)} verdict entr{'y' if len(named_empty) == 1 else 'ies'} named a candidate with no evidence "
+                  f"and no score: counted as analyzed with no finding", flush=True)
 
     _INPUT_LIMIT_GAP = 'evidence reduced to fit the model input budget'
 
@@ -1600,6 +1671,20 @@ class FunctionAnalyzer:
                             if f in self.address_calls_with_created_contract_in_params
                             or self._split_function_key(f)[0] in self.address_calls_with_created_contract_in_params]
 
+        # A diagnosis re-runs one candidate, not a chain: FAULTSEEKER_ONLY_CANDIDATES names the identities to analyse.
+        only = {c.strip() for c in (os.environ.get('FAULTSEEKER_ONLY_CANDIDATES') or '').split(',') if c.strip()}
+        if only:
+            def _kept(identity):
+                return identity in only
+            selected_functions = [f for f in selected_functions
+                                  if _kept(self._identity(*self._split_function_key(f)))]
+            selected_functions_with_created_contract_in_params = [
+                f for f in selected_functions_with_created_contract_in_params
+                if _kept(self._identity(*self._split_function_key(f)))]
+            self.repeated_patterns = [
+                pat for pat in self.repeated_patterns
+                if any(_kept(self._identity(c['function'], c.get('address')))
+                       for c in (pat.get('pattern') or []) if c.get('function'))]
         covered = {self._identity(*self._split_function_key(f)) for f in
                    list(selected_functions) + list(selected_functions_with_created_contract_in_params)}
         for pattern in self.repeated_patterns:
@@ -1607,7 +1692,7 @@ class FunctionAnalyzer:
                 if call.get('function'):
                     covered.add(self._identity(call['function'], call.get('address')))
         implementation_candidates = [i for i in self._implementation_candidates(exclude=covered)
-                                    if self._candidate_pending(i)]
+                                    if self._candidate_pending(i) and (not only or i in only)]
         total_functions = (len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params)
                            + len(selected_functions) + len(implementation_candidates))
         print('candidates to be analyzed (named, by address):', {
@@ -1617,6 +1702,8 @@ class FunctionAnalyzer:
             'trace_functions_kept_whole': implementation_candidates,
         })
         current = 0
+        self._candidate_total = total_functions
+        self._candidate_index = 0
         print('repeated patterns to be analyzed:', self.repeated_patterns)
         for repeated_pattern in self.repeated_patterns:
             current += 1
@@ -1642,7 +1729,7 @@ class FunctionAnalyzer:
                         function_call_related_info[f"{f['function']}::{f['address']}"] = related_info
             self.function_call_info_summary['function_call_related_info'] = function_call_related_info
             self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-            if identities and not any(self._candidate_pending(i) for i in identities):
+            if identities and not any(self._candidate_inline_pending(i) for i in identities):
                 continue                            # every candidate of this pattern was analysed in an earlier run
             if self._run_candidate(identities, 'repeated pattern'):
                 continue
@@ -1685,7 +1772,7 @@ class FunctionAnalyzer:
                     continue
                 function = bare
             addresses = [a for a in self.address_calls_with_created_contract_in_params[function]['address']
-                         if self._candidate_pending(self._identity(function, a))]
+                         if self._candidate_inline_pending(self._identity(function, a))]
             if not addresses:
                 continue
             current += 1
@@ -1733,7 +1820,7 @@ class FunctionAnalyzer:
                 self.processing_result = ''
                 # self.understanding_result = ''
                 function_name, address = self._split_function_key(function)
-                if not self._candidate_pending(self._identity(function_name, address)):
+                if not self._candidate_inline_pending(self._identity(function_name, address)):
                     continue
                 current += 1
                 print(f"         [{current}/{total_functions}] Analyzing {function_name}...")
@@ -1759,7 +1846,37 @@ class FunctionAnalyzer:
                     'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
                     'current_understanding': self.understanding_result
                 }
+        self._run_deferred_budget_retries()
         self._compute_coverage(coverage_inspected, coverage_created)
+
+    def _run_deferred_budget_retries(self):
+        """Retry, at the END of the run, the candidates an earlier run's wall-clock budget cut short.
+
+        At the end and not inline, because a slow candidate that eats the run is exactly what a budget stop means. Each
+        one gets a single attempt at double the budget; a second budget stop is frozen as a named gap by the record's
+        budget_raised flag.
+        """
+        for identity in sorted(getattr(self, 'deferred_budget_retry', set())):
+            if not self._candidate_pending(identity):
+                continue
+            function, _, address = identity.rpartition('@')
+            if not function or not address:
+                continue
+            print(f"         [deferred] retrying {function} with a raised budget", flush=True)
+            self.task_tree = ''
+            self.current_task = ''
+            self.processing_result = ''
+            self.children_call_memo_single = {}
+            related = self._retrieve_related_info(address, function)
+            key = f"{function}::{address}".lower()
+            self.function_call_info_summary = {
+                'function': function,
+                'address': address,
+                'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                'function_call_related_info': {f"{function}::{address}": related} if related else {},
+            }
+            self._run_candidate([identity], f"{function} (raised budget)", budget_raised=True)
 
     # -- candidate identity and outcomes -----------------------------------------------------------------------
     MAX_CANDIDATE_ATTEMPTS = 2
@@ -1775,6 +1892,16 @@ class FunctionAnalyzer:
         return (identity not in self.examined_function_memo
                 and self.failed_function_memo.get(identity, 0) < self.MAX_CANDIDATE_ATTEMPTS)
 
+    def _candidate_inline_pending(self, identity):
+        """Pending, and not waiting for its raised-budget retry.
+
+        A candidate whose earlier wall-clock budget cut it short is retried ONCE at double the budget, at the end of the
+        run. Without this the normal loop picks it up first at the default budget, spends the whole budget again, marks it
+        failed, and the deferred pass then finds it no longer pending - so the raised-budget retry the rule promises would
+        never happen. Run bbceb2d7fdd54624 hit exactly that with computeLiquidity@0x3297c8db.
+        """
+        return self._candidate_pending(identity) and identity not in getattr(self, 'deferred_budget_retry', set())
+
     # -- durable per-candidate records, and resuming a chain from them -------------------------------------------
     # A container restart used to erase a whole run: fifteen hours of analysis lived only in this process. Each finished
     # candidate is now written to a JSON line the moment it finishes, and a later run reads those lines back and carries
@@ -1784,8 +1911,14 @@ class FunctionAnalyzer:
         """What one finished candidate leaves behind: its verdicts, why it failed when it did, and what it cost."""
         findings = {}
         for identity in identities:
-            if identity in self.potentially_vulnerable_functions:
-                findings[identity] = deepcopy(self.potentially_vulnerable_functions[identity])
+            # Verdicts are stored under the analysis's own identifier form (<name>_<address>); a candidate is named
+            # <name>@<address>. Looking the record up by the '@' form silently dropped every accepted finding - the
+            # Euler control's verdict came back at 0.95 and the record still said {}.
+            name, _, address = str(identity).partition('@')
+            key = f"{name}_{address.lower()}" if address else identity
+            stored = self.potentially_vulnerable_functions.get(key)
+            if stored is not None:
+                findings[identity] = deepcopy(stored)
         log = self.__dict__.get('reduction_log', {}) or {}
         rejections = self.__dict__.get('verdict_rejections', {}) or {}
         return {
@@ -1796,15 +1929,31 @@ class FunctionAnalyzer:
             'identities': list(identities),
             'ok': bool(ok),
             'reason': str(reason or '')[:300],
+            # A candidate retried with a raised wall-clock budget says so, so a second budget stop is final instead of
+            # being retried forever across runs.
+            'budget_raised': bool(getattr(self, '_budget_raised_attempt', False)),
             'tokens': int(tokens or 0),
             'finished_at': time.time(),
             'findings': findings,
             'reduction_log': {i: deepcopy(log[i]) for i in identities if i in log},
             # A failed candidate keeps every rejection: when the model named a function the parser could not use,
             # the key it used is the only evidence of why, and filtering by identity used to drop exactly that case.
+            'transcript': _agent_transcript(),
+            'invariant_assessment': deepcopy(getattr(self, 'last_assessment', None)),
             'verdict_rejections': {k: deepcopy(v) for k, v in rejections.items()
                                    if (not ok) or any(i in str(k) for i in identities)},
         }
+
+    def _carry_append_raw(self, line):
+        """Copy one record line from an earlier run into this run's record, unchanged."""
+        carry_out = getattr(self, 'carry_out', '')
+        if not carry_out:
+            return
+        try:
+            with open(carry_out, 'a', encoding='utf-8') as fh:
+                fh.write(str(line).rstrip('\n') + '\n')
+        except OSError:
+            pass
 
     def _carry_append(self, record):
         """Append one finished candidate to this run's record file, so a restart costs that candidate at most."""
@@ -1824,6 +1973,19 @@ class FunctionAnalyzer:
             print(f"         ! could not write the candidate record ({type(exc).__name__}): a restart would lose this run",
                   flush=True)
 
+    @staticmethod
+    def _is_budget_reason(reason):
+        """True when a recorded failure was the candidate's own wall-clock budget ending."""
+        text = str(reason or '').lower()
+        return 'wall-clock budget' in text or 'wall-clock' in text and 'budget' in text
+
+    @staticmethod
+    def _is_provider_reason(reason):
+        """True when a recorded failure was the provider failing, not the analysis concluding."""
+        text = str(reason or '').lower()
+        return ('providerfailure' in text or 'provider failure' in text
+                or 'provider call failed' in text or 'providertimeout' in text)
+
     def _carry_load(self):
         """Take the candidates an earlier run of this same transaction and chain already finished.
 
@@ -1831,6 +1993,7 @@ class FunctionAnalyzer:
         cannot be trusted must not quietly change what the report means."""
         self.resumed_from = None
         self.carried_identities = set()
+        self.deferred_budget_retry = set()
         self.candidates_done = 0
         carry_in = getattr(self, 'carry_in', '')
         if not carry_in:
@@ -1845,6 +2008,7 @@ class FunctionAnalyzer:
             print(f"         \u21ba candidate record could not be read ({type(exc).__name__}): running cold", flush=True)
             return
         carried, skipped = 0, 0
+        keep_lines = []          # lines this run will never write itself, so it must pass them on
         for line in lines:
             try:
                 record = json.loads(line)
@@ -1860,7 +2024,10 @@ class FunctionAnalyzer:
                 skipped += 1
                 continue
             for identity, findings in (record.get('findings') or {}).items():
-                self.potentially_vulnerable_functions[identity] = findings
+                # The record names a candidate <name>@<address>; the analysis stores verdicts as <name>_<address>.
+                name, _, address = str(identity).partition('@')
+                key = f"{name}_{address.lower()}" if address else identity
+                self.potentially_vulnerable_functions[key] = findings
             for identity, entry in (record.get('reduction_log') or {}).items():
                 self.reduction_log[identity] = entry
             for key, entry in (record.get('verdict_rejections') or {}).items():
@@ -1870,16 +2037,40 @@ class FunctionAnalyzer:
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
                     self.carried_identities.add(identity)
+                keep_lines.append(line)
+            elif self._is_budget_reason(record.get('reason')) and not record.get('budget_raised'):
+                # The candidate's own wall-clock budget ended: the model was too slow, which is not a verdict on the
+                # candidate. It is retried ONCE at the end of the next run with double the budget; if it stops on budget
+                # again at that setting it is frozen as a named gap, so a candidate that can never finish cannot loop.
+                for identity in identities:
+                    self.unresolved_failures[identity] = str(record.get('reason'))
+                    self.deferred_budget_retry.add(identity)
+            elif self._is_provider_reason(record.get('reason')):
+                # A provider outage is not a verdict on the candidate. It stays pending so a later run can analyse it, and
+                # keeps the earlier reason in case it fails again. Freezing it as a named gap makes an outage permanent:
+                # run 3e37e2babde844f3 lost 39 candidates to the provider answering "DEGRADED function cannot be invoked",
+                # and carrying those as gaps would have meant no resume ever analysed them.
+                for identity in identities:
+                    self.unresolved_failures[identity] = str(record.get('reason'))
             else:
-                # A candidate that failed in the earlier run is still a named gap, not a retry: it keeps its reason.
+                # A candidate that failed on its own merits in the earlier run is still a named gap, not a retry: it keeps
+                # its reason.
                 for identity in identities:
                     self.failed_function_memo[identity] = self.MAX_CANDIDATE_ATTEMPTS
                     self.unresolved_failures[identity] = record.get('reason') or 'failed in an earlier run'
                     self.carried_identities.add(identity)
+                keep_lines.append(line)
             carried += 1
         if not carried:
             print("         \u21ba candidate record held nothing usable: running cold", flush=True)
             return
+        for line in keep_lines:
+            # A resume carries the record it read, it does not consume it. Without this, a second resume in the same
+            # chain lost everything the first one had carried: run 868334228aba47e9 resumed from 6b1b4b3aafbc4797 and
+            # saw only its 5 lines, so glm's 14 analysed candidates from 3e37e2babde844f3 were put back on the work list
+            # and would have been judged again by a different model. Only the lines this run will never write itself are
+            # copied - a candidate being retried gets a fresh line of its own.
+            self._carry_append_raw(line)
         self.resumed_from = {
             'run': getattr(self, 'carry_in_label', '') or 'an earlier run',
             'candidates': carried,
@@ -1915,7 +2106,68 @@ class FunctionAnalyzer:
             value = 900
         return min(max(value, 30), 7200)
 
-    def _run_candidate(self, identities, label):
+    def _candidate_budget_seconds(self, budget_raised=False):
+        """Wall-clock budget of one attempt: the default, or double it for a deferred retry, capped at two hours."""
+        return min(self._candidate_seconds() * (2 if budget_raised else 1), 7200)
+
+    @staticmethod
+    def _rss_mb():
+        """This process's current resident memory in MB, from the kernel (VmRSS, not the peak)."""
+        try:
+            with open('/proc/self/status') as handle:
+                for line in handle:
+                    if line.startswith('VmRSS:'):
+                        return int(line.split()[1]) / 1024.0
+        except OSError:
+            pass
+        return -1.0
+
+    @staticmethod
+    def _peak_rss_mb():
+        """This process's peak resident memory in MB (VmHWM): the number the 512 MiB ceiling is measured against."""
+        try:
+            with open('/proc/self/status') as handle:
+                for line in handle:
+                    if line.startswith('VmHWM:'):
+                        return int(line.split()[1]) / 1024.0
+        except OSError:
+            pass
+        return -1.0
+
+    def _memory_line(self, label):
+        """One line per candidate: what the process holds, before and after the work.
+
+        Two runs on the free tier have been OOM-killed at 512 MiB, and the record carried a number only at stage
+        boundaries, so the growth between them was invisible. The line uses the same [memory] shape the server
+        already parses, so it reaches the run record, and it names how many addresses' parsed sources are resident.
+        """
+        held = ''
+        store = getattr(self, 'contract_info', None)
+        if hasattr(store, 'loaded_addresses'):
+            try:
+                held = f", sources held {len(store.loaded_addresses())}"
+            except Exception:
+                held = ''
+        index = getattr(self, '_candidate_index', 0)
+        total = getattr(self, '_candidate_total', 0)
+        where = f"candidate {index} of {total}" if total else f"candidate {index}"
+        print(f"      [memory] {label} {where}: peak RSS {self._peak_rss_mb():.1f} MB "
+              f"(now {self._rss_mb():.1f} MB{held})", flush=True)
+
+    def _run_candidate(self, identities, label, budget_raised=False):
+        """Run one candidate, recording what the process holds before and after it.
+
+        The work itself is _run_candidate_impl; this wrapper exists so a run that is killed by the box still leaves
+        the memory it reached in its own record.
+        """
+        self._candidate_index = getattr(self, '_candidate_index', 0) + 1
+        self._memory_line(f"before ({label})")
+        try:
+            return self._run_candidate_impl(identities, label, budget_raised)
+        finally:
+            self._memory_line(f"after ({label})")
+
+    def _run_candidate_impl(self, identities, label, budget_raised=False):
         """Run a candidate with bounded real attempts and isolated per-attempt state.
 
         Retry only explicitly retryable CandidateIncomplete failures. ProviderFailure
@@ -1935,6 +2187,10 @@ class FunctionAnalyzer:
         attempts_used = 0
 
         tokens_at_start = tokens_spent()
+        self._budget_raised_attempt = bool(budget_raised)
+        # A deferred candidate gets ONE attempt at double the budget: enough for a complex contract the default budget
+        # cut short, bounded so a candidate that can never finish does not loop across runs.
+        budget_seconds = self._candidate_budget_seconds(budget_raised)
         for attempt in range(self.MAX_CANDIDATE_ATTEMPTS):
             attempts_used += 1
 
@@ -1942,8 +2198,11 @@ class FunctionAnalyzer:
             # partial state left by a previous failed attempt.
             self._restore_candidate_attempt_state(baseline)
 
+            self.last_assessment = None
             try:
-                with deadline(self._candidate_seconds()), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
+                from faultseeker.utils import agent as _agent_module
+                _agent_module.begin_transcript()
+                with deadline(budget_seconds), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
                     self._function_analysis_init()
 
             except ProviderFailure as exc:
@@ -1976,12 +2235,14 @@ class FunctionAnalyzer:
                         self.examined_function_memo.append(identity)
                 self._record_evidence_gaps()
                 self._carry_append(self._candidate_record(identities, True, '', tokens_spent() - tokens_at_start))
+                self._budget_raised_attempt = False
                 return None
 
         # Restore the original state after total failure. In particular, findings
         # produced during an unsuccessful attempt must not leak into later candidates.
         self._restore_candidate_attempt_state(baseline)
 
+        self._budget_raised_attempt = False
         for identity in identities:
             self.failed_function_memo[identity] = (
                 self.failed_function_memo.get(identity, 0) + attempts_used
@@ -2143,7 +2404,10 @@ class FunctionAnalyzer:
         self.address_relation = nx.node_link_graph(self.txn_seq['address_relation'], directed=True, edges='edges')
 
         print("      → Downloading contract source code...")
-        self.contract_info = ContractDownloader(self.analysis_result.chain, self.address_list).run()
+        # One address at a time: holding every address's parsed source at once is what OOM-killed the optimism run
+        # on a 512 MiB box. The store keeps a few in memory and reads the rest back from the versioned cache.
+        self.contract_info = ContractInfoStore(self.analysis_result.chain, self.address_list,
+                                                downloader=ContractDownloader)
 
         print("      → Reviewing function calls...")
         self._review_function_calls()

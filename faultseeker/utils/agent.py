@@ -5,6 +5,7 @@ from contextvars import ContextVar
 import json
 from typing import Dict, List, Any, Union
 import threading
+from collections import deque
 import traceback
 from ollama import Client as OllamaClient, chat
 from openai import OpenAI
@@ -48,6 +49,40 @@ def _report_usage(completion, label=""):
     _TOKENS_SPENT += int(total if total is not None else (prompt or 0) + (completion_tokens or 0))
     step = f"{label} " if label else ""
     print(f"      [tokens] {step}prompt {prompt or 0}, completion {completion_tokens or 0}, total {total or ((prompt or 0) + (completion_tokens or 0))}", flush=True)
+
+
+# --- per-candidate transcript -------------------------------------------------------------------------------------
+# A false negative is undiagnosable without the words that produced it: the verdict and the token count are not enough
+# to say whether the prompt was wrong or the model could not do it. Each candidate records a bounded window of its own
+# prompts and replies; the bound is per candidate, so a run's record cannot grow without limit.
+_TRANSCRIPT_LIMIT_ENTRIES = 12
+_TRANSCRIPT_MAX_CHARS = 1500
+_transcript = ContextVar("faultseeker_transcript", default=None)
+
+
+def begin_transcript():
+    """Start recording this candidate's prompts and replies (bounded ring: the LAST exchanges are the ones kept)."""
+    _transcript.set(deque(maxlen=_TRANSCRIPT_LIMIT_ENTRIES))
+
+
+def transcript():
+    """The recorded window for the current candidate, or [] when nothing was started."""
+    return list(_transcript.get() or [])
+
+
+def end_transcript():
+    _transcript.set(None)
+
+
+def _record_transcript(role, text):
+    entries = _transcript.get()
+    if entries is None:
+        return
+    body = str(text or "")
+    if len(body) > _TRANSCRIPT_MAX_CHARS:
+        body = body[:_TRANSCRIPT_MAX_CHARS] + f"...[{len(body) - _TRANSCRIPT_MAX_CHARS} chars cut]"
+    entries.append({"role": role, "text": body})
+
 
 
 class ModelResponseError(ValueError):
@@ -305,6 +340,7 @@ class AbstractAgent(abc.ABC):
         conversation-memory behavior or affecting concurrent execution contexts.
         """
         self.memory.append({"role": "user", "content": user_message})
+        _record_transcript("prompt", user_message)
         failure = None
 
         single = _STRICT_SINGLE_PROVIDER_REQUEST.get()
@@ -363,6 +399,7 @@ class AbstractAgent(abc.ABC):
                 break
 
             self.memory.append({"role": "assistant", "content": text})
+            _record_transcript("reply", text)
             return text
 
         self.memory.append({"role": "assistant", "content": ''})

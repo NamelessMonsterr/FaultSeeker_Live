@@ -60,6 +60,8 @@ class Run:
         self.resume_from = ""            # id of the run whose finished candidates this run carries, when resuming
         self.candidates = []             # one compact record per finished candidate, for the off-box record
         self.candidates_pushed = 0       # how many of them the history repository already has
+        self.candidates_push_task = None  # the push in flight, if any: one at a time, or an older snapshot can land last
+        self.candidates_push_pending = False
         self.connection_errors = 0
         self.state = "running"
         self.created_at = time.time()
@@ -159,7 +161,7 @@ class RunManager:
 
     # -- public API --------------------------------------------------------------------------------
     def start(self, *, txn_hash: str, chain: str, model: str, model_key: str, rpc_url: str,
-              key_check: str = "", resume_from: str = "") -> Run:
+              key_check: str = "", resume_from: str = "", only_candidates=None) -> Run:
         if len(self.active) >= settings.MAX_CONCURRENT_RUNS:
             current = next(iter(self.active.values()))
             raise BusyError(current.id, current.created_at)
@@ -182,7 +184,11 @@ class RunManager:
             self._prune()
             self._write_meta(run)
             self._event(run, "Run accepted", "info")
-            supervisor = self._supervise(run, self._worker_env(reg, provider, effective_key, rpc_url))
+            worker_env = self._worker_env(reg, provider, effective_key, rpc_url)
+            if only_candidates:
+                # A diagnosis re-runs one candidate, not a chain: the worker analyses only these identities.
+                worker_env["FAULTSEEKER_ONLY_CANDIDATES"] = ",".join(str(c) for c in only_candidates)
+            supervisor = self._supervise(run, worker_env)
             task = asyncio.get_running_loop().create_task(supervisor)
         except BaseException:
             # ... so it must be given back on any failure before the supervisor owns the run.
@@ -524,7 +530,7 @@ class RunManager:
                 await self._drain(run)
             except BaseException:    # noqa: BLE001 - even a cancellation here must not skip finalization
                 pass
-            self._finish(run, timed_out)
+            await self._finish(run, timed_out)
 
     @staticmethod
     async def _drain(run: Run):
@@ -541,39 +547,93 @@ class RunManager:
 
         One candidate is the shortest thing that can be lost to a container restart, so the push follows each one rather
         than the five-minute record flush."""
+        text, records = self._candidate_record_text(run)
+        if not records:
+            return
+        run.candidates = [{"identities": r.get("identities"), "ok": r.get("ok"), "reason": r.get("reason"),
+                           "tokens": r.get("tokens"), "finished_at": r.get("finished_at")} for r in records]
+        if len(records) > run.candidates_pushed and history.enabled():
+            # Only a successful push advances the counter: a failed one used to be skipped for good, so the off-box
+            # record could lag a candidate behind - and that record is what a resume after a restart reads.
+            self._spawn_candidates_push(run)
+
+    def _candidate_record_text(self, run: Run):
+        """The record file as it stands now: (text to push, parsed records)."""
         path = self._dir(run.id) / "candidates.jsonl"
         try:
             lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         except OSError:
-            return
+            return "", []
         records = []
         for line in lines:
             try:
                 records.append(json.loads(line))
             except ValueError:
                 continue
-        run.candidates = [{"identities": r.get("identities"), "ok": r.get("ok"), "reason": r.get("reason"),
-                           "tokens": r.get("tokens"), "finished_at": r.get("finished_at")} for r in records]
-        if len(records) > run.candidates_pushed and history.enabled():
-            # Only a successful push advances the counter: a failed one used to be skipped for good, so the off-box
-            # record could lag a candidate behind - and that record is what a resume after a restart reads.
-            self._spawn_candidates_push(run, "\n".join(lines) + "\n", len(records))
+        return ("\n".join(lines) + "\n" if lines else ""), records
 
-    def _spawn_candidates_push(self, run: Run, text: str, count: int = 0):
+    def _spawn_candidates_push(self, run: Run):
+        """Push the candidate record off the box, one push at a time.
+
+        The push is fire-and-forget and was never retried, so a push that failed - or was still in flight when the run
+        ended - left the record one line short: run 3e37e2babde844f3 counted 52 recorded candidates and its history file
+        held 51. Overlapping pushes also fight over the same file sha, so one of them loses. A spawn while a push is
+        running now asks for one more push of the newest file instead of racing it, and finalization awaits the last
+        push (see _flush_candidates)."""
         if not history.enabled():
+            return
+        task = run.candidates_push_task
+        if task is not None and not task.done():
+            run.candidates_push_pending = True
             return
 
         async def push():
             try:
-                pushed = await asyncio.to_thread(history.push_candidates, run.id, text)
-                if pushed:
-                    run.candidates_pushed = max(run.candidates_pushed, count)
-                else:
-                    log.warning("candidate record push for run %s did not land; it is retried on the next candidate", run.id)
-            except Exception as exc:                      # noqa: BLE001 - best effort only
-                log.warning("candidate record push failed for run %s: %s", run.id, exc)
+                while True:
+                    run.candidates_push_pending = False
+                    text, records = self._candidate_record_text(run)
+                    if text:
+                        try:
+                            pushed = await asyncio.to_thread(history.push_candidates, run.id, text)
+                            if pushed:
+                                run.candidates_pushed = max(run.candidates_pushed, len(records))
+                            else:
+                                log.warning("candidate record push for run %s did not land; it is retried on the next candidate", run.id)
+                        except Exception as exc:          # noqa: BLE001 - best effort only
+                            log.warning("candidate record push failed for run %s: %s", run.id, exc)
+                    if not run.candidates_push_pending:
+                        return
+            finally:
+                run.candidates_push_task = None
 
-        self._tasks.add(asyncio.get_running_loop().create_task(push()))
+        run.candidates_push_task = asyncio.get_running_loop().create_task(push())
+        self._tasks.add(run.candidates_push_task)
+
+    async def _flush_candidates(self, run: Run):
+        """The last candidate is the one a fire-and-forget push loses, so finalization waits for the record to land.
+
+        A run whose record is one line short is a run whose next resume either redoes an item or drops one."""
+        if not history.enabled():
+            return
+        task = run.candidates_push_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=20)
+            except Exception:                            # noqa: BLE001 - a slow push must not hold the run open
+                pass
+        text, records = self._candidate_record_text(run)
+        if not text or len(records) <= run.candidates_pushed:
+            return
+        try:
+            landed = await asyncio.wait_for(asyncio.to_thread(history.push_candidates, run.id, text), timeout=20)
+        except Exception as exc:                          # noqa: BLE001
+            landed = False
+            log.warning("final candidate record push failed for run %s: %s", run.id, exc)
+        if landed:
+            run.candidates_pushed = max(run.candidates_pushed, len(records))
+        else:
+            self._event(run, f"The candidate record did not reach the history repository ({len(records)} candidates); "
+                             f"a resume will read the copy that did.", "warn")
 
     def _spawn_history_push(self, run: Run):
         """Push the run's record to the private history repository, without blocking the run."""
@@ -594,7 +654,7 @@ class RunManager:
         except RuntimeError:
             self._history_tasks.discard(run.id)
 
-    def _finish(self, run: Run, timed_out: bool):
+    async def _finish(self, run: Run, timed_out: bool):
         """Always ends with a terminal state and releases admission, whatever goes wrong while finalizing."""
         run.finished_at = time.time()
         try:
@@ -604,6 +664,10 @@ class RunManager:
         finally:
             self.active.pop(run.id, None)
             self._persist(run)
+            try:
+                await self._flush_candidates(run)   # the candidate record must be complete before this container can go
+            except Exception as exc:  # noqa: BLE001 - finalization never fails on the record
+                log.warning("final candidate record flush failed for run %s: %s", run.id, exc)
             self._spawn_history_push(run)          # the record that outlives this container
 
     def _decide(self, run: Run, timed_out: bool):

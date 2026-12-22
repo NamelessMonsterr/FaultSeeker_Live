@@ -10,6 +10,9 @@ import subprocess
 import logging
 import json
 import shutil
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping
 from faultseeker.utils.solidityParser.loc_parser import get_loc_info
         
 
@@ -71,6 +74,7 @@ def _classify_lookup(outcome: dict) -> str:
 
 
 class ContractDownloader:
+    PARSE_VERSION = 2          # bump when the parsed shape changes (v2 adds modifiers, state variables, constructor)
     # address(lower) -> what each lookup reported for the contracts looked up in THIS process (never persisted, never contains a key).
     lookup_outcomes = {}
 
@@ -263,7 +267,9 @@ class ContractDownloader:
     def run(self):
         output = {}
         for address in self.address:
-            path = os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}.json')
+            # The cache is versioned: a parse that predates modifiers and state variables would silently answer
+            # 'source not found' for the exact guard the analysis asks about.
+            path = os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}_{self.PARSE_VERSION}.json')
             if os.path.exists(path):
                 with open(path, 'r', encoding='utf-8') as f:
                     output[address.lower()] = json.load(f)
@@ -272,7 +278,9 @@ class ContractDownloader:
                 # self.process_log(self.chain, address, self.output_dir)
                 data = self.parse_contract(self.output_dir)
                 if data:
-                    with open(os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}.json'), 'w') as f:
+                    # Written under the SAME name run() reads, version included: an unversioned write never hit the
+                    # versioned read, so every run re-downloaded and re-parsed every address from the network.
+                    with open(os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}_{self.PARSE_VERSION}.json'), 'w') as f:
                         json.dump(data, f, indent=4)
                 if os.path.exists(self.output_dir):
                     try:
@@ -286,3 +294,88 @@ class ContractDownloader:
 
 if __name__ == '__main__':
     ContractDownloader('bsc','0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c').run()
+
+
+class ContractInfoStore(Mapping):
+    """Parsed contract sources for a whole run, loaded one address at a time.
+
+    Parsing every address of a chain into memory at once is what pushed optimism run ffb4801bd0f941f4 past the free
+    tier's 512 MiB: collect, trace, classify and rank had finished at a peak RSS of 196.5 MB, then the source stage
+    held all 40 addresses' functions as strings and the box was OOM-killed as the review began. Each address's parse
+    is written to the versioned disk cache, so this mapping loads an address when it is first asked for and keeps at
+    most `keep` of them. Reads never change the answer: an evicted address is read back from the cache, and an address
+    whose source could not be found is remembered as empty so it is not looked up twice.
+    """
+
+    def __init__(self, chain, addresses, keep=4, cache_dir='./data/cache/contracts', output_dir='./temp2',
+                 downloader=None):
+        self.chain = (chain or '').lower()
+        # The downloader is injected so a caller's patched class is the one used, never a second hard reference.
+        self.downloader = downloader or ContractDownloader
+        self.addresses = [str(a).strip().lower() for a in (addresses or []) if str(a).strip()]
+        self.keep = max(1, int(keep))
+        self.cache_dir = cache_dir
+        self.output_dir = output_dir
+        self._known = set(self.addresses)
+        self._loaded = OrderedDict()
+        self._empty = set()
+        self._lock = threading.Lock()
+
+    def _cache_path(self, address):
+        return os.path.join(self.cache_dir, f'{address}_{self.chain}_{ContractDownloader.PARSE_VERSION}.json')
+
+    @staticmethod
+    def _read(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def _load(self, address):
+        """One address: from the cache when it is there, otherwise a download that writes the cache."""
+        path = self._cache_path(address)
+        data = self._read(path)
+        if data is not None:
+            return data
+        result = self.downloader(self.chain, [address], output_dir=self.output_dir, cache_dir=self.cache_dir).run()
+        data = self._read(path)
+        if data is None:
+            # A downloader that only returns its parse (a caller's stand-in, or a run without a writable cache) still
+            # answers: the cache is the fast path, never the only path.
+            data = (result or {}).get(address) or {}
+        return data
+
+    def __getitem__(self, address):
+        key = str(address).strip().lower()
+        with self._lock:
+            if key in self._loaded:
+                self._loaded.move_to_end(key)
+                return self._loaded[key]
+            if key not in self._known:
+                return {}                      # an address the run never queued: the caller does its own single lookup
+            if key in self._empty:
+                return {}
+            data = self._load(key)
+            if not data:
+                self._empty.add(key)           # no source found: never look this address up twice
+                return {}
+            self._loaded[key] = data
+            while len(self._loaded) > self.keep:
+                self._loaded.popitem(last=False)
+            return data
+
+    def __contains__(self, address):
+        key = str(address).strip().lower()
+        return key in self._known or key in self._loaded
+
+    def __iter__(self):
+        return iter(self.addresses)
+
+    def __len__(self):
+        return len(self.addresses)
+
+    def loaded_addresses(self):
+        """The addresses currently held in memory, oldest first. Bounded by `keep`."""
+        with self._lock:
+            return list(self._loaded)
