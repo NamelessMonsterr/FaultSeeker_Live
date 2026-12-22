@@ -1702,6 +1702,8 @@ class FunctionAnalyzer:
             'trace_functions_kept_whole': implementation_candidates,
         })
         current = 0
+        self._candidate_total = total_functions
+        self._candidate_index = 0
         print('repeated patterns to be analyzed:', self.repeated_patterns)
         for repeated_pattern in self.repeated_patterns:
             current += 1
@@ -2108,7 +2110,64 @@ class FunctionAnalyzer:
         """Wall-clock budget of one attempt: the default, or double it for a deferred retry, capped at two hours."""
         return min(self._candidate_seconds() * (2 if budget_raised else 1), 7200)
 
+    @staticmethod
+    def _rss_mb():
+        """This process's current resident memory in MB, from the kernel (VmRSS, not the peak)."""
+        try:
+            with open('/proc/self/status') as handle:
+                for line in handle:
+                    if line.startswith('VmRSS:'):
+                        return int(line.split()[1]) / 1024.0
+        except OSError:
+            pass
+        return -1.0
+
+    @staticmethod
+    def _peak_rss_mb():
+        """This process's peak resident memory in MB (VmHWM): the number the 512 MiB ceiling is measured against."""
+        try:
+            with open('/proc/self/status') as handle:
+                for line in handle:
+                    if line.startswith('VmHWM:'):
+                        return int(line.split()[1]) / 1024.0
+        except OSError:
+            pass
+        return -1.0
+
+    def _memory_line(self, label):
+        """One line per candidate: what the process holds, before and after the work.
+
+        Two runs on the free tier have been OOM-killed at 512 MiB, and the record carried a number only at stage
+        boundaries, so the growth between them was invisible. The line uses the same [memory] shape the server
+        already parses, so it reaches the run record, and it names how many addresses' parsed sources are resident.
+        """
+        held = ''
+        store = getattr(self, 'contract_info', None)
+        if hasattr(store, 'loaded_addresses'):
+            try:
+                held = f", sources held {len(store.loaded_addresses())}"
+            except Exception:
+                held = ''
+        index = getattr(self, '_candidate_index', 0)
+        total = getattr(self, '_candidate_total', 0)
+        where = f"candidate {index} of {total}" if total else f"candidate {index}"
+        print(f"      [memory] {label} {where}: peak RSS {self._peak_rss_mb():.1f} MB "
+              f"(now {self._rss_mb():.1f} MB{held})", flush=True)
+
     def _run_candidate(self, identities, label, budget_raised=False):
+        """Run one candidate, recording what the process holds before and after it.
+
+        The work itself is _run_candidate_impl; this wrapper exists so a run that is killed by the box still leaves
+        the memory it reached in its own record.
+        """
+        self._candidate_index = getattr(self, '_candidate_index', 0) + 1
+        self._memory_line(f"before ({label})")
+        try:
+            return self._run_candidate_impl(identities, label, budget_raised)
+        finally:
+            self._memory_line(f"after ({label})")
+
+    def _run_candidate_impl(self, identities, label, budget_raised=False):
         """Run a candidate with bounded real attempts and isolated per-attempt state.
 
         Retry only explicitly retryable CandidateIncomplete failures. ProviderFailure
