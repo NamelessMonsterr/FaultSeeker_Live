@@ -207,7 +207,17 @@ def test_output_guard_rejects_before_parsing(setup, reason, prompt, completion):
     setup.primary = suspicious
     setup.c.run("offline", "avax")
     rows = setup.record()["stage_attempts"]["classify"]
-    assert [(r["model"], r["outcome"]) for r in rows] == [(PRIMARY, "output_limit"), (BACKUP, "ok")]
+    expected = [(PRIMARY, "output_limit")]
+    if reason == "length":
+        expected.extend([(PRIMARY, "output_limit"), (BACKUP, "ok")])
+        assert setup.limits == [256, 512, 256]
+    elif completion == 256:
+        expected.append((PRIMARY, "ok"))
+        assert setup.limits == [256, 512]
+    else:
+        expected.append((BACKUP, "ok"))
+        assert setup.limits == [256, 256]
+    assert [(r["model"], r["outcome"]) for r in rows] == expected
     assert rows[0]["completion_tokens"] == completion and rows[0]["prompt_tokens"] == prompt
 
 
@@ -223,9 +233,9 @@ def test_four_roles_then_one_with_separate_caps_and_usage(setup):
     setup.primary = normal
     result = setup.c.run("offline", "avax")
     assert len(result["inspected_address"]) == 5
-    assert setup.limits == [512, 256]
+    assert setup.limits == [768, 256]
     rows = setup.record()["stage_attempts"]["classify"]
-    assert [r["output_cap"] for r in rows] == [512, 256]
+    assert [r["output_cap"] for r in rows] == [768, 256]
     assert all(r["completion_tokens"] == 180 and r["outcome"] == "ok" for r in rows)
     assert "max_tokens" not in setup.c.agent._request_params(0)
 
@@ -359,3 +369,104 @@ def test_victim_retry_respects_provider_ceiling(victims, ceiling, expected):
     rows = victims.record()["stage_attempts"]["classify"]
     assert [row["output_cap"] for row in rows if row["model"] == PRIMARY] == expected
     assert victims.limits == expected + [1536]
+
+
+def four_roles(setup):
+    for i in range(2, 5):
+        setup.c.address_to_be_inspected[addr(i)] = {"function_calls": {f"f{i}()": 1}, "label": ""}
+
+
+def role_reply(tokens, prompt=489):
+    result = answer(json.dumps({f"a{i}": ["lending"] for i in range(1, 5)}))
+    result.usage = SimpleNamespace(prompt_tokens=prompt, completion_tokens=tokens)
+    return result
+
+
+def test_legacy_four_role_cap_retries_same_lane(setup, monkeypatch):
+    # Replay the recorded 1,409-char request shape independently of the new initial cap.
+    from faultseeker.forensics import address_classifier
+    from tests.test_provider_resilience import Clock
+    clock = Clock()
+    monkeypatch.setattr(agent, "monotonic", clock.monotonic)
+    monkeypatch.delenv("FAULTSEEKER_CLASSIFY_TIMEOUT_SECONDS")
+    four_roles(setup)
+    original = address_classifier.classify_call
+
+    def legacy(client, operation, prompt, cap, invoke):
+        assert operation == "address_roles"
+        return original(client, operation, prompt, 512, invoke)
+
+    monkeypatch.setattr(address_classifier, "classify_call", legacy)
+    padding = 1409 - len(setup.c.prompts.identify_role_of_address_batch + "\nThe addresses are as follows:" +
+                         json.dumps([dict(setup.c._role_summary(addr(i)), id=f"a{i}") for i in range(1, 5)]))
+    setup.c.prompts.identify_role_of_address_batch += " " * padding
+
+    def respond():
+        clock.now += 34.33515
+        return role_reply(512 if len(setup.calls) == 1 else 704)
+
+    setup.primary = setup.backup = respond
+    result = setup.c.run("offline", "avax")
+    assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY]
+    assert setup.limits == [512, 1024]
+    assert len(result["inspected_address"]) == 4
+    rows = setup.record()["stage_attempts"]["classify"]
+    assert [r["outcome"] for r in rows] == ["output_limit", "ok"]
+    assert [r["output_cap"] for r in rows] == [512, 1024]
+    assert rows[0]["prompt_chars"] == 1409 and rows[0]["latency_ms"] == 34335.15
+    assert rows[0]["prompt_tokens"] == 489 and rows[0]["completion_tokens"] == 512
+
+
+def test_runaway_6132_on_790_skips_growth(setup):
+    four_roles(setup)
+    setup.primary = lambda: role_reply(6132, prompt=790)
+    setup.backup = lambda: role_reply(288, prompt=916)
+    setup.c.run("offline", "avax")
+    assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP]
+    rows = setup.record()["stage_attempts"]["classify"]
+    assert [(r["outcome"], r["completion_tokens"]) for r in rows] == [("output_limit", 6132), ("ok", 288)]
+
+
+def test_all_silent_roles_have_no_growth_retry(setup):
+    four_roles(setup)
+    setup.primary = setup.backup = setup.silent
+    with agent.deadline(900), pytest.raises(agent.ProviderFailure) as err:
+        setup.c.run("offline", "avax")
+    record = setup.record(err.value)
+    assert record["error"]["code"] == "all_providers_degraded"
+    assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP]
+    assert [r["outcome"] for r in record["stage_attempts"]["classify"]] == ["timeout", "timeout"]
+
+
+@pytest.mark.parametrize("size,limit", [(1, 256), (2, 384), (3, 576), (4, 768)])
+def test_role_cap_scales_with_batch_size(setup, size, limit):
+    four_roles(setup)
+    for i in range(size + 1, 5):
+        del setup.c.address_to_be_inspected[addr(i)]
+    setup.primary = setup.backup = lambda: role_reply(176 * size)
+    setup.c.run("offline", "avax")
+    assert setup.limits == [limit]
+
+
+def test_each_lane_gets_one_growth_retry_and_starts_at_batch_cap(setup):
+    four_roles(setup)
+    setup.primary = setup.backup = lambda: role_reply(setup.limits[-1], prompt=916)
+    with pytest.raises(agent.ProviderFailure) as err:
+        setup.c.run("offline", "avax")
+    record = setup.record(err.value)
+    assert record["error"]["code"] == "all_providers_degraded"
+    assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY, BACKUP, BACKUP]
+    assert setup.limits == [768, 1536, 768, 1536]
+    assert [r["output_cap"] for r in record["stage_attempts"]["classify"]] == setup.limits
+
+
+def test_new_capped_operation_needs_no_name_specific_rule(setup):
+    from faultseeker.forensics.classify_lanes import classification_lanes, classify_call
+    replies = iter([role_reply(320), role_reply(401)])
+    setup.primary = lambda: next(replies)
+    with agent.provider_stage("classify"), classification_lanes(PRIMARY):
+        result = classify_call(setup.c.agent, "test_operation", "prompt", 320,
+                               lambda client: client.query_json("prompt", expect=dict))
+    assert result["a1"] == ["lending"]
+    assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY]
+    assert setup.limits == [320, 640]

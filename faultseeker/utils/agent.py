@@ -101,7 +101,7 @@ class ProviderFailure(ModelResponseError):
     """The provider call failed, or answered without usable text (null, empty or non-text content). This is a provider
     failure, never a model answer: it can not be read as "yes", "not adequate" or any other reply.
 
-    kind: call_failed | null_content | empty_content | non_text_content | deadline. The message never quotes the provider's reply."""
+    kind: call_failed | null_content | empty_content | non_text_content | deadline | output_limit | runaway_output. The message never quotes the provider's reply."""
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
@@ -216,7 +216,7 @@ def stage_attempt(stage, model, operation, **metrics):
     except ProviderFailure as exc:
         if exc.kind == "deadline":
             outcome = "timeout"
-        elif exc.kind == "output_limit":
+        elif exc.kind in ("output_limit", "runaway_output"):
             outcome = "output_limit"
         raise
     finally:
@@ -241,7 +241,10 @@ def _check_classify_output(content, finish_reason):
                         and completion > max(128, 2 * prompt))
     # A gateway may omit usage or ignore the limit. Never pass an enormous reply to the parser.
     oversized = isinstance(content, str) and len(content) > min(6 * cap, max(768, 2 * metrics["prompt_chars"]))
-    if truncated or over_cap or disproportionate or oversized:
+    # A runaway can also carry a length stop. Never reward it with a larger budget.
+    if disproportionate or oversized:
+        raise ProviderFailure("runaway_output", f"Disproportionate classify reply (cap {cap} tokens)")
+    if truncated or over_cap:
         raise ProviderFailure("output_limit", f"Classify reply exceeded the output guard (cap {cap} tokens)")
 
 

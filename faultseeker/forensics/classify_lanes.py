@@ -45,7 +45,7 @@ def classification_lanes(primary):
         _lanes.reset(token)
 
 
-def _victim_retry_cap(client, used):
+def _retry_cap(client, used):
     """Double the transmitted cap only if the lane can accept a larger request."""
     budget = getattr(client, "budget", None)
     params = getattr(getattr(client, "resolved", None), "extra_params", {})
@@ -58,15 +58,16 @@ def _victim_retry_cap(client, used):
 def classify_call(original, operation, prompt, output_cap, invoke):
     """Retry only the unfinished operation. A failed model never sees a later batch."""
     state = _lanes.get()
-    if state is None:
+    standalone = state is None
+    if standalone:
         # Direct fund-flow and role callers have no enclosing AddressClassifier.run.
         primary = getattr(getattr(original, "resolved", None), "id", None)
         if primary:
             with provider_stage("classify"), classification_lanes(primary):
                 return classify_call(original, operation, prompt, output_cap, invoke)
-        with stage_attempt("classify", getattr(original, "model", ""), operation,
-                           prompt_chars=len(prompt), output_cap=output_cap):
-            return invoke(original)
+        # Standalone agents without a registry entry also get one growth retry.
+        model = getattr(original, "model", "")
+        state = _LaneState(model, [model])
     lanes = state.remaining
     retry_cap = None
     while lanes:
@@ -99,8 +100,8 @@ def classify_call(original, operation, prompt, output_cap, invoke):
                     if exc.kind == "output_limit":
                         if remaining_seconds() <= 0:
                             raise ProviderFailure("deadline", "provider request timed out") from None
-                        if operation == "victims" and retry_cap is None:
-                            next_cap = _victim_retry_cap(client, metrics["output_cap"])
+                        if retry_cap is None:
+                            next_cap = _retry_cap(client, metrics["output_cap"])
                     raise  # let stage_attempt record the first failure before retrying
                 if remaining_seconds() <= 0:
                     raise ProviderFailure("deadline", "provider request timed out")
@@ -111,6 +112,8 @@ def classify_call(original, operation, prompt, output_cap, invoke):
             if next_cap is not None:
                 retry_cap = next_cap
                 continue  # recompute the time bound without retiring this model
+            if standalone:
+                raise  # preserve the direct caller's typed model/provider failure
             retry_cap = None
             lanes.pop(0)
             if not lanes:

@@ -86,8 +86,8 @@ class AddressClassifier:
         payload = [dict(self._role_summary(addr), id=f"a{i}") for i, addr in enumerate(batch, 1)]
         prompt = (self.prompts.identify_role_of_address_batch
                   + '\nThe addresses are as follows:' + json.dumps(payload))
-        # A short array of role names per ID, with room for JSON and reasoning.
-        cap = min(512, max(256, 128 * len(batch)))
+        # Allow 192 tokens per ID for reasoning and role JSON, with a single-ID floor.
+        cap = max(256, 192 * len(batch))
         return classify_call(self.agent, "address_roles", prompt, cap,
                              lambda agent: self._roles_reply(agent, batch, prompt))
 
