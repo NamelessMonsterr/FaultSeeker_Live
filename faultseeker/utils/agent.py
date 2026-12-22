@@ -9,6 +9,7 @@ import traceback
 from ollama import Client as OllamaClient, chat
 from openai import OpenAI
 import os
+from faultseeker.utils.provider_io import bounded_call
 from faultseeker.budget import BudgetExceeded, InputBudget, Part, fit_parts
 from faultseeker.providers import ProviderConfigError, ResolvedModel, load_registry
 from time import monotonic, sleep
@@ -321,23 +322,29 @@ class AbstractAgent(abc.ABC):
                 self.memory.append({"role": "assistant", "content": ''})
                 raise ProviderFailure("deadline", "the wall-clock budget for this stage ended before the provider answered")
             try:
-                content = call()
+                provider = getattr(getattr(self, "resolved", None), "provider", None)
+                timeout = float(getattr(provider, "timeout_seconds", 120))
+                left = remaining_seconds()
+                content = bounded_call(call, timeout if left is None else min(timeout, left))
+            except TimeoutError:
+                self.memory.append({"role": "assistant", "content": ""})
+                raise ProviderFailure("deadline", "provider request timed out") from None
             except Exception as exc:
                 traceback.print_exc()
                 label, status, transient = describe_provider_exception(exc)
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
-                if status == 429 and getattr(self.resolved.provider, 'switch_model_on_rate_limit', False) \
+                if not single and status == 429 and getattr(provider, 'switch_model_on_rate_limit', False) \
                         and transient_used == 0 and self._switch_to_fallback_model(label):
                     # The cap is per model, so another model has its own capacity right now: switching beats waiting
                     # out a window on the throttled one. The switch is printed, so the log says which model answered.
                     continue
-                if status == 429 and transient_used >= len(RATE_LIMIT_RETRY_DELAYS):
+                if not single and status == 429 and transient_used >= len(RATE_LIMIT_RETRY_DELAYS):
                     switched = self._switch_to_fallback_model(label)
                     if switched:
                         transient_used = 0
                         continue
                 ladder = RATE_LIMIT_RETRY_DELAYS if status == 429 else TRANSIENT_RETRY_DELAYS
-                if transient and transient_used < (len(ladder) if status == 429 else transient_retries):
+                if not single and transient and transient_used < (len(ladder) if status == 429 else transient_retries):
                     delay = ladder[transient_used] if transient_used < len(ladder) else ladder[-1]
                     asked = _retry_after_seconds(exc)
                     if asked is not None:
@@ -449,7 +456,7 @@ class AbstractAgent(abc.ABC):
         registry lists the models to try next; the switch is printed so the run log says which model
         produced which work, and it never invents a model the registry does not name.
         """
-        provider = getattr(self.resolved, "provider", None)
+        provider = getattr(getattr(self, "resolved", None), "provider", None)
         candidates = list(getattr(provider, "fallback_models", []) or [])
         if not candidates:
             return False
@@ -673,11 +680,13 @@ class GPTAgent(AbstractAgent):
         self._enforce_budget(user_message)
 
         def call():
-            _wait_for_slot(self.resolved.provider.id, getattr(self.resolved.provider, 'requests_per_minute', 0) or 0)
+            provider = getattr(self.resolved, 'provider', None)
+            if provider:
+                _wait_for_slot(provider.id, getattr(provider, 'requests_per_minute', 0) or 0)
             extra = {}
             left = remaining_seconds()
             if left is not None:                       # never wait longer than the stage has left
-                extra['timeout'] = max(5.0, min(float(getattr(getattr(self.resolved, 'provider', None), 'timeout_seconds', 120.0)), left))
+                extra['timeout'] = max(0.001, min(float(getattr(getattr(self.resolved, 'provider', None), 'timeout_seconds', 120.0)), left))
             completion = self._client.chat.completions.create(
                 messages=self._drop_empty_system(self._truncate_history(self.memory)),
                 model=self.model,

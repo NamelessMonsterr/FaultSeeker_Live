@@ -41,7 +41,7 @@ def test_shipped_registry_has_no_secrets_and_no_invented_endpoints():
     text = (providers.DEFAULT_MODELS_FILE).read_text()
     data = json.loads(text)
     assert set(data["providers"]) == {"openai", "ollama", "codex_proxy", "mercury", "milionseek", "nvidia",
-                                      "ovh", "freeai"}
+                                      "ovh", "freeai", "pollinations", "deepseek", "google"}
     assert "sk-" not in text and "Bearer" not in text
     for pid in ("codex_proxy", "mercury"):
         p = data["providers"][pid]
@@ -113,7 +113,9 @@ def test_unconfigured_models_say_which_variable_is_missing_never_a_value(monkeyp
 def test_enabled_models_come_from_one_source_and_can_be_filtered(monkeypatch):
     reg = providers.load_registry()
     env = {"CODEX_PROXY_BASE_URL": "http://127.0.0.1:1/v1", "CODEX_PROXY_MODEL": "m1", "MERCURY_BASE_URL": "https://x/v1", "MERCURY_MODEL": "m2"}
-    assert [m.id for m in reg.enabled(env)] == ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "codex-proxy", "mercury", "deepseek-v4.1-flash-free", "glm-5.3-flash-nim", "nemotron-3-ultra-nim", "qwen4-35b-nim"]
+    assert [m.id for m in reg.enabled(env)] == ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "codex-proxy", "mercury", "deepseek-v4.1-flash-free", "glm-5.3-flash-nim", "nemotron-3-ultra-nim", "qwen4-35b-nim",
+        "qwen3.8-27b-ovh", "qwen3.6-27b-ovh", "freeai-auto-coding", "deepseek-v4.1-flash-ovh",
+        "pollinations-gpt6-luna", "freeai-glyph-cluster", "freeai-beam-contributor", "deepseek-flash-direct", "gemini-3.8-flash"]
     assert [m.id for m in reg.enabled({**env, "FAULTSEEKER_ENABLED_MODELS": "mercury, gpt-4o"})] == ["mercury", "gpt-4o"]
     assert [m.id for m in reg.enabled({"FAULTSEEKER_ENABLED_MODELS": "mercury"})] == [], "enabled but unconfigured stays hidden"
     with pytest.raises(providers.ProviderConfigError, match="unknown models"):
@@ -214,6 +216,9 @@ def test_failed_calls_are_retried_only_when_transient_and_never_rewritten(monkey
     # never silently changed either way.
     from faultseeker.utils import agent as agent_module
     per_query = 1 + (len(agent_module.TRANSIENT_RETRY_DELAYS) if status in (408, 409, 425, 429) or status >= 500 else 0)
+    if status == 429:
+        per_query = 1 + len(agent_module.RATE_LIMIT_RETRY_DELAYS)
+        monkeypatch.setattr(agent_module, "sleep", lambda _: None)
     with FakeProvider(chat_status=status, chat_error=error) as codex:
         agent = agent_for(monkeypatch, "codex-proxy", CODEX_PROXY_BASE_URL=codex.base_url, CODEX_PROXY_MODEL="m",
                           CODEX_PROXY_API_KEY=CODEX_KEY, CODEX_PROXY_TEMPERATURE="0.3")

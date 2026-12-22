@@ -27,11 +27,12 @@ def test_config_contents(client):
     assert len(cfg["presets"]["eth"]) == 101 and len(cfg["presets"]["bsc"]) == 13
     assert cfg["models"][0]["key_required"] is True and sum(m["default"] for m in cfg["models"]) == 1
     # fixed-endpoint providers are always listed; providers whose endpoint comes from the environment appear only when it is set
-    assert {m["provider"] for m in cfg["models"]} == {"openai", "milionseek", "nvidia", "ovh", "pollinations", "freeai"}
+    assert {m["provider"] for m in cfg["models"]} == {"openai", "milionseek", "nvidia", "ovh", "pollinations", "freeai", "google", "deepseek"}
     assert {m["id"] for m in cfg["models"]} == {"gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "deepseek-v4.1-flash-free",
                                                 "glm-5.3-flash-nim", "nemotron-3-ultra-nim", "qwen4-35b-nim",
                                                 "qwen3.8-27b-ovh", "qwen3.6-27b-ovh", "deepseek-v4.1-flash-ovh",
-                                                "pollinations-gpt6-luna", "freeai-auto-coding"}
+                                                "pollinations-gpt6-luna", "freeai-auto-coding", "freeai-glyph-cluster",
+                                                "freeai-beam-contributor", "deepseek-flash-direct", "gemini-3.8-flash"}
     assert next(m for m in cfg["models"] if m["id"] == "deepseek-v4.1-flash-free")["key_required"] is True      # per-run user key, no server secret
     assert cfg["auth"] == {"required": False}
     assert cfg["environment"]["ready"] is True and cfg["active_run"] is None

@@ -123,6 +123,32 @@ class RunManager:
     def _dir(self, run_id: str) -> Path:
         return settings.RUNS_DIR / run_id
 
+    def prepare_resume(self, run_id, txn_hash, chain, expected):
+        """Verify the snapshot before admission. A lagging remote copy must not repeat paid work."""
+        path = self._dir(run_id) / "candidates.jsonl"
+        local = path.exists()
+        text = path.read_text(encoding="utf-8") if local else history.fetch_candidates(run_id)
+        if not text:
+            return not expected
+        settled = set()
+        for line in text.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(row, dict) and row.get("chain") == chain
+                    and str(row.get("txn_hash")).lower() == txn_hash.lower()
+                    and isinstance(row.get("ok"), bool) and isinstance(row.get("identities"), list)):
+                settled.update(i for i in row["identities"] if isinstance(i, str))
+        if len(settled) < expected:
+            return False
+        if not local:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+            temporary.write_text(text, encoding="utf-8")
+            os.replace(temporary, path)
+        return True
+
     def _write_meta(self, run: Run):
         d = self._dir(run.id)
         d.mkdir(parents=True, exist_ok=True)
@@ -149,7 +175,7 @@ class RunManager:
         for p in dirs:
             if excess <= 0:
                 break
-            if p.name in self.active:
+            if p.name in self.active or any(r.resume_from == p.name for r in self.active.values()):
                 continue
             for f in p.glob("*"):
                 f.unlink(missing_ok=True)
@@ -244,7 +270,7 @@ class RunManager:
         run = Run(meta["txn_hash"], meta["chain"], meta["model"], meta.get("rpc_mode", "server"),
                   meta.get("key_source", "none"))
         run.id = run_id
-        for key in ("state", "created_at", "finished_at", "last_activity_at", "error", "stages", "current", "summary", "provider", "key_check"):
+        for key in ("state", "created_at", "finished_at", "last_activity_at", "error", "stages", "current", "summary", "provider", "key_check", "resume_from"):
             if key in meta:
                 setattr(run, key, meta[key])
         try:
@@ -437,7 +463,9 @@ class RunManager:
         if progress.EXPLORER_ERROR.match(stripped):
             run.explorer_error = stripped[:300]
             self._event(run, "Explorer lookup failed", "error")
-        if progress.CONNECTION_ERROR.match(stripped):
+        # During review the analyzer owns retries and terminal candidate outcomes.
+        reviewing = run.stages[progress.STAGE_INDEX["analyze"]]["status"] == "active"
+        if not reviewing and progress.CONNECTION_ERROR.match(stripped):
             run.connection_errors += 1
             if run.connection_errors >= progress.CONNECTION_ERROR_LIMIT and not run.fatal:
                 run.fatal = dict(progress.PROVIDER_UNREACHABLE)
@@ -460,31 +488,26 @@ class RunManager:
             self._persist(run)
         for pattern, code, message, hint in progress.FATAL_PATTERNS:
             # Only provider exception lines count; the same words inside logged source code must not.
-            if progress.MODEL_ERROR.match(stripped) and pattern.search(stripped) and not run.fatal:
+            if not reviewing and progress.MODEL_ERROR.match(stripped) and pattern.search(stripped) and not run.fatal:
                 run.fatal = {"code": code, "message": message, "hint": hint}
                 self._event(run, message, "error")
                 self._spawn_kill(run)
 
     async def _supervise(self, run: Run, env: dict):
+        # Share the supervisor's monotonic clock across the local worker process.
+        # Reserve time for serializing the partial report and draining stdout.
+        end = time.monotonic() + settings.RUN_TIMEOUT_SECONDS
+        reserve = min(60.0, settings.RUN_TIMEOUT_SECONDS * 0.1)
+        env["FAULTSEEKER_SEGMENT_DEADLINE"] = str(end - reserve)
         out_path = self._dir(run.id) / "result.raw.json"
         cmd = [sys.executable, "-u", "-m", settings.WORKER_MODULE, "--hash", run.txn_hash,
                "--chain", run.chain, "--model", run.model, "--out", str(out_path),
                "--carry-out", str(self._dir(run.id) / "candidates.jsonl")]
-        if run.resume_from:
-            # The candidates an earlier run finished travel with the transaction, not with the run: same hash, same chain.
-            # The instance has no disk, so the record comes back from the history repository when it is not on the box.
-            source = self._dir(run.resume_from) / "candidates.jsonl"
-            if not source.exists():
-                text = await asyncio.to_thread(history.fetch_candidates, run.resume_from)
-                if text:
-                    source.parent.mkdir(parents=True, exist_ok=True)
-                    source.write_text(text, encoding="utf-8")
-                    self._event(run, f"Recovered {len(text.splitlines())} candidate record(s) of run {run.resume_from}", "info")
-                else:
-                    self._event(run, f"No candidate record for run {run.resume_from}: this run starts cold", "warn")
-            cmd += ["--carry-in", str(source), "--carry-in-label", run.resume_from]
         timed_out = False
         try:
+            if run.resume_from:
+                source = self._dir(run.resume_from) / "candidates.jsonl"
+                cmd += ["--carry-in", str(source), "--carry-in-label", run.resume_from]
             if not self._stop_requested(run):               # cancelled / shutting down before spawn: never launch
                 run.proc = await asyncio.create_subprocess_exec(
                     *cmd, cwd=str(settings.ROOT), env=env, stdout=asyncio.subprocess.PIPE,
@@ -499,7 +522,7 @@ class RunManager:
                     await self._kill(run)
                 else:
                     try:
-                        await asyncio.wait_for(pump(), timeout=settings.RUN_TIMEOUT_SECONDS)
+                        await asyncio.wait_for(pump(), timeout=max(0, end - time.monotonic()))
                     except asyncio.TimeoutError:
                         timed_out = True
                         await self._kill(run)
@@ -632,6 +655,14 @@ class RunManager:
                     top = normalized["ranking"][0]["function"] if normalized["ranking"] else None
                     summary = {"findings": len(normalized["ranking"]), "top_function": top,
                                "warnings": len(normalized["warnings"]), "duration": normalized.get("duration")}
+                    accounting = normalized.get("candidate_accounting")
+                    if accounting:
+                        failures = [i for i in accounting["items"] if i["disposition"] == "failed"]
+                        summary.update(analyzed=accounting["analyzed"], failed_count=accounting["failed"],
+                                       failures=failures)
+                    resume_at = (normalized.get("coverage") or {}).get("resume_at")
+                    if resume_at:
+                        summary.update(paused=True, resume_at=resume_at, resume_from=run.id)
                     self._write_result(run, normalized)
                 except Exception as exc:  # noqa: BLE001
                     raise ResultProcessingError(f"{type(exc).__name__}: {exc}") from exc
@@ -641,10 +672,21 @@ class RunManager:
                     stage["status"] = "done"
                 run.summary = summary
                 run.current = {"title": "Report ready", "description": "The analysis finished."}
-                self._event(run, "Report ready", "success")
+                if resume_at:
+                    run.current = {"title": "Analysis paused", "description": "Run budget reached. Partial report ready."}
+                    self._event(run, f"Resume from run {run.id} at {resume_at}", "warn")
+                else:
+                    self._event(run, "Report ready", "success")
         else:
             run.state, run.error = "failed", self._classify_failure(run, rc)
         if run.state in ("failed", "cancelled", "interrupted"):
+            # A complete outage still has individual reasons even without a report.
+            outcomes = {identity: row for row in run.candidates for identity in row["identities"]}
+            if outcomes:
+                failures = [{"identity": identity, "reason": run.redactor.clean(row["reason"] or "")}
+                            for identity, row in outcomes.items() if not row["ok"]]
+                run.summary = {"failed_count": len(failures), "failures": failures,
+                               "analyzed": len(outcomes) - len(failures)}
             self._settle(run)
 
     def _settle(self, run: Run):

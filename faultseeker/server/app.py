@@ -1,5 +1,4 @@
 """FastAPI application: JSON API under /api, access control under /auth, plus the static console."""
-import asyncio
 import json
 import os
 import logging
@@ -13,13 +12,15 @@ from fastapi.staticfiles import StaticFiles
 
 from . import history, keepalive, keycheck, presets, results, settings
 from ..utils import utils
+from ..utils.provider_io import offload
 from .auth import COOKIE_NAME, AccessControl
 from .runs import BusyError, RunManager
-from .security import ValidationError, resolve_rpc, text_field, validate_hash, validate_secret
+from .security import RUN_ID_RE, Redactor, ValidationError, resolve_rpc, text_field, validate_hash, validate_secret
 
 log = logging.getLogger("faultseeker.server")
 manager: RunManager = None        # created in lifespan; tests may replace it
 access: AccessControl = None
+PROBE_TIMEOUT = 30.0
 KEYCHECK_TRANSPORT = None         # test seam: an httpx transport for key checks (never set in production)
 
 # The only things reachable without a session when access protection is on.
@@ -237,21 +238,28 @@ async def model_probe(request: Request):
     if provider.api_key_env and not os.environ.get(provider.api_key_env, "").strip():
         return _error(400, "missing_key", f"{provider.label} needs an API key for this model.")
     started = time.monotonic()
-    try:
+    timeout = min(PROBE_TIMEOUT, provider.timeout_seconds)
+
+    def probe():
         from ..utils import agent as agent_module
         agent = utils.build_agent("You are a connectivity probe. Reply with exactly: OK", model["id"])
         # One attempt, no retry ladder: a probe reports what this host gets right now, in seconds.
         token = agent_module._STRICT_SINGLE_PROVIDER_REQUEST.set(True)
         try:
-            reply = agent.query_text("Reply with exactly: OK")
+            with agent_module.deadline(timeout):
+                reply = agent.query_text("Reply with exactly: OK")
         finally:
             agent_module._STRICT_SINGLE_PROVIDER_REQUEST.reset(token)
         return {"ok": True, "model": model["id"], "served": getattr(agent, "model", ""),
                 "latency_ms": round((time.monotonic() - started) * 1000), "reply": (reply or "")[:200]}
+
+    try:
+        return await offload(probe, timeout)
     except Exception as exc:
-        return {"ok": False, "model": model["id"], "served": getattr(locals().get("agent"), "model", "") or "",
+        return {"ok": False, "model": model["id"], "served": "",
                 "latency_ms": round((time.monotonic() - started) * 1000),
-                "error": f"{type(exc).__name__}: {str(exc)[:240]}"}
+                "error": "Provider probe timed out" if isinstance(exc, TimeoutError) else
+                         Redactor(os.getenv(provider.api_key_env or "", "")).clean(f"{type(exc).__name__}: {exc}")[:240]}
 
 
 @app.post("/api/runs", status_code=201)
@@ -280,20 +288,30 @@ async def create_run(request: Request):
         # A restart wipes the in-memory run list, which is exactly when a resume is needed. The finished candidates
         # live off the box, so a run that is gone from memory can still be resumed when its record is there and names
         # the same transaction and network.
-        previous = manager.runs.get(resume_from)
+        if not RUN_ID_RE.fullmatch(resume_from):
+            raise ValidationError("resume_from", "Invalid run ID.")
+        previous = manager.get(resume_from)
         if previous is not None:
             previous_hash, previous_chain = previous.txn_hash, previous.chain
+            summary = previous.summary or {}
         else:
-            record = await asyncio.to_thread(history.fetch_record, resume_from)
+            try:
+                record = await offload(lambda: history.fetch_record(resume_from), 25)
+            except TimeoutError:
+                return _error(503, "checkpoint_unavailable", "Run history did not respond in time.")
             if not record:
                 raise ValidationError("resume_from", "That run is not on this server any more, so there is nothing to resume from.")
+            summary = record.get("summary") or {}
             previous_hash, previous_chain = str(record.get("txn_hash") or ""), str(record.get("chain") or "")
         if previous_hash.lower() != txn_hash.lower() or previous_chain != chain:
             raise ValidationError("resume_from", "That run is a different transaction or network; it cannot be resumed.")
 
     # Every input is validated BEFORE any external call: a malformed request never triggers key validation.
     rpc_key = validate_secret("rpc_key", body.get("rpc_key"), "The RPC key")
-    rpc_url = await asyncio.to_thread(resolve_rpc, body.get("rpc_url"), rpc_key)
+    try:
+        rpc_url = await offload(lambda: resolve_rpc(body.get("rpc_url"), rpc_key), 8)
+    except TimeoutError:
+        return _error(503, "rpc_unavailable", "RPC host lookup timed out.")
 
     reg = settings.registry()
     resolved = reg.resolve(model["id"])
@@ -318,6 +336,14 @@ async def create_run(request: Request):
     report = settings.environment_report()
     if not report["ready"]:
         return _error(503, "environment_not_ready", "The analysis environment is not ready.", issues=report["issues"])
+    if resume_from:
+        expected = summary.get("analyzed", 0) + summary.get("failed_count", 0)
+        try:
+            ready = await offload(lambda: manager.prepare_resume(resume_from, txn_hash, chain, expected), 25)
+        except OSError:
+            ready = False
+        if not ready:
+            return _error(503, "checkpoint_unavailable", "The candidate record is unavailable or incomplete. Retry later.")
     try:
         run = manager.start(txn_hash=txn_hash, chain=chain, model=model["id"], model_key=user_key, rpc_url=rpc_url,
                             key_check=key_status, resume_from=resume_from)

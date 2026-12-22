@@ -106,7 +106,10 @@ def _coverage(raw_cov) -> Any:
         return None
     omitted = raw_cov.get("omitted")
     failed = raw_cov.get("failed")
-    return {"status": raw_cov["status"], "limited": raw_cov.get("limited") is True, "candidates": _count(raw_cov.get("candidates")),
+    resume_at = raw_cov.get("resume_at")
+    return {**({"resume_at": _shown(resume_at, 256), "pending_count": len(raw_cov.get("pending") or [])}
+               if isinstance(resume_at, str) and resume_at else {}),
+            "status": raw_cov["status"], "limited": raw_cov.get("limited") is True, "candidates": _count(raw_cov.get("candidates")),
             "selected": _count(raw_cov.get("selected")), "analyzed": _count(raw_cov.get("analyzed")),
             "omitted_count": len(omitted) if isinstance(omitted, list) else 0,
             "failed_count": len(failed) if isinstance(failed, list) else 0,
@@ -116,7 +119,7 @@ def _coverage(raw_cov) -> Any:
             "selection_replies_ignored": _count(raw_cov.get("selection_replies_ignored"))}
 
 
-_EXECUTION = ("completed", "failed", "omitted")
+_EXECUTION = ("completed", "failed", "omitted", "pending")
 _EVIDENCE = ("complete", "reduced", "source_missing", "reduced_source_missing", "not_analyzed")
 
 
@@ -133,7 +136,7 @@ def _functions(raw_list) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     if not isinstance(raw_list, list):
         return out
-    for item in raw_list[:300]:
+    for item in raw_list:
         if not isinstance(item, dict) or item.get("execution") not in _EXECUTION or item.get("evidence") not in _EVIDENCE:
             continue
         function, address = item.get("function"), item.get("address")
@@ -158,7 +161,7 @@ def _accounting(function_results, coverage):
     """Every candidate accounted for individually: analyzed, failed or omitted, each with its own reason, so the counts add up
     to the candidate total and nothing disappears behind a "limited" label."""
     items = []
-    for item in (function_results if isinstance(function_results, list) else [])[:300]:
+    for item in (function_results if isinstance(function_results, list) else []):
         if not isinstance(item, dict):
             continue
         identity = item.get("identity")
@@ -293,6 +296,8 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
                             "function(s)); this is not a clean result.")
         else:
             warnings.append("No potentially vulnerable functions were identified for this transaction.")
+    if coverage and coverage.get("resume_at"):
+        warnings.append(f"Run budget reached. {coverage['pending_count']} candidate(s) await resume.")
     if coverage and coverage["limited"]:
         omitted, total_c, failed = coverage["omitted_count"], coverage["candidates"], coverage["failed_count"]
         if omitted:

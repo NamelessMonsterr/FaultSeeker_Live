@@ -117,7 +117,8 @@ def test_every_route_requires_a_session_except_the_public_ones(protected):
             if concrete != "/":
                 assert r.status_code == 401 and r.json()["error"]["code"] == "auth_required"
             protected_seen += 1
-    assert protected_seen == 13, "the enumeration covers every API route, the console pages and the static mount"
+    assert ("/api/model-probe", ["POST"]) in paths
+    assert protected_seen == 14, "the enumeration covers every API route, the console pages and the static mount"
     assert {c for c, _ in paths} >= {"/", "/api/config", "/api/runs", "/api/runs/{run_id}", "/api/runs/{run_id}/cancel",
                                       "/api/runs/{run_id}/result", "/api/capture", "/assets/console.js"}
 
