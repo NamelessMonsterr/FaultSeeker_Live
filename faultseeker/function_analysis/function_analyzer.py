@@ -5,6 +5,8 @@ import logging
 import math
 import os
 import re
+import signal
+import threading
 import networkx as nx
 from copy import deepcopy
 import time
@@ -63,6 +65,10 @@ _CANDIDATE_ATTEMPT_STATE_FIELDS = (
 # usually fixes it, and the report falls back to unranked rather than inventing an order.
 RANKING_REASONING_EFFORT = os.environ.get("FAULTSEEKER_RANKING_REASONING_EFFORT", "high").strip() or "high"
 RANKING_RETRY_REASONING_EFFORT = os.environ.get("FAULTSEEKER_RANKING_RETRY_REASONING_EFFORT", "max").strip() or "max"
+
+
+class _SegmentExpired(BaseException):
+    """Escape inner model/tool retry handlers without recording an item failure."""
 
 
 class CandidateIncomplete(RuntimeError):
@@ -950,6 +956,9 @@ class FunctionAnalyzer:
                     continue
                 confidence_score = verdict[1]
                 if confidence_score < FINDING_CONFIDENCE_THRESHOLD:
+                    name, address = self._split_function_key(key)
+                    identity = self._identity(name, address)
+                    self._note_rejection(f"{identity}: confidence below {FINDING_CONFIDENCE_THRESHOLD:g}")
                     # Below the bar the model is saying this function is not the fault. Filing it as a finding makes a
                     # 0.05 look the same as a 0.95 in every record and report.
                     seen.add(key)
@@ -1093,7 +1102,7 @@ class FunctionAnalyzer:
             summaries.append(per_node[id(node)])
         return summaries
 
-    def _prepare_children_call_memo(self, function_calls):
+    def _prepare_children_call_memo(self, function_calls, *, isolate=False):
         """Build the per-function children-call memo, reporting every function as it goes.
 
         Progress is printed for every function with the elapsed seconds: a phase this expensive has
@@ -1109,19 +1118,28 @@ class FunctionAnalyzer:
                 if self._canonical_key(function) not in by_canonical:
                     continue
                 function = by_canonical[self._canonical_key(function)]
-            name = self._split_function_key(function)[0]
-            if name not in by_name:
-                by_name[name] = self._children_summaries(name)
-            per_node = by_name[name]
-            merged = {}
-            for function_call in self.functions_to_be_inspected[function]['calls']:
-                depth = function_call['depth']
-                if not depth:
-                    continue                      # the old walk called nothing for an empty path
-                for summary in self._children_summary_at(depth, per_node):
-                    self._merge_summary(merged, summary)
-            self.children_call_memo[self._canonical_key(function)] = merged
-            self.children_call_memo_single = {}
+            identity = self._identity(*self._split_function_key(function))
+            if isolate and (not self._candidate_pending(identity) or self._segment_expired()):
+                continue
+            try:
+                name = self._split_function_key(function)[0]
+                if name not in by_name:
+                    by_name[name] = self._children_summaries(name)
+                per_node = by_name[name]
+                merged = {}
+                for function_call in self.functions_to_be_inspected[function]['calls']:
+                    depth = function_call['depth']
+                    if not depth:
+                        continue                      # the old walk called nothing for an empty path
+                    for summary in self._children_summary_at(depth, per_node):
+                        self._merge_summary(merged, summary)
+                self.children_call_memo[self._canonical_key(function)] = merged
+                self.children_call_memo_single = {}
+            except Exception as exc:
+                if not isolate:
+                    raise
+                self._record_item_error([identity], exc)
+                continue
             print(f"         building children-call memo: {position}/{total} functions "
                   f"({time.monotonic() - started:.1f}s)", flush=True)
 
@@ -1370,6 +1388,9 @@ class FunctionAnalyzer:
             try:
                 return resolve_identity(entry, identifiers)
             except IdentityError:
+                matches = [key for key in identifiers if key.rpartition('_')[0] == entry]
+                if len(matches) == 1:
+                    return matches[0]
                 return self._selector_alias(entry, identifiers) or entry
 
         if isinstance(ranked, list):
@@ -1425,7 +1446,7 @@ class FunctionAnalyzer:
         if not identifiers:
             return True
         entries = list(ranked) if isinstance(ranked, (list, dict)) else []
-        return any(entry in identifiers for entry in entries)
+        return any(isinstance(entry, str) and entry in identifiers for entry in entries)
 
     def _rank_potentially_vulnerable_functions(self):
         prompt_text = self.vulnerability_prompts.rank_potentially_vulnerable_functions.format(
@@ -1439,11 +1460,9 @@ class FunctionAnalyzer:
                 # The reply parsed but names nothing we analysed (a model at low effort can answer with
                 # a nearby selector or a plain function name). One retry at the higher effort, then the
                 # honest fallback: unranked, with the reason, never an invented order.
-                retried = self._normalize_ranking(self._ranking_reply(prompt_text, RANKING_RETRY_REASONING_EFFORT))
-                if self._ranking_covers_candidates(retried):
-                    self.ranked_result = retried
-                else:
-                    self.ranked_result = []
+                # Preserve unmatched names for the report's rejection diagnostics.
+                self.ranked_result = self._normalize_ranking(self._ranking_reply(prompt_text, RANKING_RETRY_REASONING_EFFORT))
+                if not self._ranking_covers_candidates(self.ranked_result):
                     self.ranking_problem = 'the ranking named no analysed function'
         except ModelResponseError as exc:
             # No usable ranking is not a failed analysis: the analyzed candidates still go into the report, unranked, and
@@ -1516,10 +1535,17 @@ class FunctionAnalyzer:
         for function in selected_created:
             for address in self.address_calls_with_created_contract_in_params[function].get('address', []):
                 selected.add(self._identity(function, address))
+        selected.update(getattr(self, 'implementation_items', []))
+        if getattr(self, 'only_candidates', None):
+            selected.intersection_update(self.only_candidates)
+        universe.update(selected)
+        # An earlier retryable failure remains pending until its turn in this segment.
+        awaiting_retry = set(getattr(self, 'retry_records', {})) - set(self.attempted_function_memo)
+        failed = sorted(selected.intersection(self.unresolved_failures) - awaiting_retry)
+        pending = sorted(selected - set(self.examined_function_memo) - set(failed))
         omitted = sorted(universe - selected)
-        failed = sorted(i for i in self.unresolved_failures if i in selected)
         analyzed = [i for i in selected if i in self.examined_function_memo]
-        limited = bool(omitted or failed)
+        limited = bool(omitted or failed or pending)
         log = self.__dict__.get('reduction_log', {})
         reduced = sorted(i for i in analyzed if log.get(i))
         source_missing = sorted(i for i in analyzed if 'no function source code' in self.evidence_gaps.get(i, []))
@@ -1532,14 +1558,13 @@ class FunctionAnalyzer:
             'evidence_limited': bool(reduced or source_missing),
             'status': 'no_candidates' if not universe else ('limited' if limited else 'complete'),
             'limited': limited, 'candidates': len(universe), 'selected': len(selected), 'analyzed': len(analyzed),
+            'resume_at': getattr(self, 'resume_at', None), 'pending': pending,
             'omitted': omitted, 'failed': failed, 'selection_rejected': self.selection_rejected,
             'narrowing_disabled': os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on'),
             'selection_replies_ignored': self.selection_replies_ignored,
-            'resumed': len([i for i in analyzed if i in self.carried_identities]),
-            'resumed_from': dict(self.resumed_from) if self.resumed_from else None,
         }
 
-    def function_results(self, limit=300):
+    def function_results(self, limit=None):
         """One record per candidate: its EXECUTION outcome (completed / failed / omitted) and the ADEQUACY of the evidence it saw
         (complete / reduced / source_missing / reduced_source_missing / not_analyzed), with what was reduced and why. Sizes are bytes."""
         universe = getattr(self, '_universe_identities', None)
@@ -1552,10 +1577,10 @@ class FunctionAnalyzer:
             analyzed = identity in self._analyzed_identities
             if analyzed:
                 execution = 'completed'
-            elif identity in self.unresolved_failures:
+            elif identity in self._coverage['failed']:
                 execution = 'failed'
             else:
-                execution = 'omitted'
+                execution = 'pending' if identity in self._selected_identities else 'omitted'
             reduced = bool(log.get(identity)) if analyzed else False
             no_source = analyzed and 'no function source code' in self.evidence_gaps.get(identity, [])
             evidence = ('not_analyzed' if not analyzed else 'reduced_source_missing' if reduced and no_source
@@ -1564,6 +1589,8 @@ class FunctionAnalyzer:
             if reduced:
                 record['reductions'] = [{k: r[k] for k in ('step', 'section', 'tier', 'original_bytes', 'kept_bytes', 'action')}
                                         for r in log[identity][:12]]
+            if execution == 'pending':
+                record['reason'] = 'run budget reached, awaiting resume'
             if execution == 'failed':
                 record['failure'] = str(self.unresolved_failures[identity])[:300]
             if execution == 'omitted':
@@ -1571,7 +1598,7 @@ class FunctionAnalyzer:
                 record['reason'] = self.narrowed_out.get(key, 'not selected for analysis') if key else 'not selected for analysis'
                 record['reason'] = record['reason'][:200]
             out.append(record)
-            if len(out) >= limit:
+            if limit is not None and len(out) >= limit:
                 break
         return out
 
@@ -1605,7 +1632,61 @@ class FunctionAnalyzer:
                     'failed': [], 'selection_rejected': 0, 'selection_replies_ignored': 0}
         return deepcopy(cov)
 
+    def _segment_expired(self):
+        end = getattr(self, 'segment_deadline', None)
+        return end is not None and time.monotonic() >= end
+
+    @contextmanager
+    def _attempt_timer(self):
+        """Interrupt even a blocked tool inside the Linux worker, outside checkpoint I/O."""
+        end = getattr(self, 'segment_deadline', None)
+        if (end is None or not hasattr(signal, 'setitimer')
+                or os.getenv('FAULTSEEKER_ISOLATED_RUN') != '1'
+                or threading.current_thread() is not threading.main_thread()):
+            yield
+            return
+
+        def expired(signum, frame):
+            raise _SegmentExpired()
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, max(.000001, end - time.monotonic()))
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    @contextmanager
+    def _review_item(self, identities):
+        """Guard preparation as well as execution in each of the four passes."""
+        pending = list(dict.fromkeys(i for i in identities if self._candidate_pending(i)))
+        if not pending or getattr(self, 'resume_at', None):
+            yield []
+            return
+        if self._segment_expired():
+            self.resume_at = pending[0]
+            yield []
+            return
+        try:
+            yield pending
+        except Exception as exc:
+            self._record_item_error(pending, exc)
+
+    def _record_item_error(self, identities, exc):
+        self.local_failures.update(identities)
+        reason = scrub_error(f"{type(exc).__name__}: {exc}")
+        for identity in identities:
+            if identity not in self.attempted_function_memo:
+                self.attempted_function_memo.append(identity)
+            self.failed_function_memo[identity] = self.MAX_CANDIDATE_ATTEMPTS
+            self.unresolved_failures[identity] = reason
+        self._carry_append(self._candidate_record(identities, False, reason, 0))
+
     def _review_function_calls(self):
+        self.resume_at = None
+        self.local_failures = set()
+        self.selection_plan = None
         self.selection_rejected = 0
         self.selection_replies_ignored = 0
         self.narrowed_out = {}
@@ -1619,11 +1700,17 @@ class FunctionAnalyzer:
         self.narrowed_out = {}                      # candidate key -> why it was not analysed (never silent)
         self._carry_load()
         analyze_all = os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on')
-        selected_functions = {k:v['count'] for k,v in self.functions_to_be_inspected.items()}
+        selected_functions = list(self.functions_to_be_inspected)
+        plan = self.selection_plan
+        if plan:
+            selected_functions = [k for k in plan['inspected'] if k in self.functions_to_be_inspected]
+            self.selection_rejected = plan['rejected']
+            self.selection_replies_ignored = plan['ignored']
+            self.narrowed_out = plan['omissions']
         if analyze_all:
             print(f"         narrowing disabled (FAULTSEEKER_ANALYZE_ALL): analysing all {len(selected_functions)} candidates", flush=True)
         count = 0
-        while (not analyze_all) and (len(selected_functions) > 5) and (count < 3):
+        while not plan and (not analyze_all) and (len(selected_functions) > 5) and (count < 3):
             count += 1
             function_call_to_be_inspected_summary = {}
             for function_call in self.functions_to_be_inspected:
@@ -1644,7 +1731,7 @@ class FunctionAnalyzer:
                 self.narrowed_out.setdefault(dropped, f"narrowing round {count}: the model did not name it among the functions most likely to be vulnerable")
         selected_functions_with_created_contract_in_params = list(self.address_calls_with_created_contract_in_params.keys())
         count = 0
-        while (not analyze_all) and (len(selected_functions_with_created_contract_in_params) > 5) and (count < 3):
+        while not plan and (not analyze_all) and (len(selected_functions_with_created_contract_in_params) > 5) and (count < 3):
             count += 1
             function_call_to_be_inspected_summary = {}
             for function_call in self.address_calls_with_created_contract_in_params:
@@ -1664,7 +1751,13 @@ class FunctionAnalyzer:
             for dropped in before_created - set(selected_functions_with_created_contract_in_params):
                 self.narrowed_out.setdefault(dropped, f"narrowing round {count}: the model did not name it among the functions most likely to be vulnerable")
         
-        self._prepare_children_call_memo(selected_functions)
+        if plan:
+            selected_functions_with_created_contract_in_params = plan['created']
+        else:
+            self.selection_plan = dict(inspected=list(selected_functions),
+                                       created=selected_functions_with_created_contract_in_params,
+                                       rejected=self.selection_rejected, ignored=self.selection_replies_ignored,
+                                       omissions=self.narrowed_out)
         coverage_inspected = [f for f in selected_functions if f in self.functions_to_be_inspected]
         coverage_created = [f if f in self.address_calls_with_created_contract_in_params else self._split_function_key(f)[0]
                             for f in selected_functions_with_created_contract_in_params
@@ -1673,6 +1766,7 @@ class FunctionAnalyzer:
 
         # A diagnosis re-runs one candidate, not a chain: FAULTSEEKER_ONLY_CANDIDATES names the identities to analyse.
         only = {c.strip() for c in (os.environ.get('FAULTSEEKER_ONLY_CANDIDATES') or '').split(',') if c.strip()}
+        self.only_candidates = only
         if only:
             def _kept(identity):
                 return identity in only
@@ -1680,19 +1774,21 @@ class FunctionAnalyzer:
                                   if _kept(self._identity(*self._split_function_key(f)))]
             selected_functions_with_created_contract_in_params = [
                 f for f in selected_functions_with_created_contract_in_params
-                if _kept(self._identity(*self._split_function_key(f)))]
+                if any(_kept(self._identity(f, a)) for a in self.address_calls_with_created_contract_in_params[f]['address'])]
             self.repeated_patterns = [
                 pat for pat in self.repeated_patterns
                 if any(_kept(self._identity(c['function'], c.get('address')))
                        for c in (pat.get('pattern') or []) if c.get('function'))]
+        self._prepare_children_call_memo(selected_functions, isolate=True)
         covered = {self._identity(*self._split_function_key(f)) for f in
                    list(selected_functions) + list(selected_functions_with_created_contract_in_params)}
         for pattern in self.repeated_patterns:
             for call in pattern.get('pattern') or []:
                 if call.get('function'):
                     covered.add(self._identity(call['function'], call.get('address')))
-        implementation_candidates = [i for i in self._implementation_candidates(exclude=covered)
-                                    if self._candidate_pending(i) and (not only or i in only)]
+        self.implementation_items = [i for i in self._implementation_candidates(exclude=covered)
+                                     if not only or i in only]
+        implementation_candidates = [i for i in self.implementation_items if self._candidate_inline_pending(i)]
         total_functions = (len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params)
                            + len(selected_functions) + len(implementation_candidates))
         print('candidates to be analyzed (named, by address):', {
@@ -1706,63 +1802,74 @@ class FunctionAnalyzer:
         self._candidate_index = 0
         print('repeated patterns to be analyzed:', self.repeated_patterns)
         for repeated_pattern in self.repeated_patterns:
-            current += 1
-            print(f"         [{current}/{total_functions}] Analyzing repeated pattern...")
-            self.task_tree = ''
-            self.function_call_info_summary = {}
-            self.current_task = ''
-            self.processing_result = ''
-            self.children_call_memo_single = {}
-            if 'start_index' in repeated_pattern:
-                del repeated_pattern['start_index']
-            if 'end_index' in repeated_pattern:
-                del repeated_pattern['end_index']
-            self.function_call_info_summary = repeated_pattern
-            function_call_related_info = {}
-            identities = []
-            for f in repeated_pattern['pattern']:
-                if f['function']:
-                    identities.append(self._identity(f['function'], f['address']))
-                    related_info = self._retrieve_related_info(f['address'], f['function'])
-                    if related_info:
-                        self._update_children_call_memo(self._trace_children_at(f['depth']), f['function'])
-                        function_call_related_info[f"{f['function']}::{f['address']}"] = related_info
-            self.function_call_info_summary['function_call_related_info'] = function_call_related_info
-            self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-            if identities and not any(self._candidate_inline_pending(i) for i in identities):
-                continue                            # every candidate of this pattern was analysed in an earlier run
-            if self._run_candidate(identities, 'repeated pattern'):
-                continue
-            repeated_pattern['analysis_result'] = {
-                'task_tree': self.task_tree,
-                'function_call_info_summary': self.function_call_info_summary,
-                'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
-                'current_understanding': self.understanding_result
-            }
+            if self.resume_at:
+                break
+            group = [self._identity(f['function'], f.get('address')) for f in repeated_pattern['pattern'] if f.get('function')]
+            group = [i for i in group if self._candidate_inline_pending(i) and (not only or i in only)]
+            with self._review_item(group) as identities:
+                if not identities:
+                    continue
+                current += 1
+                print(f"         [{current}/{total_functions}] Analyzing repeated pattern...")
+                self.task_tree = ''
+                self.function_call_info_summary = {}
+                self.current_task = ''
+                self.processing_result = ''
+                self.children_call_memo_single = {}
+                if 'start_index' in repeated_pattern:
+                    del repeated_pattern['start_index']
+                if 'end_index' in repeated_pattern:
+                    del repeated_pattern['end_index']
+                self.function_call_info_summary = dict(repeated_pattern)
+                self.function_call_info_summary['pattern'] = [
+                    f for f in repeated_pattern['pattern'] if f.get('function')
+                    and self._identity(f['function'], f.get('address')) in identities]
+                function_call_related_info = {}
+                for f in self.function_call_info_summary['pattern']:
+                    if f['function']:
+                        related_info = self._retrieve_related_info(f['address'], f['function'])
+                        if related_info:
+                            self._update_children_call_memo(self._trace_children_at(f['depth']), f['function'])
+                            function_call_related_info[f"{f['function']}::{f['address']}"] = related_info
+                self.function_call_info_summary['function_call_related_info'] = function_call_related_info
+                self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+                if self._run_candidate(identities, 'repeated pattern'):
+                    continue
+                repeated_pattern['analysis_result'] = {
+                    'task_tree': self.task_tree,
+                    'function_call_info_summary': self.function_call_info_summary,
+                    'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
+                    'current_understanding': self.understanding_result
+                }
         print('implementation functions to be analyzed (proxy -> code that runs):', implementation_candidates)
         for identity in implementation_candidates:
-            function, address = identity.rsplit('@', 1)
-            current += 1
-            print(f"         [{current}/{total_functions}] Analyzing {function} (proxy implementation)...")
-            self.task_tree = ''
-            self.function_call_info_summary = {}
-            self.current_task = ''
-            self.processing_result = ''
-            self.children_call_memo_single = {}
-            related = self._retrieve_related_info(address, function)
-            # The same shape the ranked pass builds. A summary with 'function' but no 'calls' makes the child-call
-            # readers raise KeyError('calls') and the candidate dies before its first step.
-            key = f"{function}::{address}".lower()
-            self.function_call_info_summary = {
-                'function': function,
-                'address': address,
-                'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
-                'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
-                'function_call_related_info': {f"{function}::{address}": related} if related else {},
-            }
-            self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-            if self._run_candidate([identity], 'proxy implementation'):
-                continue
+            if self.resume_at:
+                break
+            with self._review_item([identity]) as pending:
+                if not pending:
+                    continue
+                function, address = identity.rsplit('@', 1)
+                current += 1
+                print(f"         [{current}/{total_functions}] Analyzing {function} (proxy implementation)...")
+                self.task_tree = ''
+                self.function_call_info_summary = {}
+                self.current_task = ''
+                self.processing_result = ''
+                self.children_call_memo_single = {}
+                related = self._retrieve_related_info(address, function)
+                # The same shape the ranked pass builds. A summary with 'function' but no 'calls' makes the child-call
+                # readers raise KeyError('calls') and the candidate dies before its first step.
+                key = f"{function}::{address}".lower()
+                self.function_call_info_summary = {
+                    'function': function,
+                    'address': address,
+                    'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                    'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                    'function_call_related_info': {f"{function}::{address}": related} if related else {},
+                }
+                self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+                if self._run_candidate([identity], 'proxy implementation'):
+                    continue
         print('functions with created contract in params to be analyzed:', selected_functions_with_created_contract_in_params)
         for function in selected_functions_with_created_contract_in_params:
             # Keys of this mapping are bare function names; an underscore is part of the name, never a separator.
@@ -1772,45 +1879,51 @@ class FunctionAnalyzer:
                     continue
                 function = bare
             addresses = [a for a in self.address_calls_with_created_contract_in_params[function]['address']
-                         if self._candidate_inline_pending(self._identity(function, a))]
+                         if self._candidate_inline_pending(self._identity(function, a))
+                         and (not only or self._identity(function, a) in only)]
             if not addresses:
                 continue
-            current += 1
-            print(f"         [{current}/{total_functions}] Analyzing {function} (created contract param)...")
-            self.task_tree = ''
-            self.function_call_info_summary = {}
-            self.current_task = ''
-            self.processing_result = ''
-            # self.understanding_result = ''
-            self.children_call_memo_single = {}
-            function_name = function
-            appreance_count = self.address_calls_with_created_contract_in_params[function]['count']
-            function_calls = self.address_calls_with_created_contract_in_params[function]['calls']
-            # self._retrieve_children_calls(function_calls,function_name)
-            self.function_call_info_summary = {
-                'function': function_name,
-                'appreance_count': appreance_count,
-                'calls': function_calls,
-                'note': 'this function contains a created contract in its params'
-            }
-            address_related_info = {}
-            self.children_call_memo_single = {}
-            for address in addresses:
-                related_info = self._retrieve_related_info(address, function_name)
-                if related_info:
-                    self._update_children_call_memo(self._trace_children_at(function_calls[0]['depth']), function_name)
-                    address_related_info[address] = related_info
-            if address_related_info:
-                self.function_call_info_summary['address_related_info'] = address_related_info
-            self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-            if self._run_candidate([self._identity(function, a) for a in addresses], function_name):
-                continue
-            self.address_calls_with_created_contract_in_params[function]['analysis_result'] = {
-                'task_tree': self.task_tree,
-                'function_call_info_summary': self.function_call_info_summary,
-                'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
-                'current_understanding': self.understanding_result
-            }
+            if self.resume_at:
+                break
+            with self._review_item([self._identity(function, a) for a in addresses]) as pending:
+                if not pending:
+                    continue
+                current += 1
+                print(f"         [{current}/{total_functions}] Analyzing {function} (created contract param)...")
+                self.task_tree = ''
+                self.function_call_info_summary = {}
+                self.current_task = ''
+                self.processing_result = ''
+                # self.understanding_result = ''
+                self.children_call_memo_single = {}
+                function_name = function
+                appreance_count = self.address_calls_with_created_contract_in_params[function]['count']
+                function_calls = self.address_calls_with_created_contract_in_params[function]['calls']
+                # self._retrieve_children_calls(function_calls,function_name)
+                self.function_call_info_summary = {
+                    'function': function_name,
+                    'appreance_count': appreance_count,
+                    'calls': function_calls,
+                    'note': 'this function contains a created contract in its params'
+                }
+                address_related_info = {}
+                self.children_call_memo_single = {}
+                for address in addresses:
+                    related_info = self._retrieve_related_info(address, function_name)
+                    if related_info:
+                        self._update_children_call_memo(self._trace_children_at(function_calls[0]['depth']), function_name)
+                        address_related_info[address] = related_info
+                if address_related_info:
+                    self.function_call_info_summary['address_related_info'] = address_related_info
+                self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+                if self._run_candidate([self._identity(function, a) for a in addresses], function_name):
+                    continue
+                self.address_calls_with_created_contract_in_params[function]['analysis_result'] = {
+                    'task_tree': self.task_tree,
+                    'function_call_info_summary': self.function_call_info_summary,
+                    'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
+                    'current_understanding': self.understanding_result
+                }
         print('functions to be analyzed:', selected_functions)
         for function in selected_functions:
             if function in self.functions_to_be_inspected:
@@ -1822,31 +1935,42 @@ class FunctionAnalyzer:
                 function_name, address = self._split_function_key(function)
                 if not self._candidate_inline_pending(self._identity(function_name, address)):
                     continue
-                current += 1
-                print(f"         [{current}/{total_functions}] Analyzing {function_name}...")
-                appreance_count = self.functions_to_be_inspected[function]['count']
-                function_calls = self.functions_to_be_inspected[function]['calls']
-                # self._retrieve_children_calls(function_calls,function_name)
-                related_info = self._retrieve_related_info(address, function_name)
-                self.function_call_info_summary = {
-                    'function': function_name,
-                    'address': address,
-                    'appreance_count': appreance_count,
-                    'calls': function_calls,
-                }
-                if related_info:
-                    self.function_call_info_summary.update(related_info)
-                self._retrieve_chidlren_calls_memo_single(function_name,address)
-                self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-                if self._run_candidate([self._identity(function_name, address)], function_name):
-                    continue
-                self.functions_to_be_inspected[function]['analysis_result'] = {
-                    'task_tree': self.task_tree,
-                    'function_call_info_summary': self.function_call_info_summary,
-                    'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
-                    'current_understanding': self.understanding_result
-                }
+                if self.resume_at:
+                    break
+                with self._review_item([self._identity(function_name, address)]) as pending:
+                    if not pending:
+                        continue
+                    current += 1
+                    print(f"         [{current}/{total_functions}] Analyzing {function_name}...")
+                    appreance_count = self.functions_to_be_inspected[function]['count']
+                    function_calls = self.functions_to_be_inspected[function]['calls']
+                    # self._retrieve_children_calls(function_calls,function_name)
+                    related_info = self._retrieve_related_info(address, function_name)
+                    self.function_call_info_summary = {
+                        'function': function_name,
+                        'address': address,
+                        'appreance_count': appreance_count,
+                        'calls': function_calls,
+                    }
+                    if related_info:
+                        self.function_call_info_summary.update(related_info)
+                    self._retrieve_chidlren_calls_memo_single(function_name,address)
+                    self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+                    if self._run_candidate([self._identity(function_name, address)], function_name):
+                        continue
+                    self.functions_to_be_inspected[function]['analysis_result'] = {
+                        'task_tree': self.task_tree,
+                        'function_call_info_summary': self.function_call_info_summary,
+                        'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
+                        'current_understanding': self.understanding_result
+                    }
         self._run_deferred_budget_retries()
+        # Keep retry eligibility when the segment ends before the retry pass.
+        waiting = set(self.retry_records) - set(self.attempted_function_memo)
+        for line in dict.fromkeys(self.retry_records[i] for i in sorted(waiting)):
+            record = json.loads(line)
+            record['identities'] = [i for i in record['identities'] if i in waiting]
+            self._carry_append_raw(json.dumps(record))
         self._compute_coverage(coverage_inspected, coverage_created)
 
     def _run_deferred_budget_retries(self):
@@ -1862,21 +1986,28 @@ class FunctionAnalyzer:
             function, _, address = identity.rpartition('@')
             if not function or not address:
                 continue
-            print(f"         [deferred] retrying {function} with a raised budget", flush=True)
-            self.task_tree = ''
-            self.current_task = ''
-            self.processing_result = ''
-            self.children_call_memo_single = {}
-            related = self._retrieve_related_info(address, function)
-            key = f"{function}::{address}".lower()
-            self.function_call_info_summary = {
-                'function': function,
-                'address': address,
-                'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
-                'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
-                'function_call_related_info': {f"{function}::{address}": related} if related else {},
-            }
-            self._run_candidate([identity], f"{function} (raised budget)", budget_raised=True)
+            if getattr(self, 'resume_at', None):
+                break
+            if getattr(self, 'only_candidates', None) and identity not in self.only_candidates:
+                continue
+            with self._review_item([identity]) as pending:
+                if not pending:
+                    continue
+                print(f"         [deferred] retrying {function} with a raised budget", flush=True)
+                self.task_tree = ''
+                self.current_task = ''
+                self.processing_result = ''
+                self.children_call_memo_single = {}
+                related = self._retrieve_related_info(address, function)
+                key = f"{function}::{address}".lower()
+                self.function_call_info_summary = {
+                    'function': function,
+                    'address': address,
+                    'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                    'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                    'function_call_related_info': {f"{function}::{address}": related} if related else {},
+                }
+                self._run_candidate([identity], f"{function} (raised budget)", budget_raised=True)
 
     # -- candidate identity and outcomes -----------------------------------------------------------------------
     MAX_CANDIDATE_ATTEMPTS = 2
@@ -1935,6 +2066,9 @@ class FunctionAnalyzer:
             'tokens': int(tokens or 0),
             'finished_at': time.time(),
             'findings': findings,
+            'evidence_gaps': {i: self.evidence_gaps[i] for i in identities if i in getattr(self, 'evidence_gaps', {})},
+            'local_error': not ok and bool(set(identities) & getattr(self, 'local_failures', set())),
+            **({'plan': self.selection_plan} if getattr(self, 'selection_plan', None) and not self.candidates_done else {}),
             'reduction_log': {i: deepcopy(log[i]) for i in identities if i in log},
             # A failed candidate keeps every rejection: when the model named a function the parser could not use,
             # the key it used is the only evidence of why, and filtering by identity used to drop exactly that case.
@@ -1994,6 +2128,8 @@ class FunctionAnalyzer:
         self.resumed_from = None
         self.carried_identities = set()
         self.deferred_budget_retry = set()
+        self.retry_records = {}
+        self.__dict__.setdefault('reduction_log', {})
         self.candidates_done = 0
         carry_in = getattr(self, 'carry_in', '')
         if not carry_in:
@@ -2015,7 +2151,10 @@ class FunctionAnalyzer:
             except ValueError:
                 skipped += 1
                 continue
-            identities = [i for i in (record.get('identities') or []) if isinstance(i, str)]
+            if not isinstance(record, dict) or not isinstance(record.get('identities'), list):
+                skipped += 1
+                continue
+            identities = [i for i in record['identities'] if isinstance(i, str)]
             if not identities:
                 skipped += 1
                 continue
@@ -2023,6 +2162,11 @@ class FunctionAnalyzer:
                     or record.get('chain') != getattr(self, 'chain', '')):
                 skipped += 1
                 continue
+            if record.get('local_error'):
+                self.__dict__.setdefault('local_failures', set()).update(identities)
+            if record.get('plan'):
+                self.selection_plan = record['plan']
+            self.__dict__.setdefault('evidence_gaps', {}).update(record.get('evidence_gaps') or {})
             for identity, findings in (record.get('findings') or {}).items():
                 # The record names a candidate <name>@<address>; the analysis stores verdicts as <name>_<address>.
                 name, _, address = str(identity).partition('@')
@@ -2045,6 +2189,7 @@ class FunctionAnalyzer:
                 for identity in identities:
                     self.unresolved_failures[identity] = str(record.get('reason'))
                     self.deferred_budget_retry.add(identity)
+                    self.retry_records[identity] = line
             elif self._is_provider_reason(record.get('reason')):
                 # A provider outage is not a verdict on the candidate. It stays pending so a later run can analyse it, and
                 # keeps the earlier reason in case it fails again. Freezing it as a named gap makes an outage permanent:
@@ -2170,11 +2315,8 @@ class FunctionAnalyzer:
     def _run_candidate_impl(self, identities, label, budget_raised=False):
         """Run a candidate with bounded real attempts and isolated per-attempt state.
 
-        Retry only explicitly retryable CandidateIncomplete failures. ProviderFailure
-        remains terminal. Failed attempts leave no partial findings or other mutable
-        candidate state behind. Attempt/history memos persist across attempts.
-        A failure is recorded with a bounded, redacted detail and is NOT forgotten:
-        run() fails Stage 2 if any attempted identity is still unresolved at the end.
+        Roll back incomplete attempts. A segment deadline leaves the item pending.
+        A deferred attempt uses the raised budget once and records that fact.
         """
         for identity in identities:
             if identity not in self.attempted_function_memo:
@@ -2191,7 +2333,8 @@ class FunctionAnalyzer:
         # A deferred candidate gets ONE attempt at double the budget: enough for a complex contract the default budget
         # cut short, bounded so a candidate that can never finish does not loop across runs.
         budget_seconds = self._candidate_budget_seconds(budget_raised)
-        for attempt in range(self.MAX_CANDIDATE_ATTEMPTS):
+        attempt_limit = 1 if budget_raised else self.MAX_CANDIDATE_ATTEMPTS
+        for attempt in range(attempt_limit):
             attempts_used += 1
 
             # Every attempt starts from the same pre-attempt baseline, not from
@@ -2202,14 +2345,20 @@ class FunctionAnalyzer:
             try:
                 from faultseeker.utils import agent as _agent_module
                 _agent_module.begin_transcript()
-                with deadline(budget_seconds), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
+                with self._attempt_timer(), deadline(budget_seconds), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
                     self._function_analysis_init()
+                    self._record_evidence_gaps()
 
+            except _SegmentExpired:
+                self.resume_at = identities[0]
+                break
             except ProviderFailure as exc:
+                if self._segment_expired():
+                    break
                 # A provider failure is retried a bounded number of times before the candidate is given up on: a null
                 # content or a 5xx is usually transient, and one of them used to end a 39-minute run at function 11 of 12.
                 last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
-                if attempt + 1 < self.MAX_CANDIDATE_ATTEMPTS:
+                if attempt + 1 < attempt_limit:
                     time.sleep(min(2 ** attempt, 8))
                     continue
                 break
@@ -2217,12 +2366,14 @@ class FunctionAnalyzer:
             except Exception as exc:  # noqa: BLE001 - model/tool failures are per-candidate
                 last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
 
+                if not isinstance(exc, (CandidateIncomplete, ModelResponseError)):
+                    self.__dict__.setdefault('local_failures', set()).update(identities)
                 retryable = (
                     isinstance(exc, CandidateIncomplete)
                     and exc.retryable
                 )
 
-                if retryable and attempt + 1 < self.MAX_CANDIDATE_ATTEMPTS:
+                if retryable and attempt + 1 < attempt_limit:
                     continue
 
                 break
@@ -2233,7 +2384,6 @@ class FunctionAnalyzer:
                     self.unresolved_failures.pop(identity, None)
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
-                self._record_evidence_gaps()
                 self._carry_append(self._candidate_record(identities, True, '', tokens_spent() - tokens_at_start))
                 self._budget_raised_attempt = False
                 return None
@@ -2242,7 +2392,15 @@ class FunctionAnalyzer:
         # produced during an unsuccessful attempt must not leak into later candidates.
         self._restore_candidate_attempt_state(baseline)
 
-        self._budget_raised_attempt = False
+        left = remaining_seconds()
+        if (getattr(self, 'resume_at', None) or self._segment_expired()
+                or (getattr(self, 'segment_deadline', None) and left is not None and left <= 1)):
+            self.resume_at = identities[0]
+            self._budget_raised_attempt = False
+            for identity in identities:
+                if identity in getattr(self, 'retry_records', {}):
+                    self.attempted_function_memo.remove(identity)
+            return 'run budget reached'
         for identity in identities:
             self.failed_function_memo[identity] = (
                 self.failed_function_memo.get(identity, 0) + attempts_used
@@ -2255,6 +2413,7 @@ class FunctionAnalyzer:
             f"(maximum {self.MAX_CANDIDATE_ATTEMPTS})."
         )
         self._carry_append(self._candidate_record(identities, False, last_detail, tokens_spent() - tokens_at_start))
+        self._budget_raised_attempt = False
         return last_detail
 
     # A candidate that only ever failed on the provider is skipped, not fatal: the run finishes with a partial report that
@@ -2277,7 +2436,10 @@ class FunctionAnalyzer:
         if not self.unresolved_failures:
             return
         total, failed = len(self.attempted_function_memo), list(self.unresolved_failures.items())
-        if not self.examined_function_memo:
+        # An isolated local failure can itself be reported. Keep the fail-closed
+        # contract for a total model outage with no usable analysis.
+        single_local = len(failed) == 1 and failed[0][0] in getattr(self, 'local_failures', set())
+        if not self.examined_function_memo and not getattr(self, 'resume_at', None) and not single_local:
             head = (f"Stage 2 (Function Analysis) incomplete: {len(failed)} of {total} attempted candidate(s) failed "
                     f"and nothing was analyzed: ")
             parts, used = [], len(head)
@@ -2414,7 +2576,14 @@ class FunctionAnalyzer:
         self._raise_if_unresolved_failures()
 
         self._process_potentially_vulnerable_functions()
-        self._rank_potentially_vulnerable_functions()
+        if self.unresolved_failures and not self.examined_function_memo and not self.resume_at:
+            self.ranked_result = []
+            self.ranking_problem = 'No candidate could be analyzed.'
+        elif self.resume_at:
+            self.ranked_result = []
+            self.ranking_problem = 'Run budget reached. Resume this run to finish analysis and ranking.'
+        else:
+            self._rank_potentially_vulnerable_functions()
 
         # Build result
         result = {

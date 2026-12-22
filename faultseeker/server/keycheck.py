@@ -14,7 +14,10 @@ the Authorization header to another host.
 from dataclasses import dataclass
 from typing import Optional
 
+import asyncio
 import httpx
+
+from ..utils.provider_io import offload
 
 VALID, INVALID, UNAVAILABLE, NOT_SUPPORTED = "valid", "invalid", "unavailable", "not_supported"
 
@@ -32,10 +35,14 @@ async def check_key(provider, base_url: Optional[str], key: str, *, transport: O
     if not base_url:
         return KeyCheck(UNAVAILABLE, "The provider's base URL is not configured.")
     url = base_url.rstrip("/") + "/models"
-    try:
+
+    async def request():
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport) as client:
-            resp = await client.get(url, headers={"Authorization": f"Bearer {key}"})
-    except httpx.TimeoutException:
+            return await client.get(url, headers={"Authorization": f"Bearer {key}"})
+
+    try:
+        resp = await offload(lambda: asyncio.run(request()), timeout)
+    except (httpx.TimeoutException, TimeoutError):
         return KeyCheck(UNAVAILABLE, f"{provider.label} did not answer in time.")
     except httpx.HTTPError as exc:
         return KeyCheck(UNAVAILABLE, f"Could not reach {provider.label} ({type(exc).__name__}).")

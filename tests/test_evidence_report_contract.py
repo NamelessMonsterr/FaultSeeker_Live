@@ -159,7 +159,7 @@ def verdict(reply):
     return a
 
 
-@pytest.mark.parametrize("confidence", [0.5, 1, 1.0, "0.5", " 0.9 ", 0.01])
+@pytest.mark.parametrize("confidence", [0.5, 1, 1.0, "0.5", " 0.9 "])
 def test_finite_confidence_inside_the_supported_range_is_accepted(confidence):
     a = verdict({KEY: ["evidence", confidence]})
     assert a.potentially_vulnerable_functions[KEY]["confidence_score"] == [float(confidence)]
@@ -172,7 +172,7 @@ def test_infinite_nonfinite_or_unsupported_confidence_is_rejected(confidence):
         verdict(reply)
 
 
-@pytest.mark.parametrize("confidence,stored", [(1.01, 0.0101), (2, 0.02), (90, 0.9), ("85", 0.85)])
+@pytest.mark.parametrize("confidence,stored", [(90, 0.9), ("85", 0.85)])
 def test_a_score_above_one_is_read_as_a_percentage(confidence, stored):
     """On a 0-1 scale there is no other reading for 85, and refusing it cost a candidate in run 919dde31b2624e1e."""
     a = verdict({KEY: ["evidence", confidence]})
@@ -225,3 +225,16 @@ def test_the_normalized_result_is_json_and_has_no_raw_objects():
     dumped = json.dumps(out)
     assert "confidence_score" not in dumped and "zzz" not in dumped and "deep" not in dumped
     assert all(isinstance(e, str) for r in out["ranking"] + out["candidates"] for e in r["evidence"])
+
+
+@pytest.mark.parametrize("score,normalized", [(0.01, 0.01), (1.01, 0.0101), (2, 0.02)])
+def test_low_scores_are_normalized_then_dropped(score, normalized):
+    a = verdict({KEY: ["evidence", score]})
+    assert a._verdict_confidence(score)[1] == pytest.approx(normalized)
+    assert KEY not in a.potentially_vulnerable_functions
+
+
+def test_weak_verdict_names_the_candidate_and_threshold():
+    a = verdict({KEY: ["weak evidence", 0.01]})
+    assert KEY not in a.potentially_vulnerable_functions
+    assert a.verdict_rejections[f"withdraw@{A1.lower()}: confidence below 0.5"] == 1

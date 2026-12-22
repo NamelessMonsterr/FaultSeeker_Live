@@ -2,6 +2,7 @@ import os
 import json
 import time
 import re
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Optional, Dict, Any, Tuple
 from faultseeker.core.config import FaultSeekerConfig
@@ -155,7 +156,13 @@ class FaultSeekerPipeline:
         print(f"   → Analyzing vulnerable functions...")
 
         # Stage 2b: In-Depth Function Analysis (LLM-driven, uses ranking output)
-        analysis_result = self.function_analyzer.run(forensics_result, txn_seq, txn_info, ranking_result)
+        from faultseeker.utils.agent import deadline
+
+        end = os.environ.get("FAULTSEEKER_SEGMENT_DEADLINE") or os.environ.get("FAULTSEKER_SEGMENT_DEADLINE")
+        self.function_analyzer.segment_deadline = float(end) if end else None
+        budget = deadline(self.function_analyzer.segment_deadline - time.monotonic()) if end else nullcontext()
+        with budget:
+            analysis_result = self.function_analyzer.run(forensics_result, txn_seq, txn_info, ranking_result)
 
         if not analysis_result:
             raise RuntimeError("Stage 2 (Function Analysis) failed to produce results")
@@ -173,6 +180,7 @@ class FaultSeekerPipeline:
             'potentially_vulnerable_functions': analysis_result.get('potentially_vulnerable_functions', []),
             'ranking_problem': analysis_result.get('ranking_problem', ''),
             'evidence_gaps': analysis_result.get('evidence_gaps', {}),
+            'resumed_from': analysis_result.get('resumed_from'),
             'coverage': analysis_result.get('coverage', {}),
             'function_results': analysis_result.get('function_results', []),
             'source_lookups': analysis_result.get('source_lookups', {}),
