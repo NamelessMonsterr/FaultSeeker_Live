@@ -211,6 +211,12 @@ class RunManager:
             self._write_meta(run)
             self._event(run, "Run accepted", "info")
             worker_env = self._worker_env(reg, provider, effective_key, rpc_url)
+            worker_env["FAULTSEEKER_RUN_ID"] = run.id
+            # Only explicitly configured cross-provider fallbacks receive their own server key.
+            for lane in reg.analysis_lanes(resolved.id)[1:]:
+                key = reg.resolve(lane).provider.api_key_env
+                if key and key != key_env:
+                    worker_env[key] = os.environ[key]
             if only_candidates:
                 # A diagnosis re-runs one candidate, not a chain: the worker analyses only these identities.
                 worker_env["FAULTSEEKER_ONLY_CANDIDATES"] = ",".join(str(c) for c in only_candidates)
@@ -574,6 +580,7 @@ class RunManager:
         if not records:
             return
         run.candidates = [{"identities": r.get("identities"), "ok": r.get("ok"), "reason": r.get("reason"),
+                           **{k: r[k] for k in ("failed_attempts", "failed_tokens", "model", "run_id") if k in r},
                            "tokens": r.get("tokens"), "finished_at": r.get("finished_at")} for r in records]
         if len(records) > run.candidates_pushed and history.enabled():
             # Only a successful push advances the counter: a failed one used to be skipped for good, so the off-box
@@ -752,6 +759,12 @@ class RunManager:
                 run.summary = {"failed_count": len(failures), "failures": failures,
                                "analyzed": len(outcomes) - len(failures)}
             self._settle(run)
+        # A single attempt may cover several identities. Charge it only once, in its original run.
+        costs = [{"identities": row["identities"], "tokens": row["failed_tokens"]}
+                 for row in run.candidates if row.get("run_id", run.id) == run.id and "failed_tokens" in row
+                 and (not row["ok"] or row.get("failed_attempts"))]
+        if costs:
+            run.summary = dict(run.summary or {}, failed_candidate_costs=costs)
 
     def _settle(self, run: Run):
         """The ONE place a terminal non-success state is made consistent: no stage stays 'active', the headline text no longer says the
@@ -818,6 +831,10 @@ class RunManager:
     def _classify_failure(self, run: Run, rc) -> dict:
         err = run.worker_error or {}
         message = err.get("message", "")
+        if err.get("type") == "AllProvidersDegraded":
+            return {"code": "all_providers_degraded",
+                    "message": run.redactor.clean(message) or "All configured analysis providers are degraded.",
+                    "hint": "Resume when a provider recovers or configure another analysis model."}
         if err.get("type") == "ProviderConfigError":
             return {"code": "provider_not_configured", "message": message,
                     "hint": "The operator needs to set the environment variables named above, then run again."}

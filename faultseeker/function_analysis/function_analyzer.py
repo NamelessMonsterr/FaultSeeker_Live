@@ -29,6 +29,7 @@ from faultseeker.utils.identity import IdentityError, parse_identity, resolve_id
 from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
                                                    selector_from_function_source)
 from faultseeker.utils.utils import build_agent
+from faultseeker.providers import load_registry
 
 
 # Maximum number of model requests permitted for one task-selection operation.
@@ -71,10 +72,19 @@ class _SegmentExpired(BaseException):
     """Escape inner model/tool retry handlers without recording an item failure."""
 
 
+class _CandidateExpired(BaseException):
+    """Interrupt a blocked tool without being swallowed by a task's error handler."""
+
+
+class AllProvidersDegraded(RuntimeError):
+    """No eligible model remains for this run."""
+
+
 class CandidateIncomplete(RuntimeError):
     """A candidate's task loop ended without an explicit completion signal (iteration limit, or stopped by an error)."""
 
-    def __init__(self, message, retryable=False):
+    def __init__(self, message, retryable=False, provider_kind=None):
+        self.provider_kind = provider_kind
         super().__init__(message)
         self.retryable = bool(retryable)
 
@@ -116,7 +126,6 @@ class FunctionAnalyzer:
                  carry_out=None,
                  carry_in=None,
                  carry_in_label=''):
-        self.txn_analyzer_model = model
         self.carry_out = carry_out or ''          # where this run keeps the candidates it finished
         self.carry_in = carry_in or ''            # the previous run's carry file, when this run resumes
         self.carry_in_label = carry_in_label or ''  # that run's id, for the report
@@ -130,20 +139,10 @@ class FunctionAnalyzer:
         self.vulnerability_prompts = VulnerabilityAnalysisPrompts()
         self.local_task_prompts = LocalTaskPrompts()
 
-        # Initialize agents with session prompts
-        self.reasoning_agent = build_agent(self.session_prompts.function_call_reasoning_init, model)
-        self.reasoning_agent._usage_label = 'stage2:reasoning'
-        self.generation_agent = build_agent(self.session_prompts.function_call_task_generation_init, model)
-        self.generation_agent._usage_label = 'stage2:generation'
-        self.processing_agent = build_agent(self.session_prompts.function_call_info_processing_init, model)
-        self.processing_agent._usage_label = 'stage2:processing'
-        self.organization_agent = build_agent(self.session_prompts.function_call_organization_init, model)
-        self.organization_agent._usage_label = 'stage2:organization'
-        self.children_call_filtering_agent = build_agent(self.session_prompts.function_call_children_call_filtering_init, model)
-        self.children_call_filtering_agent._usage_label = 'stage2:children-filter'
-        self.agent = build_agent("", model)
-        self.agent._usage_label = 'stage2:other'
-        
+        self._build_agents(model)
+        self._configured_lanes = load_registry().analysis_lanes(model)
+        self._lanes = self._configured_lanes.copy()
+
         self.task_tree = ''
         self.function_call_info_summary = {}
         self.current_task = ''
@@ -159,6 +158,22 @@ class FunctionAnalyzer:
         self.attempted_function_memo = []     # identities whose analysis was attempted at least once
         self.unresolved_failures = {}         # identity -> bounded, redacted error; removed when a retry succeeds
         self.evidence_gaps = {}               # identity -> what the analysis had to do without (e.g. no function source code)
+
+    def _build_agents(self, model):
+        self.txn_analyzer_model = model
+        # Initialize agents with session prompts
+        self.reasoning_agent = build_agent(self.session_prompts.function_call_reasoning_init, model)
+        self.reasoning_agent._usage_label = 'stage2:reasoning'
+        self.generation_agent = build_agent(self.session_prompts.function_call_task_generation_init, model)
+        self.generation_agent._usage_label = 'stage2:generation'
+        self.processing_agent = build_agent(self.session_prompts.function_call_info_processing_init, model)
+        self.processing_agent._usage_label = 'stage2:processing'
+        self.organization_agent = build_agent(self.session_prompts.function_call_organization_init, model)
+        self.organization_agent._usage_label = 'stage2:organization'
+        self.children_call_filtering_agent = build_agent(self.session_prompts.function_call_children_call_filtering_init, model)
+        self.children_call_filtering_agent._usage_label = 'stage2:children-filter'
+        self.agent = build_agent("", model)
+        self.agent._usage_label = 'stage2:other'
 
     def _get_function_call_depth(self, function_call):
         temp = function_call.rsplit('_',1)
@@ -1237,8 +1252,7 @@ class FunctionAnalyzer:
             if last_error is not None:
                 detail += f"; last error {type(last_error).__name__}: {last_error}"
 
-            # ProviderFailure subclasses ModelResponseError, but provider outages
-            # are terminal and must never make a candidate retryable.
+            # Transport failures use lane failover, never the formatting retry allowance.
             if isinstance(last_error, ProviderFailure):
                 retryable = False
             elif isinstance(last_error, CandidateIncomplete):
@@ -1250,7 +1264,9 @@ class FunctionAnalyzer:
 
             raise CandidateIncomplete(
                 detail,
-                retryable=retryable
+                retryable=retryable,
+                provider_kind=('deadline' if stopped == 'wall-clock' else
+                               last_error.kind if isinstance(last_error, ProviderFailure) else None),
             ) from None  # no chaining: the raw provider text stays out of tracebacks
 
     def _implementation_candidates(self, exclude=None):
@@ -1638,22 +1654,31 @@ class FunctionAnalyzer:
         return end is not None and time.monotonic() >= end
 
     @contextmanager
-    def _attempt_timer(self):
+    def _attempt_timer(self, seconds):
         """Interrupt even a blocked tool inside the Linux worker, outside checkpoint I/O."""
         end = getattr(self, 'segment_deadline', None)
-        if (end is None or not hasattr(signal, 'setitimer')
+        if (not hasattr(signal, 'setitimer')
                 or os.getenv('FAULTSEEKER_ISOLATED_RUN') != '1'
                 or threading.current_thread() is not threading.main_thread()):
             yield
             return
 
+        outer = remaining_seconds()
+        if end is not None:
+            outer = min(outer if outer is not None else float('inf'), end - time.monotonic())
+        segment_first = outer is not None and outer <= seconds
+
         def expired(signum, frame):
-            raise _SegmentExpired()
+            if segment_first:
+                raise _SegmentExpired()
+            raise _CandidateExpired()
 
         previous = signal.signal(signal.SIGALRM, expired)
         try:
-            signal.setitimer(signal.ITIMER_REAL, max(.000001, end - time.monotonic()))
+            signal.setitimer(signal.ITIMER_REAL, max(.000001, outer if segment_first else seconds))
             yield
+        except _CandidateExpired:
+            raise ProviderFailure('deadline', 'candidate wall-clock budget ended') from None
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
@@ -1671,6 +1696,8 @@ class FunctionAnalyzer:
             return
         try:
             yield pending
+        except AllProvidersDegraded:
+            raise
         except Exception as exc:
             self._record_item_error(pending, exc)
 
@@ -1685,6 +1712,10 @@ class FunctionAnalyzer:
         self._carry_append(self._candidate_record(identities, False, reason, 0))
 
     def _review_function_calls(self):
+        # The CLI may reuse the same analyzer for another transaction.
+        if hasattr(self, '_configured_lanes') and self._lanes != self._configured_lanes:
+            self._lanes = self._configured_lanes.copy()
+            self._build_agents(self._lanes[0])
         self.resume_at = None
         self.local_failures = set()
         self.selection_plan = None
@@ -2065,6 +2096,8 @@ class FunctionAnalyzer:
             # being retried forever across runs.
             'budget_raised': bool(getattr(self, '_budget_raised_attempt', False)),
             'tokens': int(tokens or 0),
+            'model': getattr(self, 'txn_analyzer_model', ''),
+            **({'run_id': os.environ['FAULTSEEKER_RUN_ID']} if os.getenv('FAULTSEEKER_RUN_ID') else {}),
             'finished_at': time.time(),
             'findings': findings,
             'evidence_gaps': {i: self.evidence_gaps[i] for i in identities if i in getattr(self, 'evidence_gaps', {})},
@@ -2331,52 +2364,63 @@ class FunctionAnalyzer:
 
         tokens_at_start = tokens_spent()
         self._budget_raised_attempt = bool(budget_raised)
-        # A deferred candidate gets ONE attempt at double the budget: enough for a complex contract the default budget
-        # cut short, bounded so a candidate that can never finish does not loop across runs.
         budget_seconds = self._candidate_budget_seconds(budget_raised)
-        attempt_limit = 1 if budget_raised else self.MAX_CANDIDATE_ATTEMPTS
-        for attempt in range(attempt_limit):
+        lanes = getattr(self, '_lanes', None)
+        failed_attempts = []
+
+        def persist(ok, reason):
+            record = self._candidate_record(identities, ok, reason, tokens_spent() - tokens_at_start)
+            record['failed_attempts'] = failed_attempts
+            record['failed_tokens'] = sum(row['tokens'] for row in failed_attempts)
+            self._carry_append(record)
+
+        # A provider failure removes one lane permanently. Formatting retries have
+        # a separate fixed allowance and cannot expand the provider list.
+        format_retries = 0 if budget_raised else self.MAX_CANDIDATE_ATTEMPTS - 1
+        while True:
+            left = remaining_seconds()
+            if self._segment_expired() or (left is not None and left <= 1):
+                self.resume_at = identities[0]
+                break
             attempts_used += 1
-
-            # Every attempt starts from the same pre-attempt baseline, not from
-            # partial state left by a previous failed attempt.
             self._restore_candidate_attempt_state(baseline)
-
             self.last_assessment = None
+            before = tokens_spent()
             try:
                 from faultseeker.utils import agent as _agent_module
                 _agent_module.begin_transcript()
-                with self._attempt_timer(), deadline(budget_seconds), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
+                label_scope = f"candidate({','.join(identities)[:40]})"
+                with (self._attempt_timer(budget_seconds), deadline(budget_seconds), _agent_module.candidate_requests(),
+                      self._candidate_scope(label_scope)):
                     self._function_analysis_init()
                     self._record_evidence_gaps()
-
+                    if remaining_seconds() <= 0:
+                        raise ProviderFailure("deadline", "candidate wall-clock budget ended")
             except _SegmentExpired:
                 self.resume_at = identities[0]
                 break
-            except ProviderFailure as exc:
-                if self._segment_expired():
-                    break
-                # A provider failure is retried a bounded number of times before the candidate is given up on: a null
-                # content or a 5xx is usually transient, and one of them used to end a 39-minute run at function 11 of 12.
-                last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
-                if attempt + 1 < attempt_limit:
-                    time.sleep(min(2 ** attempt, 8))
-                    continue
-                break
-
             except Exception as exc:  # noqa: BLE001 - model/tool failures are per-candidate
                 last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
-
+                failed_attempts.append({"model": getattr(self, 'txn_analyzer_model', ''),
+                                        "reason": last_detail, "tokens": tokens_spent() - before})
+                left = remaining_seconds()
+                if self._segment_expired() or (left is not None and left <= 1):
+                    self.resume_at = identities[0]
+                    break
+                kind = exc.kind if isinstance(exc, ProviderFailure) else getattr(exc, 'provider_kind', None)
+                if lanes and kind and kind != 'input_limit':
+                    failed = lanes.pop(0)
+                    print(f"         [analysis] degraded {failed}: {last_detail}", flush=True)
+                    if not lanes:
+                        break
+                    self._build_agents(lanes[0])
+                    self.agent._pin_analysis_model = True
+                    continue
                 if not isinstance(exc, (CandidateIncomplete, ModelResponseError)):
                     self.__dict__.setdefault('local_failures', set()).update(identities)
-                retryable = (
-                    isinstance(exc, CandidateIncomplete)
-                    and exc.retryable
-                )
-
-                if retryable and attempt + 1 < attempt_limit:
+                if isinstance(exc, CandidateIncomplete) and exc.retryable and format_retries:
+                    format_retries -= 1
                     continue
-
                 break
 
             else:
@@ -2385,7 +2429,7 @@ class FunctionAnalyzer:
                     self.unresolved_failures.pop(identity, None)
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
-                self._carry_append(self._candidate_record(identities, True, '', tokens_spent() - tokens_at_start))
+                persist(True, '')
                 self._budget_raised_attempt = False
                 return None
 
@@ -2410,15 +2454,18 @@ class FunctionAnalyzer:
 
         print(
             f"         ✗ Analysis of {label} failed ({last_detail}); "
-            f"{attempts_used} attempt(s) used "
-            f"(maximum {self.MAX_CANDIDATE_ATTEMPTS})."
+            f"{attempts_used} attempt(s) used."
         )
-        self._carry_append(self._candidate_record(identities, False, last_detail, tokens_spent() - tokens_at_start))
+        persist(False, last_detail)
         self._budget_raised_attempt = False
+        if lanes == []:
+            raise AllProvidersDegraded(
+                "Stage 2 (Function Analysis) incomplete. All configured analysis providers are degraded. "
+                f"{scrub_error(', '.join(identities), 150)} ({last_detail})"
+            )
         return last_detail
 
-    # A candidate that only ever failed on the provider is skipped, not fatal: the run finishes with a partial report that
-    # names it (coverage.failed and the report warning), instead of losing every other function's analysis.
+    # Preserve classification of provider failures carried from earlier runs.
     _PROVIDER_FAILURE_MARKERS = ('ProviderFailure', 'provider returned null content', 'provider returned an empty')
 
     def _provider_caused(self, detail) -> bool:

@@ -226,6 +226,39 @@ class Registry:
                 extra[name] = resolved
         return mode, value, extra
 
+    def analysis_lanes(self, primary, environ=None):
+        """Selected model first, then explicitly authorized, usable registry IDs in order.
+
+        Without an override, use only the selected provider's registered fallbacks.
+        Never infer permission to send transaction data to another endpoint.
+        """
+        env = os.environ if environ is None else environ
+        spec = self.find(primary)
+        if not spec:
+            return [primary]
+        provider = self.providers[spec.provider_id]
+        configured = env.get("FAULTSEEKER_ANALYSIS_FALLBACK_MODELS")
+        if configured is None:
+            choices = [m.id for name in provider.fallback_models for m in self.models.values()
+                       if m.provider_id == provider.id and m.model == name]
+        else:
+            choices = [name.strip().lower() for name in configured.split(",") if name.strip()]
+        if not choices:
+            return [spec.id]
+        enabled = {m.id for m in self.enabled(env)}
+        lanes = [spec.id]
+        seen = {(spec.provider_id, spec.model or _read_env(env, spec.model_env))}
+        for name in choices:
+            if name not in enabled:
+                continue
+            resolved = self.resolve(name, env)
+            key = resolved.provider.api_key_env
+            lane = (resolved.provider.id, resolved.model_id)
+            if lane not in seen and (not key or _read_env(env, key)):
+                lanes.append(name)
+                seen.add(lane)
+        return lanes
+
     def availability(self, environ: Optional[Mapping[str, str]] = None) -> List[Tuple[ModelSpec, Optional[str]]]:
         """Every model with None when it is usable, or the reason it is not (names env vars, never values)."""
         out = []

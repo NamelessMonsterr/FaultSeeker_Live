@@ -258,7 +258,7 @@ def test_api_null_content_outage_ends_failed_with_the_real_reason_and_no_result(
     c, run_id, run = run_scenario(make_client, "nullcheckforever")
     assert run["state"] == "failed", run
     err = run["error"]
-    assert err["code"] == "analysis_incomplete" and ID_FOO in err["message"]
+    assert err["code"] == "all_providers_degraded" and ID_FOO in err["message"]
     assert "provider failure" in err["message"] and "null content" in err["message"] and "iteration limit" not in err["message"]
     assert c.get(f"/api/runs/{run_id}/result").status_code in (404, 409)
 

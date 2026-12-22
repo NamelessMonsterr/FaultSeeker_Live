@@ -45,7 +45,7 @@ def _report_usage(completion, label=""):
     prompt = getattr(usage, "prompt_tokens", None)
     completion_tokens = getattr(usage, "completion_tokens", None)
     total = getattr(usage, "total_tokens", None)
-    if prompt is None and completion_tokens is None:
+    if total is None and prompt is None and completion_tokens is None:
         return
     global _TOKENS_SPENT
     _TOKENS_SPENT += int(total if total is not None else (prompt or 0) + (completion_tokens or 0))
@@ -143,6 +143,23 @@ def provider_stage(stage):
         _ATTEMPT_STAGE.reset(token)
 
 
+_CANDIDATE_SLOW_LIMIT = ContextVar("candidate_slow_limit", default=None)
+
+
+@contextmanager
+def candidate_requests():
+    """The candidate owns transport failover. Keep other stages' retry policies intact."""
+    try:
+        limit = float(os.getenv("FAULTSEEKER_ANALYSIS_SLOW_SECONDS", "90"))
+    except ValueError:
+        limit = 90
+    token = _CANDIDATE_SLOW_LIMIT.set(limit if math.isfinite(limit) and limit > 0 else 90)
+    try:
+        yield
+    finally:
+        _CANDIDATE_SLOW_LIMIT.reset(token)
+
+
 def _attempt_seconds(provider):
     seconds = float(getattr(provider, "timeout_seconds", 120))
     stage = _ATTEMPT_STAGE.get()
@@ -157,6 +174,8 @@ def _attempt_seconds(provider):
             override = 0
         if math.isfinite(override) and override > 0:
             seconds = override
+    if _CANDIDATE_SLOW_LIMIT.get() is not None:
+        seconds = min(seconds, _CANDIDATE_SLOW_LIMIT.get())
     left = remaining_seconds()
     return seconds if left is None else min(seconds, left)
 
@@ -378,6 +397,7 @@ class AbstractAgent(abc.ABC):
 
         single = _STRICT_SINGLE_PROVIDER_REQUEST.get()
         content_retries = 0 if single else len(CONTENT_RETRY_DELAYS)
+        candidate = _CANDIDATE_SLOW_LIMIT.get() is not None
         transient_retries = 0 if single else len(TRANSIENT_RETRY_DELAYS)
         content_used = transient_used = 0
 
@@ -391,7 +411,15 @@ class AbstractAgent(abc.ABC):
                 raise ProviderFailure("deadline", "the wall-clock budget for this stage ended before the provider answered")
             try:
                 provider = getattr(getattr(self, "resolved", None), "provider", None)
-                content = bounded_call(call, _attempt_seconds(provider))
+                seconds = _attempt_seconds(provider)
+                started = monotonic()
+                if candidate:
+                    with deadline(seconds):
+                        content = bounded_call(call, seconds)
+                else:
+                    content = bounded_call(call, seconds)
+                if candidate and monotonic() - started >= seconds:
+                    raise TimeoutError
             except TimeoutError:
                 self.memory.append({"role": "assistant", "content": ""})
                 raise ProviderFailure("deadline", "provider request timed out") from None
@@ -399,6 +427,9 @@ class AbstractAgent(abc.ABC):
                 traceback.print_exc()
                 label, status, transient = describe_provider_exception(exc)
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
+                if candidate:
+                    self.memory.append({"role": "assistant", "content": ""})
+                    raise ProviderFailure("call_failed", f"the provider call failed ({label})") from None
                 if not single and status == 429 and getattr(provider, 'switch_model_on_rate_limit', False) \
                         and transient_used == 0 and self._switch_to_fallback_model(label):
                     # The cap is per model, so another model has its own capacity right now: switching beats waiting
@@ -524,6 +555,8 @@ class AbstractAgent(abc.ABC):
         produced which work, and it never invents a model the registry does not name.
         """
         provider = getattr(getattr(self, "resolved", None), "provider", None)
+        if getattr(self, "_pin_analysis_model", False):
+            return False
         candidates = list(getattr(provider, "fallback_models", []) or [])
         if not candidates:
             return False
@@ -576,7 +609,11 @@ class AbstractAgent(abc.ABC):
         failure_message = None
         for attempt in range(len(CONTENT_RETRY_DELAYS) + 1):
             if attempt:
-                sleep(CONTENT_RETRY_DELAYS[attempt - 1])
+                delay = CONTENT_RETRY_DELAYS[attempt - 1]
+                left = remaining_seconds()
+                if left is not None and left <= delay:
+                    raise ProviderFailure("deadline", "wall-clock budget ended before a JSON retry")
+                sleep(delay)
                 retry_message = (
                     user_message
                     + "\n\nYour previous reply did not satisfy the required JSON response "
@@ -753,14 +790,19 @@ class GPTAgent(AbstractAgent):
             extra = {}
             if remaining_seconds() is not None or _ATTEMPT_STAGE.get():
                 # Pacing may have consumed part of the enclosing deadline.
-                extra['timeout'] = max(0.001, _attempt_seconds(provider))
+                seconds = _attempt_seconds(provider)
+                if seconds <= 0:
+                    raise TimeoutError
+                extra['timeout'] = seconds
             completion = self._client.chat.completions.create(
                 messages=self._drop_empty_system(self._truncate_history(self.memory)),
                 model=self.model,
                 **self._request_params(temperature),
                 **extra
             )
-            _report_usage(completion, getattr(self, '_usage_label', '') or '')
+            # A late SDK reply must not charge the next candidate's running total.
+            if _CANDIDATE_SLOW_LIMIT.get() is None or remaining_seconds() > 0:
+                _report_usage(completion, getattr(self, '_usage_label', '') or '')
             choices = getattr(completion, 'choices', None)
             return choices[0].message.content if choices else None       # no choices counts as no content
         return self._chat_strict(user_message, call)

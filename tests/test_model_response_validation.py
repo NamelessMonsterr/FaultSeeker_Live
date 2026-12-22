@@ -729,7 +729,7 @@ def exposed(c, run_id):
 
 
 @pytest.mark.parametrize("scenario", ["tasklist", "taskstring", "taskmissing", "tasktype", "taskoutage", "infolist", "infotext"])   # taskoutage: provider failure
-def test_api_malformed_model_output_ends_failed_with_analysis_incomplete_and_no_result(
+def test_api_invalid_output_or_outage_ends_failed_with_no_result(
     make_client, monkeypatch, scenario
 ):
     # These worker/API scenarios may exercise ordinary query_json content retries.
@@ -739,8 +739,12 @@ def test_api_malformed_model_output_ends_failed_with_analysis_incomplete_and_no_
 
     c, run_id, run = run_scenario(make_client, scenario)
     assert run["state"] == "failed", run
-    assert run["error"]["code"] == "analysis_incomplete" and f"foo@{fakes.A}" in run["error"]["message"]
-    assert "provider key, quota and availability" in run["error"]["hint"]
+    if scenario == "taskoutage":
+        assert run["error"]["code"] == "all_providers_degraded"
+        assert run["summary"]["failures"][0]["identity"] == f"foo@{fakes.A}"
+    else:
+        assert run["error"]["code"] == "analysis_incomplete" and f"foo@{fakes.A}" in run["error"]["message"]
+        assert "provider key, quota and availability" in run["error"]["hint"]
     assert c.get(f"/api/runs/{run_id}/result").status_code in (404, 409)
     from faultseeker.server import settings
     assert not (settings.RUNS_DIR / run_id / "result.json").exists()
