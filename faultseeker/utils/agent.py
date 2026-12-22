@@ -1,5 +1,6 @@
 import abc
 import math
+import re
 import ast
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -111,6 +112,7 @@ class _ChatReply(NamedTuple):
     response: object
     text: object
     finish: object
+    cap: object
 
 
 def _report_usage(completion, label=""):
@@ -292,7 +294,7 @@ def stage_attempt(stage, model, operation, **metrics):
     start = monotonic()
     outcome = "failed"
     if stage == "classify":
-        metrics.update(prompt_tokens=None, completion_tokens=None)
+        metrics.update(prompt_tokens=None, completion_tokens=None, _role_map=operation == "address_roles")
         token = _CLASSIFY_METRICS.set(metrics)
     try:
         yield metrics
@@ -303,7 +305,7 @@ def stage_attempt(stage, model, operation, **metrics):
         if stage == "classify":
             reason = {"deadline": "timeout", "input_limit": "input_limit", "runaway_output": "disproportionate",
                       "truncated": "truncated"}.get(exc.kind, "provider_error")
-            if exc.kind in ("oversized", "workers_busy", "call_budget", "pacing_deadline"):
+            if exc.kind in ("verbosity", "oversized", "workers_busy", "call_budget", "pacing_deadline"):
                 reason = exc.kind
             if exc.status:
                 reason = f"http_{exc.status}"
@@ -320,6 +322,8 @@ def stage_attempt(stage, model, operation, **metrics):
         if stage == "classify":
             metrics.setdefault("reason", None if outcome == "ok" else "provider_error")
             metrics.pop("_model_limit", None)
+            metrics.pop("_role_map", None)
+            metrics.pop("_cutoff", None)
             _CLASSIFY_METRICS.reset(token)
         if os.getenv("FAULTSEEKER_ISOLATED_RUN") == "1":
             from faultseeker.server.worker import emit
@@ -327,23 +331,94 @@ def stage_attempt(stage, model, operation, **metrics):
                       outcome=outcome, latency_ms=round((monotonic() - start) * 1000, 2), **metrics))
 
 
+def item_coverage(requested, received):
+    """Count distinct requested identities only. Aliases must be resolved by the caller."""
+    required = set(requested)
+    matched = required.intersection(key for key in received if isinstance(key, str))
+    return {"entries": len(matched), "candidates": len(required)}
+
+
+def _structured_reply(text, expect):
+    """Decode the first JSON document, retaining whole Python-literal compatibility."""
+    metrics = _CLASSIFY_METRICS.get()
+    roles = metrics and metrics.get("_role_map")
+
+    def unique_ids(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ModelResponseError("duplicate role IDs")
+        return result
+
+    decoder = json.JSONDecoder(object_pairs_hook=unique_ids if roles else None)
+    body = AbstractAgent._unfence(text)
+    # Do not extract a nested JSON fragment from a valid legacy Python literal.
+    if not roles and text.strip().startswith(("{", "[", "(", "```")):
+        try:
+            value = AbstractAgent._literal(body)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if isinstance(value, expect):
+                return value
+            raise ModelResponseError("the model reply has the wrong JSON type")
+
+    for match in re.finditer(r"{" if roles else r"[{\[]", text):
+        try:
+            value, _ = decoder.raw_decode(text, match.start())
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(value, expect):
+            raise ModelResponseError("the model reply has the wrong JSON type")
+        return value
+    if roles and metrics.get("_cutoff"):
+        raise ProviderFailure(metrics["_cutoff"], "No complete role object before the provider stopped")
+    if metrics is not None and not (roles and body.startswith("[")):
+        metrics["reason"] = "malformed_json"
+    raise ModelResponseError(f"the model reply is not valid JSON ({len(text)} characters)")
+
+
+def _runaway(content, prompt, completion, prompt_chars):
+    if prompt is not None and completion is not None:
+        return completion > 1024 and completion > 6 * prompt
+    return isinstance(content, str) and len(content) > 6144 and len(content) > 6 * prompt_chars
+
+
+def _truncated(finish):
+    return str(finish).lower() in ("length", "max_tokens", "max_output_tokens", "max_completion_tokens")
+
+
+def _check_output(reply, prompt_chars):
+    if _CLASSIFY_METRICS.get() is not None:
+        return _check_classify_output(reply.text, reply.finish)
+    usage = getattr(reply.response, "usage", None)
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    if _truncated(reply.finish):
+        raise ProviderFailure("truncated", "Provider stopped before finishing the reply")
+    if reply.cap is not None and completion is not None and completion >= reply.cap:
+        raise ProviderFailure("output_limit", "Provider reached the request output cap")
+    if _runaway(reply.text, prompt, completion, prompt_chars):
+        raise ProviderFailure("runaway_output", "Disproportionate provider reply")
+
+
 def _check_classify_output(content, finish_reason):
-    """Reject truncation and runaway output before even a syntactically valid answer can be used."""
+    """Only role maps may recover a complete, fully validated object at a cutoff."""
     metrics = _CLASSIFY_METRICS.get()
     if metrics is None:
         return
     cap = metrics["output_cap"]
     prompt, completion = metrics["prompt_tokens"], metrics["completion_tokens"]
-    truncated = str(finish_reason).lower() in ("length", "max_tokens", "max_output_tokens")
+    truncated = _truncated(finish_reason)
     over_cap = completion is not None and completion >= cap
-    # A short prompt can legitimately produce a much longer structured answer.
-    # With metered usage, text length must never override the token test.
-    if prompt is not None and completion is not None:
-        disproportionate = completion > 1024 and completion > 6 * prompt
-    else:
-        # Without full usage, protect the parser using the same two tests in characters.
-        disproportionate = (isinstance(content, str) and len(content) > 6144
-                            and len(content) > 6 * metrics["prompt_chars"])
+    disproportionate = _runaway(content, prompt, completion, metrics["prompt_chars"])
+    # A cap or length stop can land in prose following a complete map.
+    # Defer the decision to the role parser, preserving the over-cap guard.
+    if metrics.get("_role_map") and (completion == cap or (truncated and not over_cap)):
+        kind = "verbosity" if completion == cap else "truncated"
+        if not isinstance(content, str) or not content.strip():
+            raise ProviderFailure(kind, "No role object before the provider stopped")
+        metrics["_cutoff"] = kind
+        return
     if disproportionate:
         if prompt is None or completion is None:
             raise ProviderFailure("oversized", "Oversized unmetered classify reply")
@@ -591,7 +666,7 @@ class AbstractAgent(abc.ABC):
                     content = bounded_call(call, seconds)
                 if isinstance(content, _ChatReply):
                     _report_usage(content.response, getattr(self, "_usage_label", "") or "")
-                    _check_classify_output(content.text, content.finish)
+                    _check_output(content, len(user_message))
                     content = content.text
             except ProviderFailure:
                 self.memory.append({"role": "assistant", "content": ""})
@@ -609,6 +684,13 @@ class AbstractAgent(abc.ABC):
                 if _ATTEMPT_STAGE.get() == "classify":
                     self.memory.append({"role": "assistant", "content": ""})
                     kind = "deadline" if "timeout" in label.lower() or status == 408 else "call_failed"
+                    if (status in (400, 422) and (_CLASSIFY_METRICS.get() or {}).get("_role_map")
+                            and not getattr(self, "_role_text_only", False)
+                            and "response_format" in _body_prefix(exc, 512).lower()
+                            and isinstance(self, GPTAgent) and "response_format" in self._request_params(0)
+                            and "response_format" not in self.resolved.extra_params):
+                        self._role_text_only = True
+                        kind = "unsupported_format"
                     raise ProviderFailure(kind, f"the provider call failed ({label})", status=status) from None
                 traceback.print_exc()
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
@@ -817,28 +899,12 @@ class AbstractAgent(abc.ABC):
             # Keep ProviderFailure behavior unchanged; only structured parsing/type
             # failures below are eligible for these re-asks.
             text = self._send_message_strict(retry_message, temperature)
-            body = self._unfence(text)
-
             try:
-                value = json.loads(body)
-            except ValueError:
-                try:
-                    value = ast.literal_eval(body)
-                except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
-                    failure_message = (
-                        f"the model reply is not valid JSON "
-                        f"(expected {wanted}, {len(text)} characters)"
-                    )
-                    continue
-
-            if not isinstance(value, expect):
-                failure_message = (
-                    f"the model reply has the wrong JSON type: expected {wanted}, "
-                    f"got {type(value).__name__}"
-                )
-                continue
-
-            return value
+                return _structured_reply(text, expect)
+            except ProviderFailure:
+                raise
+            except ModelResponseError as exc:
+                failure_message = str(exc)
 
         raise ModelResponseError(
             "the model reply remained unusable after "
@@ -854,36 +920,13 @@ class AbstractAgent(abc.ABC):
         The caller owns the aggregate retry budget.
         """
         expect = tuple(expect) if isinstance(expect, (tuple, list)) else (expect,)
-        wanted = " or ".join(t.__name__ for t in expect)
-
         token = _STRICT_SINGLE_PROVIDER_REQUEST.set(True)
         try:
             text = self._send_message_strict(user_message, temperature)
         finally:
             _STRICT_SINGLE_PROVIDER_REQUEST.reset(token)
 
-        body = self._unfence(text)
-
-        try:
-            try:
-                value = json.loads(body)
-            except ValueError:
-                value = ast.literal_eval(body)
-        except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
-            if _CLASSIFY_METRICS.get() is not None:
-                _CLASSIFY_METRICS.get()["reason"] = "malformed_json"
-            raise ModelResponseError(
-                f"the model reply is not valid structured data "
-                f"(expected {wanted}, {len(text)} characters)"
-            ) from None
-
-        if not isinstance(value, expect):
-            raise ModelResponseError(
-                f"the model reply has the wrong JSON type: expected {wanted}, "
-                f"got {type(value).__name__}"
-            )
-
-        return value
+        return _structured_reply(text, expect)
 
     def query(self, user_message: str, temperature = 0, format='json') -> str:
         """Legacy, lenient: with format='json' the reply may come back as raw text or a list of lines when it cannot be
@@ -923,11 +966,12 @@ class OllmaAgent(AbstractAgent):
             metrics = _CLASSIFY_METRICS.get()
             if metrics is not None:
                 options["num_predict"] = metrics["output_cap"]
-            response = send(model=self.model, messages=messages, options=options)
+            extra = {"format": "json"} if metrics and metrics.get("_role_map") else {}
+            response = send(model=self.model, messages=messages, options=options, **extra)
             content = response['message']['content']
             usage = SimpleNamespace(prompt_tokens=response.get("prompt_eval_count"),
                                     completion_tokens=response.get("eval_count"))
-            return _ChatReply(SimpleNamespace(usage=usage), content, response.get("done_reason"))
+            return _ChatReply(SimpleNamespace(usage=usage), content, response.get("done_reason"), options.get("num_predict"))
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message: str, temperature = 0.3) -> str:
@@ -974,6 +1018,9 @@ class GPTAgent(AbstractAgent):
                 params[key] = value
         metrics = _CLASSIFY_METRICS.get()
         if metrics is not None:
+            if (metrics.get("_role_map") and not getattr(self, "_role_text_only", False)
+                    and self.resolved.provider.id in ("nvidia", "google", "openai", "deepseek")):
+                params.setdefault("response_format", {"type": "json_object"})
             key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
             metrics["output_cap"] = min(metrics["output_cap"], params.get(key, metrics["output_cap"]))
             params[key] = metrics["output_cap"]
@@ -997,16 +1044,20 @@ class GPTAgent(AbstractAgent):
                 if seconds <= 0:
                     raise TimeoutError
                 extra['timeout'] = seconds
+            params = self._request_params(temperature)
             completion = self._client.chat.completions.create(
                 messages=self._drop_empty_system(self._truncate_history(self.memory)),
                 model=self.model,
-                **self._request_params(temperature),
+                **params,
                 **extra
             )
             choices = getattr(completion, 'choices', None)
             choice = choices[0] if choices else None
             content = choice.message.content if choice else None
-            return _ChatReply(completion, content, getattr(choice, "finish_reason", None))
+            cap = params.get("max_completion_tokens", params.get("max_tokens"))
+            if cap is None and self.budget and self.budget.sources.get("output_reserve_tokens") == "registry limits.max_output_tokens":
+                cap = self.budget.output_reserve_tokens
+            return _ChatReply(completion, content, getattr(choice, "finish_reason", None), cap)
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message, temperature=0):

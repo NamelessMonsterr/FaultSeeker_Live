@@ -28,9 +28,10 @@ def setup(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("GEMINI_API_KEY", "offline")
     monkeypatch.setattr(agent, "_RATE_SLOTS", {})
     monkeypatch.setattr(runs.settings, "RUNS_DIR", tmp_path)
-    state = SimpleNamespace(calls=[], limits=[], release=threading.Event(), backup=answer, primary=answer)
+    state = SimpleNamespace(calls=[], limits=[], requests=[], release=threading.Event(), backup=answer, primary=answer)
 
     def request(lane, **kw):
+        state.requests.append(kw)
         state.calls.append((lane, kw["timeout"]))
         state.limits.append(kw.get("max_tokens"))
         return (state.primary if lane == PRIMARY else state.backup)()
@@ -199,29 +200,64 @@ def test_6000_completion_tokens_fail_over_even_with_valid_roles(setup):
     ("stop", 790, 256),        # exactly at the cap even though JSON parses
     ("stop", 80, 220),         # small completion despite a high ratio
 ])
-def test_output_guard_rejects_before_parsing(setup, reason, prompt, completion):
-    def suspicious():
-        result = answer()
+def test_complete_role_object_survives_stop_or_cap(setup, reason, prompt, completion):
+    reply = '{"a1":["lending"]}'
+
+    def respond():
+        result = answer(reply)
         result.choices[0].finish_reason = reason
         if prompt is not None:
             result.usage = SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion)
         return result
 
-    setup.primary = suspicious
-    setup.c.run("offline", "avax")
+    setup.primary = respond
+    result = setup.c.run("offline", "avax")
+    request, = setup.requests
+    batch = json.loads(request["messages"][-1]["content"].split("The addresses are as follows:")[1])
+    assert [item["id"] for item in batch] == list(json.loads(reply)) == ["a1"]
+    assert result["inspected_address"][batch[0]["address"]]["role"] == ["lending"]
     rows = setup.record()["stage_attempts"]["classify"]
-    expected = [(PRIMARY, "output_limit" if completion == 256 else "failed")]
-    if reason == "length":
-        expected.extend([(PRIMARY, "failed"), (BACKUP, "ok")])
-        assert setup.limits == [256, 512, 256]
-    elif completion == 256:
-        expected.append((PRIMARY, "ok"))
-        assert setup.limits == [256, 512]
-    else:
-        expected = [(PRIMARY, "ok")]
-        assert setup.limits == [256]
-    assert [(r["model"], r["outcome"]) for r in rows] == expected
+    assert setup.limits == [256]
+    assert [(r["model"], r["outcome"], r["reason"]) for r in rows] == [(PRIMARY, "ok", None)]
+    assert rows[0]["output_cap"] == 256
     assert rows[0]["completion_tokens"] == completion and rows[0]["prompt_tokens"] == prompt
+
+
+@pytest.mark.parametrize("text,reasons", [
+    ('{"a1":["stablecoin"]}', ["invalid_response"]),
+    ('{"a1":["stablecoin"],"a2":[', ["verbosity", "verbosity"]),
+])
+def test_capped_noncovering_reply_fails_over(setup, text, reasons):
+    four_roles(setup)
+    bad = role_reply(768)
+    bad.choices[0].message.content = text
+    bad.choices[0].finish_reason = "length"
+    setup.primary = lambda: bad
+    setup.backup = lambda: role_reply(58)
+    result = setup.c.run("offline", "avax")
+    rows = setup.record()["stage_attempts"]["classify"]
+    assert [(r["model"], r["outcome"], r["reason"]) for r in rows] == [
+        (PRIMARY, "failed", why) for why in reasons] + [(BACKUP, "ok", None)]
+    assert setup.limits == [768] * len(rows)
+    assert all(r["completion_tokens"] == r["output_cap"] == 768 for r in rows[:-1])
+    assert all(result["inspected_address"][addr(i)]["role"] == ["lending"] for i in range(1, 5))
+
+
+@pytest.mark.parametrize("used,cap,outcome,reason", [
+    (31, 768, "failed", "truncated"),
+    (1276, 1536, "failed", "truncated"),
+    (768, 768, "output_limit", "cap_hit"),
+    (None, 768, "failed", "unknown"),
+])
+def test_attempt_label_evidence_survives_reload(setup, used, cap, outcome, reason):
+    print(runs.MARKER + " " + json.dumps(dict(
+        event="stage_attempt", stage="classify", operation="address_roles", model=PRIMARY,
+        latency_ms=40, outcome="output_limit", reason="cap_hit", completion_tokens=used, output_cap=cap)))
+    row, = setup.record()["stage_attempts"]["classify"]
+    assert (row["outcome"], row["reason"]) == (outcome, reason)
+    assert (row["completion_tokens"], row["output_cap"]) == (used, cap)
+    if outcome == "failed":
+        assert (row["original_outcome"], row["original_reason"]) == ("output_limit", "cap_hit")
 
 
 def test_four_roles_then_one_with_separate_caps_and_usage(setup):
@@ -229,7 +265,8 @@ def test_four_roles_then_one_with_separate_caps_and_usage(setup):
         setup.c.address_to_be_inspected[addr(i)] = {"function_calls": {f"f{i}()": 1}, "label": ""}
 
     def normal():
-        result = answer(json.dumps({f"a{i}": ["lending"] for i in range(1, 5)}))
+        size = 4 if len(setup.calls) == 1 else 1
+        result = answer(json.dumps({f"a{i}": ["lending"] for i in range(1, size + 1)}))
         result.usage = SimpleNamespace(prompt_tokens=916, completion_tokens=180)
         return result
 
@@ -384,9 +421,15 @@ def four_roles(setup):
         setup.c.address_to_be_inspected[addr(i)] = {"function_calls": {f"f{i}()": 1}, "label": ""}
 
 
-def role_reply(tokens, prompt=489):
-    result = answer(json.dumps({f"a{i}": ["lending"] for i in range(1, 5)}))
+def role_reply(tokens, prompt=489, size=4):
+    result = answer(json.dumps({f"a{i}": ["lending"] for i in range(1, size + 1)}))
     result.usage = SimpleNamespace(prompt_tokens=prompt, completion_tokens=tokens)
+    return result
+
+
+def unfinished(tokens, prompt=489):
+    result = role_reply(tokens, prompt)
+    result.choices[0].message.content = 'Explanation... {"a1":'
     return result
 
 
@@ -411,16 +454,17 @@ def test_legacy_four_role_cap_retries_same_lane(setup, monkeypatch):
 
     def respond():
         clock.now += 34.33515
-        return role_reply(512 if len(setup.calls) == 1 else 704)
+        return unfinished(512) if len(setup.calls) == 1 else role_reply(504)
 
     setup.primary = setup.backup = respond
     result = setup.c.run("offline", "avax")
     assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY]
-    assert setup.limits == [512, 1024]
+    assert setup.limits == [512, 512]
     assert len(result["inspected_address"]) == 4
     rows = setup.record()["stage_attempts"]["classify"]
-    assert [r["outcome"] for r in rows] == ["output_limit", "ok"]
-    assert [r["output_cap"] for r in rows] == [512, 1024]
+    assert [r["outcome"] for r in rows] == ["failed", "ok"]
+    assert [r["reason"] for r in rows] == ["verbosity", None]
+    assert [r["output_cap"] for r in rows] == [512, 512]
     assert rows[0]["prompt_chars"] == 1409 and rows[0]["latency_ms"] == 34335.15
     assert rows[0]["prompt_tokens"] == 489 and rows[0]["completion_tokens"] == 512
 
@@ -468,7 +512,7 @@ def test_role_cap_transmitted_and_recorded_for_each_batch_size(setup, size, limi
     four_roles(setup)
     for i in range(size + 1, 5):
         del setup.c.address_to_be_inspected[addr(i)]
-    setup.primary = setup.backup = lambda: role_reply(176 * size)
+    setup.primary = setup.backup = lambda: role_reply(176 * size, size=size)
     setup.c.run("offline", "avax")
     assert setup.limits == [limit]
     rows = setup.record()["stage_attempts"]["classify"]
@@ -477,15 +521,19 @@ def test_role_cap_transmitted_and_recorded_for_each_batch_size(setup, size, limi
     ]
 
 
-def test_each_lane_gets_one_growth_retry_and_starts_at_batch_cap(setup):
+def test_each_lane_gets_one_terse_retry_at_batch_cap(setup):
     four_roles(setup)
-    setup.primary = setup.backup = lambda: role_reply(setup.limits[-1], prompt=916)
+    setup.primary = setup.backup = lambda: unfinished(setup.limits[-1], prompt=916)
     with pytest.raises(agent.ProviderFailure) as err:
         setup.c.run("offline", "avax")
     record = setup.record(err.value)
     assert record["error"]["code"] == "all_providers_degraded"
-    assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY, BACKUP, BACKUP]
-    assert setup.limits == [768, 1536, 768, 1536]
+    assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY, BACKUP, BACKUP] * 3
+    assert setup.limits == [768] * 4 + [384] * 4 + [256] * 4
+    assert [r["reason"] for r in record["stage_attempts"]["classify"]] == ["verbosity"] * 12
+    for start in (0, 4, 8):
+        first, retry, other, other_retry = [r["messages"] for r in setup.requests[start:start + 4]]
+        assert first == other and retry == other_retry and first != retry
     assert [r["output_cap"] for r in record["stage_attempts"]["classify"]] == setup.limits
 
 
@@ -501,21 +549,34 @@ def test_new_capped_operation_needs_no_name_specific_rule(setup):
     assert setup.limits == [320, 640]
 
 
-def test_real_four_role_retry_under_cap_is_accepted(setup):
+@pytest.fixture
+def historical_cap(monkeypatch):
+    """Replay archived 1536-token guard inputs independently of current request sizing."""
+    from faultseeker.forensics import address_classifier
+    original = address_classifier.classify_call
+
+    def replay(client, operation, prompt, cap, invoke, **kwargs):
+        assert operation == "address_roles" and cap == 768
+        return original(client, operation, prompt, 1536, invoke, **kwargs)
+
+    monkeypatch.setattr(address_classifier, "classify_call", replay)
+
+
+def test_real_four_role_retry_under_cap_is_accepted(setup, historical_cap):
     four_roles(setup)
-    completions = iter([768, 1276])
-    setup.primary = lambda: role_reply(next(completions), prompt=489)
+    setup.primary = lambda: unfinished(1536) if len(setup.calls) == 1 else role_reply(1276, prompt=489)
     setup.backup = lambda: role_reply(31)
     setup.c.run("offline", "avax")
     rows = setup.record()["stage_attempts"]["classify"]
     assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY]
-    assert setup.limits == [768, 1536]
+    assert setup.limits == [1536, 1536]
+    assert [r["completion_tokens"] for r in rows] == [1536, 1276]
     assert [(r["outcome"], r["reason"]) for r in rows] == [
-        ("output_limit", "cap_hit"), ("ok", None)]
+        ("failed", "verbosity"), ("ok", None)]
 
 
 @pytest.mark.parametrize("case,reason,outcome", [
-    ("cap", "cap_hit", "output_limit"),
+    ("cap", "verbosity", "failed"),
     ("length", "truncated", "failed"),
     ("malformed", "malformed_json", "failed"),
     ("bad_shape", "invalid_response", "failed"),
@@ -533,6 +594,8 @@ def test_specific_classify_rejection_in_history(setup, case, reason, outcome):
             return setup.silent()
         reply = role_reply({"cap": 768, "over_cap_runaway": 6132}.get(case, 31),
                            prompt=790 if case == "over_cap_runaway" else 489)
+        if case in ("length", "cap"):
+            reply.choices[0].message.content = '{"a1":'
         if case == "length":
             reply.choices[0].finish_reason = "length"
         elif case == "malformed":
@@ -554,9 +617,9 @@ def test_specific_classify_rejection_in_history(setup, case, reason, outcome):
 
 
 @pytest.mark.parametrize("tokens,reason", [(1080, None), (1081, "disproportionate")])
-def test_four_address_ratio_boundary_below_cap(setup, tokens, reason):
+def test_four_address_ratio_boundary_below_cap(setup, tokens, reason, historical_cap):
     four_roles(setup)
-    setup.primary = lambda: role_reply(768 if len(setup.calls) == 1 else tokens, prompt=180)
+    setup.primary = lambda: unfinished(1536) if len(setup.calls) == 1 else role_reply(tokens, prompt=180)
     setup.backup = lambda: role_reply(100)
     setup.c.run("offline", "avax")
     row = setup.record()["stage_attempts"]["classify"][1]
@@ -612,16 +675,16 @@ def test_guard_floor_multiple_and_cap_precedence(setup, prompt, completion, cap,
     assert row["outcome"] == {None: "ok", "cap_hit": "output_limit", "disproportionate": "failed"}[reason]
 
 
-def test_attempt_limit_spans_growth_and_fallback(setup, monkeypatch):
+def test_attempt_limit_spans_terse_retry_and_fallback(setup, monkeypatch):
     monkeypatch.setenv("FAULTSEEKER_CALL_MAX_ATTEMPTS", "2")
-    setup.primary = lambda: role_reply(setup.limits[-1])
+    setup.primary = lambda: unfinished(setup.limits[-1])
     with pytest.raises(agent.ProviderFailure) as exc:
         setup.c.run("offline", "avax")
     assert exc.value.kind == "call_budget"
     assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY]
 
 
-def test_truncated_at_model_ceiling_resizes_roles(setup):
+def test_truncated_at_model_ceiling_reasks_whole_batch(setup):
     from dataclasses import replace
     four_roles(setup)
     model = setup.c.agent
@@ -633,12 +696,14 @@ def test_truncated_at_model_ceiling_resizes_roles(setup):
             reply.choices[0].message.content = '{"a1":'
             reply.choices[0].finish_reason = "length"
             return reply
-        return answer('{"a1":["lending"], "a2":["lending"]}')
+        return role_reply(58)
 
     setup.primary = respond
-    setup.c.run("offline", "avax")
-    assert setup.limits == [768, 384, 384]
-    assert [m for m, _ in setup.calls] == [PRIMARY] * 3
+    result = setup.c.run("offline", "avax")
+    assert len(result["inspected_address"]) == 4
+    assert setup.limits == [768, 768]
+    assert [m for m, _ in setup.calls] == [PRIMARY] * 2
+    assert all('"a4"' in req["messages"][-1]["content"] for req in setup.requests)
 
 
 def test_pacing_precedes_classify_attempt(setup, monkeypatch):

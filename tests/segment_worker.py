@@ -1,4 +1,5 @@
 """Offline worker with deterministic candidate durations and real checkpoint I/O."""
+import json
 import os
 import time
 from types import SimpleNamespace
@@ -10,7 +11,9 @@ from faultseeker.server import worker
 
 def main():
     fakes.install("ok", setattr)
-    fakes.SCENARIOS["ok"] = ([(f"item{i:03d}", fakes.A) for i in range(361)], [], set(), set(), set())
+    candidates = [(f"item{i:03d}", fakes.A) for i in range(361)]
+    fakes.SCENARIOS["ok"] = (candidates, [], set(), set(), set())
+    fakes.RANK["ok"] = json.dumps([f"{name}_{address}" for name, address in candidates])
     end = float(os.environ["FAULTSEEKER_SEGMENT_DEADLINE"])
     now = [end - 121 if os.environ.get("TEST_SEGMENT") else end - 400]
     module.time = SimpleNamespace(monotonic=lambda: now[0], time=time.time, sleep=time.sleep)

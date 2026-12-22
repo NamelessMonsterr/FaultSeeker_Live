@@ -50,6 +50,26 @@ class BusyError(Exception):
         self.active_id, self.started_at = active_id, started_at
 
 
+def _check_attempt_label(row):
+    """Correct limit labels without losing the worker's evidence on reload."""
+    outcome, reason = row.get("outcome"), row.get("reason")
+    if outcome != "output_limit" and reason not in ("cap_hit", "truncated"):
+        if outcome == "failed" and not reason:
+            row["reason"] = "unknown"
+        return
+    used, cap = row.get("completion_tokens"), row.get("output_cap")
+    if type(used) is int and used >= 0 and type(cap) is int and cap > 0:
+        corrected = ("output_limit", "cap_hit") if used >= cap else ("failed", "truncated")
+    elif outcome == "output_limit" or reason == "cap_hit":
+        corrected = ("failed", "unknown")
+    else:
+        return  # Explicit truncation without usage is still evidence.
+    if (outcome, reason) != corrected:
+        row.setdefault("original_outcome", outcome or "unknown")
+        row.setdefault("original_reason", reason or "unknown")
+        row["outcome"], row["reason"] = corrected
+
+
 class Run:
     def __init__(self, txn_hash: str, chain: str, model: str, rpc_mode: str, key_source: str):
         self.id = uuid.uuid4().hex[:16]
@@ -290,6 +310,8 @@ class RunManager:
         for key in run.meta():
             if key != "id" and key in meta:
                 setattr(run, key, meta[key])
+        for row in run.stage_attempts.get("classify", []):
+            _check_attempt_label(row)
         try:
             run.events = [json.loads(x) for x in (d / "events.jsonl").read_text(encoding="utf-8").splitlines() if x]
         except (OSError, ValueError):
@@ -463,18 +485,25 @@ class RunManager:
                         "model": payload["model"][:160], "operation": payload["operation"][:100],
                         "outcome": payload["outcome"], "latency_ms": latency,
                     })
+                    attempt = run.stage_attempts[stage][-1]
+                    if stage == "rank":
+                        entries, candidates = payload.get("entries"), payload.get("candidates")
+                        if type(entries) is int and type(candidates) is int and 0 <= entries <= candidates:
+                            attempt.update(entries=entries, candidates=candidates)
+                        if payload.get("reason") == "partial_ranking":
+                            attempt["reason"] = "partial_ranking"
                     if stage == "classify":
-                        attempt = run.stage_attempts[stage][-1]
                         reason = payload.get("reason")
                         if "reason" in payload and (reason in (None, "cap_hit", "disproportionate", "truncated",
                                                              "malformed_json", "invalid_response", "timeout",
-                                                             "provider_error", "input_limit", "oversized",
+                                                             "provider_error", "input_limit", "oversized", "verbosity",
                                                              "workers_busy", "call_budget", "pacing_deadline")
                                                     or re.fullmatch(r"http_[1-5][0-9]{2}", str(reason))):
                             attempt["reason"] = reason
                         for key in ("prompt_chars", "prompt_tokens", "completion_tokens", "output_cap"):
                             value = payload.get(key)
                             attempt[key] = value if type(value) is int and value >= 0 else None
+                        _check_attempt_label(attempt)
                     run.last_activity_at = time.time()
             elif event == "result":
                 run.result_ready = True
@@ -759,6 +788,9 @@ class RunManager:
                 run.state = "failed"
                 run.error = {"code": "result_missing", "message": "The analysis finished but its result could not be read.",
                              "hint": "Check the technical logs and run again."}
+            elif str(raw.get("ranking_problem", "")).startswith("partial_ranking:"):
+                # A diagnostic unranked result is not a successful ranking.
+                run.state, run.error = "failed", self._partial_ranking_error()
             else:
                 try:
                     normalized = results.normalize(raw, model_errors=run.model_errors)
@@ -790,6 +822,8 @@ class RunManager:
         else:
             run.state, run.error = "failed", self._classify_failure(run, rc)
         if run.state in ("failed", "cancelled", "interrupted"):
+            if (run.error or {}).get("code") == "partial_ranking":
+                self._set_stage(run, "rank", "failed")
             # A complete outage still has individual reasons even without a report.
             outcomes = {identity: row for row in run.candidates for identity in row["identities"]}
             if outcomes:
@@ -867,9 +901,17 @@ class RunManager:
         text = str(value or "")
         return text if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,60}", text) else "unexpected error"
 
+    @staticmethod
+    def _partial_ranking_error():
+        return {"code": "partial_ranking", "stage": "rank",
+                "message": "The ranking omitted analyzed candidates after a second request.",
+                "hint": "Check the ranking attempt counts and retry with a working ranker."}
+
     def _classify_failure(self, run: Run, rc) -> dict:
         err = run.worker_error or {}
         message = err.get("message", "")
+        if err.get("type") == "PartialRanking":
+            return self._partial_ranking_error()
         if err.get("type") == "ClassifyProvidersDegraded":
             return {"code": "all_providers_degraded", "stage": "classify",
                     "message": run.redactor.clean(message) or "All configured classify providers failed.",

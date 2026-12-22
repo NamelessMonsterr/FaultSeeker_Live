@@ -196,6 +196,9 @@ def test_three_worker_processes_match_full_report(make_client, monkeypatch):
     assert report["coverage"] == full["coverage"]
     assert report["candidate_accounting"] == full["candidate_accounting"]
     assert report["ranking"] == full["ranking"] and len(report["ranking"]) == 361
+    assert report["ranking_coverage"] == full["ranking_coverage"] == {"entries": 361, "candidates": 361}
+    assert [r["function"] for r in report["ranking"]] == [f"item{i:03d}" for i in range(361)]
+    assert not any(r.get("unranked") for r in report["ranking"])
 
 
 def test_malformed_child_path_does_not_stop_next_item(tmp_path):

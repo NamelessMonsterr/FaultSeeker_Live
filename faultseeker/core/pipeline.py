@@ -179,6 +179,7 @@ class FaultSeekerPipeline:
             'ranked_suspicious_functions': analysis_result.get('ranked_result', []),
             'potentially_vulnerable_functions': analysis_result.get('potentially_vulnerable_functions', []),
             'ranking_problem': analysis_result.get('ranking_problem', ''),
+            'ranking_coverage': analysis_result.get('ranking_coverage'),
             'evidence_gaps': analysis_result.get('evidence_gaps', {}),
             'resumed_from': analysis_result.get('resumed_from'),
             'coverage': analysis_result.get('coverage', {}),

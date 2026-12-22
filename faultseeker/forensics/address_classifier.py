@@ -4,11 +4,19 @@ from faultseeker.data_collection.txn_sequencer import TransactionSequencer
 from faultseeker.data_collection.txn_info_collector import TransactionInfoCollector
 from faultseeker.forensics.classify_lanes import ResizeRoles, classification_lanes, classify_call
 from faultseeker.forensics.contracts import ForensicsModelError, is_flagged
-from faultseeker.utils.agent import ModelResponseError, ProviderFailure, provider_stage
+from faultseeker.utils.agent import ModelResponseError, ProviderFailure, item_coverage, provider_stage
 from faultseeker.forensics.trace_analyzer import TraceAnalyzer
 from faultseeker.forensics.fund_flow_analyzer import FundFlowAnalyzer
-from faultseeker.prompts.forensics.address_classification_prompts import AddressClassificationPrompts
+from faultseeker.prompts.forensics.address_classification_prompts import AddressClassificationPrompts, ROLE_VOCABULARY
 from faultseeker.utils.utils import build_agent, get_common_address_lower
+
+
+class IncompleteRoles(ForensicsModelError):
+    """Direct, single-agent callers can repair missing IDs after a failed attempt."""
+
+    def __init__(self, covered):
+        super().__init__("address role classification", "missing or empty roles for requested IDs")
+        self.covered = covered
 
 
 class AddressClassifier:
@@ -77,23 +85,25 @@ class AddressClassifier:
         return summary
 
     def _ask_roles_batch(self, batch):
-        """{address: roles} for the addresses this one reply covered. ProviderFailure passes through.
-
-        A reply that covers none of the requested addresses is unusable (ForensicsModelError), never 'no roles':
-        an address silently dropped here would be a gap in the analysis. Addresses the reply leaves out are asked
-        again by the caller, once.
-        """
+        """The retry changes only the instruction. Keep the IDs and evidence identical."""
         payload = [dict(self._role_summary(addr), id=f"a{i}") for i, addr in enumerate(batch, 1)]
-        prompt = (self.prompts.identify_role_of_address_batch
-                  + '\nThe addresses are as follows:' + json.dumps(payload))
-        # Allow 192 tokens per ID for reasoning and role JSON, with a single-ID floor.
+        evidence = '\nThe addresses are as follows:' + json.dumps(payload)
+        prompt = self.prompts.identify_role_of_address_batch + evidence
+        terse = ("Reply with only the JSON object, no other words. Map every id exactly once to a "
+                 "nonempty array using only " + ", ".join(ROLE_VOCABULARY)
+                 + ". Include vulnerable for suspect code and unknown if unsure." + evidence)
         cap = max(256, 192 * len(batch))
         try:
             return classify_call(self.agent, "address_roles", prompt, cap,
-                                 lambda agent: self._roles_reply(agent, batch, prompt), batch_size=len(batch))
+                                 lambda agent, text: self._roles_reply(agent, batch, text),
+                                 batch_size=len(batch), retry_prompt=terse)
         except ResizeRoles:
             mid = len(batch) // 2
             return {**self._ask_roles_batch(batch[:mid]), **self._ask_roles_batch(batch[mid:])}
+        except IncompleteRoles as exc:
+            # Only a standalone caller without a lane pool propagates this
+            # exception. Preserve valid IDs for its missing-address pass.
+            return exc.covered
 
     @staticmethod
     def _roles_reply(agent, batch, prompt):
@@ -104,18 +114,18 @@ class AddressClassifier:
             raise
         except ModelResponseError as exc:      # an unusable reply is a typed failure, never a clean classification
             raise ForensicsModelError("address role classification", str(exc)[:160]) from None
+        if not isinstance(reply, dict) or not reply or reply.keys() - ids.keys():
+            raise ForensicsModelError("address role classification", "unexpected role IDs")
         covered = {}
-        for key, value in (reply or {}).items():
-            addr = ids.get(str(key).strip())
-            if addr is None or not isinstance(value, (list, tuple)):
-                continue
-            roles = [item.strip() for item in value if isinstance(item, str) and item.strip()]
-            if value and not roles:
-                continue
-            covered[addr] = roles
-        if batch and not covered:
-            raise ForensicsModelError("address role classification",
-                                      f"the reply covered none of the {len(batch)} addresses in the batch")
+        for key, value in reply.items():
+            if not isinstance(value, list) or any(
+                    not isinstance(role, str) or role.strip().casefold() not in ROLE_VOCABULARY for role in value):
+                raise ForensicsModelError("address role classification", "expected known role strings")
+            if value:
+                covered[ids[key]] = [role.strip() for role in value]
+        coverage = item_coverage(batch, covered)
+        if coverage["entries"] != coverage["candidates"]:
+            raise IncompleteRoles(covered)
         return covered
 
     def _identify_role_of_address(self):

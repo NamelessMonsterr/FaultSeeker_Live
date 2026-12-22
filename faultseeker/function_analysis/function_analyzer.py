@@ -23,7 +23,7 @@ from faultseeker.prompts.function_analysis import (
 )
 from faultseeker.budget import Part, REQUIRED
 from faultseeker.utils.agent import (AbstractAgent, InputLimitExceeded, ModelResponseError, ProviderFailure, deadline,
-                                     provider_stage, remaining_seconds, stage_attempt, tokens_spent)
+                                     item_coverage, logical_call, provider_stage, remaining_seconds, stage_attempt, tokens_spent)
 from faultseeker.utils.evidence import normalize_confidence, normalize_evidence
 from faultseeker.utils.identity import IdentityError, parse_identity, resolve_identity
 from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
@@ -117,6 +117,10 @@ def scrub_error(text, limit=200):
 # function is not the fault: the Euler chain filed DAI's transfer and approve at 0.05, which are noise, alongside the
 # real 0.95 on donateToReserves. One constant, so the bar can be tuned in one place.
 FINDING_CONFIDENCE_THRESHOLD = float(os.environ.get("FAULTSEEKER_FINDING_THRESHOLD", "0.5") or 0.5)
+
+
+class PartialRanking(RuntimeError):
+    """The ranker omitted candidates it was given."""
 
 
 class FunctionAnalyzer:
@@ -466,6 +470,7 @@ class FunctionAnalyzer:
         self.processing_result = self.processing_agent.query_text(processing_prompt)
         logging.info(f"Processing result: {self.processing_result}")
 
+    @logical_call()
     def _select_task(self):
         task_selection_prompt = self._fit_prompt(
             self.generation_agent,
@@ -476,6 +481,7 @@ class FunctionAnalyzer:
             'task selection')
 
         problem = ''
+        cutoff_retry = False
         for attempt in range(MAX_TASK_SELECTION_ATTEMPTS):
             message = (
                 task_selection_prompt
@@ -488,6 +494,11 @@ class FunctionAnalyzer:
                 )
             )
 
+            if cutoff_retry:
+                # Preserve the evidence: a failed transport turn adds no usable history.
+                _, marker, context = task_selection_prompt.partition("Task tree:")
+                context = (marker + context).partition("Return your answer in the following JSON")[0] if marker else task_selection_prompt
+                message = "Return only one compact JSON object with a nonempty task_description. No prose.\n" + context
             try:
                 # One model request per iteration; no nested query_json retries.
                 task = self.generation_agent.query_json_once(
@@ -499,12 +510,17 @@ class FunctionAnalyzer:
                 # consume one selection attempt just like malformed structured data.
                 task = self._normalize_task(task)
 
-            except ProviderFailure:
-                # Transport/provider failures are not formatting failures.
+            except ProviderFailure as exc:
+                if (exc.kind in ("truncated", "output_limit") and not cutoff_retry
+                        and attempt + 1 < MAX_TASK_SELECTION_ATTEMPTS):
+                    cutoff_retry = True
+                    continue
                 raise
 
             except ModelResponseError as exc:
                 problem = str(exc)
+                if cutoff_retry:
+                    break
                 continue
 
             self.current_task = task
@@ -512,7 +528,7 @@ class FunctionAnalyzer:
             return
 
         raise CandidateIncomplete(
-            f"no usable task after {MAX_TASK_SELECTION_ATTEMPTS} model requests: {problem}",
+            f"no usable task after {attempt + 1} model requests: {problem}",
             retryable=True
         ) from None
 
@@ -852,13 +868,17 @@ class FunctionAnalyzer:
 
     @staticmethod
     def _adequacy_verdict(reply):
-        """True ONLY for an explicit completion response: exactly Yes (any case, optional final . or !) or a JSON object
-        {"adequate": true}. Everything else, including text that merely contains 'yes', is not completion."""
+        """A bare answer or a single, short, unqualified confirmation."""
         if not isinstance(reply, str):
             return False
         text = reply.strip()
-        if re.fullmatch(r'(?i)yes[.!]?', text):
+        if len(text) > 96:
+            return False
+        if re.fullmatch(r"yes(?:[,.!:-]?\s+(?:(?:the analysis|it|this analysis) is )?"
+                        r"(?:adequate|complete|sufficient))?[.!]?", text, re.I):
             return True
+        if re.match(r"no\b", text, re.I):
+            return False
         try:
             value = json.loads(AbstractAgent._unfence(text))
         except ValueError:
@@ -1079,7 +1099,8 @@ class FunctionAnalyzer:
     def _children_summaries(self, function_name):
         """One bottom-up pass over the trace for one function name.
 
-        Returns per_node, mapping id(node) to the summary of that node's children, which is exactly
+        Returns per_node, mapping id(node) to the summary of t
+hat node's children, which is exactly
         what one step of a call path asks for. Every node is visited once and its summary built from
         its children's summaries, so a subtree shared by several call occurrences is never walked
         twice. The previous shape walked a whole subtree per call occurrence, which is what kept a
@@ -1185,7 +1206,7 @@ class FunctionAnalyzer:
         logging.info(f"Task tree: {self.task_tree}")
 
         # Why the loop ended decides whether the candidate is done. Only an explicit completion signal counts:
-        #   - the adequacy check giving an explicit completion response (_adequacy_verdict: exactly Yes, or {"adequate": true}), or
+        #   - the adequacy check giving an explicit completion response (_adequacy_verdict: a short confirmation or {"adequate": true}), or
         #   - _temp_check() returning True (the hook's own "finished" signal; it is a constant False today).
         # Running out of iterations, or being stopped by an error, is NOT completion, however many steps succeeded or
         # whatever was found on the way.
@@ -1448,45 +1469,56 @@ class FunctionAnalyzer:
         Labelled, because otherwise its tokens are indistinguishable from the candidate analysis in the
         run log and a chain's cost cannot be attributed to the step that spent it.
         """
-        with (stage_attempt("rank", getattr(self, 'txn_analyzer_model', ''), "ranking"),
+        with (stage_attempt("rank", getattr(self, 'txn_analyzer_model', ''), "ranking") as row,
               self.agent.params_override(_label=f"ranking({effort})", reasoning_effort=effort)):
-            return self.agent.query_json(prompt_text, expect=(list, dict))
+            row.update(item_coverage(self.potentially_vulnerable_functions, ()))
+            ranked = self._normalize_ranking(self.agent.query_json(prompt_text, expect=(list, dict)))
+            self.ranking_coverage = item_coverage(self.potentially_vulnerable_functions, ranked)
+            row.update(self.ranking_coverage)
+            if not self._ranking_covers_candidates(ranked):
+                row["reason"] = "partial_ranking"
+                self.ranking_problem = f"partial_ranking: {row['entries']}/{row['candidates']} candidates ranked"
+                # Preserve unmatched names for rejection diagnostics, never a partial order.
+                self.ranked_result = [] if row["entries"] else ranked
+                raise PartialRanking(self.ranking_problem)
+            return ranked
 
     def _ranking_covers_candidates(self, ranked):
-        """True when at least one ranked entry names a candidate this run analysed.
-
-        Normalisation already rewrote every selector alias it could; an entry that still matches no
-        candidate is one the report cannot place, and a ranking made only of those is unusable.
-        """
-        identifiers = set(self.potentially_vulnerable_functions or {}) if isinstance(
-            self.potentially_vulnerable_functions, dict) else set()
-        if not identifiers:
-            return True
-        entries = list(ranked) if isinstance(ranked, (list, dict)) else []
-        return any(isinstance(entry, str) and entry in identifiers for entry in entries)
+        required = self.potentially_vulnerable_functions
+        coverage = item_coverage(required if isinstance(required, dict) else (),
+                                 ranked if isinstance(ranked, (list, dict)) else ())
+        return coverage["entries"] == coverage["candidates"]
 
     @provider_stage("rank")
+    @logical_call()
     def _rank_potentially_vulnerable_functions(self):
         prompt_text = self.vulnerability_prompts.rank_potentially_vulnerable_functions.format(
             current_understanding=json.dumps(self.understanding_result),
             potentially_vulnerable_functions=json.dumps(self.potentially_vulnerable_functions)
         )
         self.ranking_problem = ''
-        try:
-            self.ranked_result = self._normalize_ranking(self._ranking_reply(prompt_text, RANKING_REASONING_EFFORT))
-            if not self._ranking_covers_candidates(self.ranked_result):
-                # The reply parsed but names nothing we analysed (a model at low effort can answer with
-                # a nearby selector or a plain function name). One retry at the higher effort, then the
-                # honest fallback: unranked, with the reason, never an invented order.
-                # Preserve unmatched names for the report's rejection diagnostics.
-                self.ranked_result = self._normalize_ranking(self._ranking_reply(prompt_text, RANKING_RETRY_REASONING_EFFORT))
-                if not self._ranking_covers_candidates(self.ranked_result):
-                    self.ranking_problem = 'the ranking named no analysed function'
-        except ModelResponseError as exc:
-            # No usable ranking is not a failed analysis: the analyzed candidates still go into the report, unranked, and
-            # the report says why (results.normalize shows ranking_problem).
-            self.ranked_result = []
-            self.ranking_problem = scrub_error(f"{type(exc).__name__}: {exc}", 160)
+        self.ranked_result = []
+        self.ranking_coverage = item_coverage(self.potentially_vulnerable_functions, ())
+        for attempt, effort in enumerate((RANKING_REASONING_EFFORT, RANKING_RETRY_REASONING_EFFORT)):
+            try:
+                self.ranked_result = self._ranking_reply(prompt_text, effort)
+                self.ranking_problem = ''
+                return
+            except PartialRanking:
+                if attempt:
+                    raise
+                prompt_text = ("Rank every supplied identifier exactly once. Return only the ordered JSON array.\n"
+                               + json.dumps(self.potentially_vulnerable_functions))
+            except ModelResponseError as exc:
+                if not attempt and getattr(exc, "kind", None) in ("truncated", "output_limit"):
+                    prompt_text = ("Return only a JSON array ranking every identifier exactly once.\n"
+                                   + json.dumps(self.potentially_vulnerable_functions))
+                    continue
+                if self.ranking_problem:
+                    self.ranked_result = []
+                    raise PartialRanking(self.ranking_problem) from exc
+                self.ranking_problem = scrub_error(f"{type(exc).__name__}: {exc}", 160)
+                return
 
     def _narrowing_reply(self, prompt, current_count):
         """Names from a narrowing reply, or None when the reply is unusable. Narrowing is an optimisation: an unusable
@@ -1495,11 +1527,13 @@ class FunctionAnalyzer:
         try:
             with stage_attempt("analyze", getattr(self, 'txn_analyzer_model', ''), "narrowing"):
                 reply = self.agent.query_json(prompt, expect=(list, dict))
+                names = [name for name in reply if isinstance(name, str) and name.strip()]
+                if not names:
+                    raise ModelResponseError("no usable narrowing names")
+                return names
         except ModelResponseError as exc:
             print(f"         narrowing reply ignored ({exc}); keeping all {current_count} candidates")
             return None
-        names = [n for n in (list(reply) if isinstance(reply, dict) else reply) if isinstance(n, str) and n.strip()]
-        return names or None
 
     def _resolve_selection(self, names, resolve):
         """(valid keys in the model's order without duplicates, number of rejected names). `resolve(name)` returns the candidate
@@ -2636,13 +2670,20 @@ time.time(),
             self.ranked_result = []
             self.ranking_problem = 'Run budget reached. Resume this run to finish analysis and ranking.'
         else:
-            self._rank_potentially_vulnerable_functions()
+            try:
+                self._rank_potentially_vulnerable_functions()
+            except PartialRanking:
+                if self.ranking_coverage["entries"] or not self.ranked_result:
+                    raise
+                # Retain unmatched names for the explicitly unranked diagnostic report.
+                # The supervisor treats partial_ranking as a stage failure.
 
         # Build result
         result = {
             'duration': time.time() - start_time,
             "ranked_result": self.ranked_result,
             'ranking_problem': self.ranking_problem,
+            'ranking_coverage': getattr(self, 'ranking_coverage', None),
             'evidence_gaps': {k: list(v) for k, v in self.evidence_gaps.items()},
             'coverage': self.coverage_report(),
             'function_results': self.function_results(),

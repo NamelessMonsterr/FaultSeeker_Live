@@ -360,6 +360,7 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         "duration": raw.get("duration"),
         "understanding": raw.get("transaction_understanding") if isinstance(raw.get("transaction_understanding"), str) else "",
         "ranking": ranking,
+        "ranking_coverage": raw.get("ranking_coverage"),
         "candidates": candidates,
         "coverage": coverage,
         "candidate_accounting": _accounting(raw.get("function_results"), coverage),
