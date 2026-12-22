@@ -23,7 +23,7 @@ from faultseeker.prompts.function_analysis import (
 )
 from faultseeker.budget import Part, REQUIRED
 from faultseeker.utils.agent import (AbstractAgent, InputLimitExceeded, ModelResponseError, ProviderFailure, deadline,
-                                     remaining_seconds, tokens_spent)
+                                     provider_stage, remaining_seconds, tokens_spent)
 from faultseeker.utils.evidence import normalize_confidence, normalize_evidence
 from faultseeker.utils.identity import IdentityError, parse_identity, resolve_identity
 from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
@@ -1448,6 +1448,7 @@ class FunctionAnalyzer:
         entries = list(ranked) if isinstance(ranked, (list, dict)) else []
         return any(isinstance(entry, str) and entry in identifiers for entry in entries)
 
+    @provider_stage("rank")
     def _rank_potentially_vulnerable_functions(self):
         prompt_text = self.vulnerability_prompts.rank_potentially_vulnerable_functions.format(
             current_understanding=json.dumps(self.understanding_result),
@@ -2499,6 +2500,7 @@ class FunctionAnalyzer:
             except Exception:
                 if self.potentially_vulnerable_functions:
                     break
+    @provider_stage("analyze")
     def run(self, forensics_result, txn_seq: dict, txn_info: dict, ranking_result: RankingResult) -> dict:
         """
         Run function analysis using forensics results from Stage 1 and ranking results.

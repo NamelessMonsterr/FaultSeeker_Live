@@ -6,7 +6,7 @@ from faultseeker.data_collection.txn_info_collector import TransactionInfoCollec
 from faultseeker.forensics.trace_analyzer import TraceAnalyzer
 from faultseeker.forensics.address_classifier import AddressClassifier
 from faultseeker.forensics.result import ForensicsResult
-from faultseeker.utils.agent import deadline
+from faultseeker.utils.agent import deadline, provider_stage
 from faultseeker.utils.utils import build_agent
 
 
@@ -152,7 +152,8 @@ class ForensicsOrchestrator:
 
         # Analyze execution trace
         print("      → Analyzing execution trace...")
-        self.tx_analysis = TraceAnalyzer(self.txn_seq, self.txn_info, self.model).run()
+        with provider_stage("trace"):
+            self.tx_analysis = TraceAnalyzer(self.txn_seq, self.txn_info, self.model).run()
 
         if not self.tx_analysis:
             return None

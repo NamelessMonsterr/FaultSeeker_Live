@@ -3,7 +3,7 @@ from copy import deepcopy
 from faultseeker.data_collection.txn_sequencer import TransactionSequencer
 from faultseeker.data_collection.txn_info_collector import TransactionInfoCollector
 from faultseeker.forensics.contracts import ForensicsModelError, is_flagged
-from faultseeker.utils.agent import ModelResponseError, ProviderFailure
+from faultseeker.utils.agent import ModelResponseError, ProviderFailure, provider_stage
 from faultseeker.forensics.trace_analyzer import TraceAnalyzer
 from faultseeker.forensics.fund_flow_analyzer import FundFlowAnalyzer
 from faultseeker.prompts.forensics.address_classification_prompts import AddressClassificationPrompts
@@ -145,6 +145,7 @@ class AddressClassifier:
             if addr in self.address_to_be_inspected:
                 del self.address_to_be_inspected[addr]
 
+    @provider_stage("classify")
     def run(self, txn_hash: str, chain: str) -> dict:
         """
         Classify addresses involved in the transaction.

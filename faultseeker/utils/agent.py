@@ -1,4 +1,5 @@
 import abc
+import math
 import ast
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -127,6 +128,37 @@ RATE_LIMIT_RETRY_DELAYS = (10.0, 30.0, 60.0, 60.0)
 # Wall-clock budget of the current stage/candidate (a monotonic deadline). Once it has passed no further provider request is started
 # and the failure is terminal, so a flaky provider cannot keep a run silent for tens of minutes.
 _DEADLINE = ContextVar("faultseeker_deadline", default=None)
+
+
+_ATTEMPT_STAGE = ContextVar("faultseeker_attempt_stage", default=None)
+
+
+@contextmanager
+def provider_stage(stage):
+    """Scope FAULTSEEKER_<STAGE>_TIMEOUT_SECONDS to individual model attempts."""
+    token = _ATTEMPT_STAGE.set(stage)
+    try:
+        yield
+    finally:
+        _ATTEMPT_STAGE.reset(token)
+
+
+def _attempt_seconds(provider):
+    seconds = float(getattr(provider, "timeout_seconds", 120))
+    stage = _ATTEMPT_STAGE.get()
+    if stage:
+        # Large classification prompts can use the remaining Stage 1 budget.
+        if stage == "classify":
+            seconds = max(seconds, 900.0)
+        name = f"FAULTSEEKER_{stage.upper()}_TIMEOUT_SECONDS"
+        try:
+            override = float(os.environ.get(name, ""))
+        except ValueError:
+            override = 0
+        if math.isfinite(override) and override > 0:
+            seconds = override
+    left = remaining_seconds()
+    return seconds if left is None else min(seconds, left)
 
 
 @contextmanager
@@ -359,9 +391,7 @@ class AbstractAgent(abc.ABC):
                 raise ProviderFailure("deadline", "the wall-clock budget for this stage ended before the provider answered")
             try:
                 provider = getattr(getattr(self, "resolved", None), "provider", None)
-                timeout = float(getattr(provider, "timeout_seconds", 120))
-                left = remaining_seconds()
-                content = bounded_call(call, timeout if left is None else min(timeout, left))
+                content = bounded_call(call, _attempt_seconds(provider))
             except TimeoutError:
                 self.memory.append({"role": "assistant", "content": ""})
                 raise ProviderFailure("deadline", "provider request timed out") from None
@@ -721,9 +751,9 @@ class GPTAgent(AbstractAgent):
             if provider:
                 _wait_for_slot(provider.id, getattr(provider, 'requests_per_minute', 0) or 0)
             extra = {}
-            left = remaining_seconds()
-            if left is not None:                       # never wait longer than the stage has left
-                extra['timeout'] = max(0.001, min(float(getattr(getattr(self.resolved, 'provider', None), 'timeout_seconds', 120.0)), left))
+            if remaining_seconds() is not None or _ATTEMPT_STAGE.get():
+                # Pacing may have consumed part of the enclosing deadline.
+                extra['timeout'] = max(0.001, _attempt_seconds(provider))
             completion = self._client.chat.completions.create(
                 messages=self._drop_empty_system(self._truncate_history(self.memory)),
                 model=self.model,
