@@ -112,7 +112,7 @@ def test_victim_failure_switches_all_remaining_roles(setup, monkeypatch):
     assert result["inspected_address"][addr(1)]["role"] == ["lending"]
     assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP, BACKUP]
     rows = setup.record()["stage_attempts"]["classify"]
-    assert setup.limits == [1024, 1024, 256]
+    assert setup.limits == [1536, 1536, 256]
     assert [row["operation"] for row in rows] == ["victims", "victims", "address_roles"]
 
 
@@ -235,3 +235,127 @@ def test_oversized_unmetered_text_fails_over(setup):
     setup.c.run("offline", "avax")
     assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP]
     assert setup.record()["stage_attempts"]["classify"][0]["outcome"] == "output_limit"
+
+
+@pytest.fixture
+def victims(setup, monkeypatch):
+    from faultseeker.forensics import fund_flow_analyzer
+    from tests.test_forensics_safe_parsing import txn_info
+
+    monkeypatch.setattr(fund_flow_analyzer, "build_agent", lambda *_: setup.c.agent)
+    setup.c.fundflow_analyzer = fund_flow_analyzer.FundFlowAnalyzer(PRIMARY)
+    setup.c.txn_info_collector.run = lambda *_: txn_info()
+    setup.c.address_to_be_inspected = {}
+    setup.backup = lambda: answer("[]")
+    return setup
+
+
+def capped_victims(limit):
+    result = answer("[]")
+    result.usage = SimpleNamespace(prompt_tokens=2153, completion_tokens=limit)
+    return result
+
+
+def test_timely_victim_limit_retries_same_lane_and_keeps_it_for_roles(victims):
+    victims.c.address_to_be_inspected[addr(1)] = {"function_calls": {"foo()": 1}, "label": ""}
+
+    def respond():
+        if len(victims.calls) == 1:
+            return capped_victims(victims.limits[-1])
+        if len(victims.calls) == 2:
+            return answer("[]")
+        return answer()
+
+    victims.primary = victims.backup = respond
+    victims.c.run("offline", "avax")
+    assert [m for m, _ in victims.calls] == [PRIMARY, PRIMARY, PRIMARY]
+    rows = victims.record()["stage_attempts"]["classify"]
+    assert [row["outcome"] for row in rows] == ["output_limit", "ok", "ok"]
+    assert [row["output_cap"] for row in rows] == victims.limits == [1536, 3072, 256]
+    assert rows[0]["completion_tokens"] == rows[0]["output_cap"]
+    assert rows[0]["prompt_chars"] == rows[1]["prompt_chars"]
+
+
+@pytest.mark.parametrize("count,cap", [(1, 1536), (32, 2560), (500, 4096)])
+def test_victim_cap_counts_addresses(victims, count, cap):
+    flow = victims.c.fundflow_analyzer
+    flow.balance_change = {addr(i): {} for i in range(count)}
+    flow.address_memo = {}
+    flow._get_balance_change = lambda: None
+    victims.primary = lambda: answer("[]")
+    victims.c.run("offline", "avax")
+    assert victims.limits == [cap]
+    assert victims.record()["stage_attempts"]["classify"][0]["output_cap"] == cap
+
+
+def test_second_victim_limit_fails_over_and_resets_cap(victims):
+    victims.primary = lambda: capped_victims(victims.limits[-1])
+    victims.c.run("offline", "avax")
+    assert [m for m, _ in victims.calls] == [PRIMARY, PRIMARY, BACKUP]
+    assert victims.limits == [1536, 3072, 1536]
+
+
+@pytest.mark.parametrize("both_silent", [False, True])
+def test_victim_timeout_skips_cap_retry(victims, both_silent):
+    victims.primary = victims.silent
+    if both_silent:
+        victims.backup = victims.silent
+        with pytest.raises(agent.ProviderFailure) as err:
+            victims.c.run("offline", "avax")
+        record = victims.record(err.value)
+        assert record["error"]["code"] == "all_providers_degraded"
+        assert record["error"]["stage"] == "classify"
+    else:
+        victims.c.run("offline", "avax")
+        record = victims.record()
+    assert [m for m, _ in victims.calls] == [PRIMARY, BACKUP]
+    rows = record["stage_attempts"]["classify"]
+    assert [r["outcome"] for r in rows] == ["timeout", "timeout" if both_silent else "ok"]
+
+
+def test_victim_retry_timeout_respects_remaining_deadline(victims, monkeypatch):
+    from tests.test_provider_resilience import Clock
+    clock = Clock()
+    monkeypatch.setattr(agent, "monotonic", clock.monotonic)
+    monkeypatch.delenv("FAULTSEEKER_CLASSIFY_TIMEOUT_SECONDS")
+
+    def respond():
+        clock.now += 55.83591
+        return capped_victims(victims.limits[-1]) if len(victims.calls) == 1 else answer("[]")
+
+    victims.primary = respond
+    with agent.deadline(650):
+        victims.c.run("offline", "avax")
+    assert [m for m, _ in victims.calls] == [PRIMARY, PRIMARY]
+    assert victims.calls[0][1] == 300
+    assert victims.calls[1][1] == pytest.approx((650 - 55.83591) / 2)
+    assert victims.record()["stage_attempts"]["classify"][0]["latency_ms"] == 55835.91
+
+
+def test_late_cap_hit_is_a_timeout_not_a_retry(victims, monkeypatch):
+    from tests.test_provider_resilience import Clock
+    clock = Clock()
+    monkeypatch.setattr(agent, "monotonic", clock.monotonic)
+
+    def late():
+        clock.now += 1
+        reply = capped_victims(victims.limits[-1])
+        reply.choices[0].finish_reason = "length"
+        return reply
+
+    victims.primary = late
+    victims.c.run("offline", "avax")
+    assert [m for m, _ in victims.calls] == [PRIMARY, BACKUP]
+    assert victims.record()["stage_attempts"]["classify"][0]["outcome"] == "timeout"
+
+
+@pytest.mark.parametrize("ceiling,expected", [(2000, [1536, 2000]), (1536, [1536])])
+def test_victim_retry_respects_provider_ceiling(victims, ceiling, expected):
+    from dataclasses import replace
+    model = victims.c.agent
+    model.resolved = replace(model.resolved, extra_params={"max_tokens": ceiling})
+    victims.primary = lambda: capped_victims(victims.limits[-1])
+    victims.c.run("offline", "avax")
+    rows = victims.record()["stage_attempts"]["classify"]
+    assert [row["output_cap"] for row in rows if row["model"] == PRIMARY] == expected
+    assert victims.limits == expected + [1536]

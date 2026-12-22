@@ -81,8 +81,10 @@ class FundFlowAnalyzer:
             reply = ask_list(agent, prompt, "victim identification")
             return parse_victims(reply, self.balance_change)
 
-        # A list of full addresses needs more room than a map of short role labels.
-        self.potential_victim = classify_call(self.agent, "victims", prompt, 1024, identify)
+        # Reserve reasoning room plus up to 48 tokens per full address and its JSON delimiters.
+        # Leave headroom above the first attempt for one bounded retry.
+        cap = min(4096, max(1536, 1024 + 48 * len(self.balance_change)))
+        self.potential_victim = classify_call(self.agent, "victims", prompt, cap, identify)
 
     def _identify_attackers(self):
         self.potential_attacker.append(self.txn_info['address_info']['from_address'])

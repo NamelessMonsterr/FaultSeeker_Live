@@ -45,6 +45,16 @@ def classification_lanes(primary):
         _lanes.reset(token)
 
 
+def _victim_retry_cap(client, used):
+    """Double the transmitted cap only if the lane can accept a larger request."""
+    budget = getattr(client, "budget", None)
+    params = getattr(getattr(client, "resolved", None), "extra_params", {})
+    limit = min(8192, budget.output_reserve_tokens) if budget else 8192
+    configured = params.get("max_completion_tokens", params.get("max_tokens", limit))
+    larger = min(used * 2, limit, configured)
+    return larger if larger > used else None
+
+
 def classify_call(original, operation, prompt, output_cap, invoke):
     """Retry only the unfinished operation. A failed model never sees a later batch."""
     state = _lanes.get()
@@ -58,6 +68,7 @@ def classify_call(original, operation, prompt, output_cap, invoke):
                            prompt_chars=len(prompt), output_cap=output_cap):
             return invoke(original)
     lanes = state.remaining
+    retry_cap = None
     while lanes:
         left = remaining_seconds()
         if left is not None and left <= 0:
@@ -69,25 +80,38 @@ def classify_call(original, operation, prompt, output_cap, invoke):
             shares = max(2, len(lanes)) if lanes[0] == state.primary else len(lanes)
             seconds = min(seconds, left / shares)
         model = lanes[0]
+        next_cap = None
         try:
             with (stage_attempt("classify", model, operation, prompt_chars=len(prompt),
-                                output_cap=output_cap) as metrics, deadline(seconds)):
+                                output_cap=retry_cap or output_cap) as metrics, deadline(seconds)):
                 client = state.client(original, model, operation)
                 # An earlier completion must not become input for the next independent batch.
                 if getattr(client, "memory", None):
                     client.memory = client.memory[:1]
                 budget = getattr(client, "budget", None)
                 if budget:
-                    metrics["output_cap"] = min(output_cap, budget.output_reserve_tokens)
+                    metrics["output_cap"] = min(metrics["output_cap"], budget.output_reserve_tokens)
                 if remaining_seconds() <= 0:
                     raise ProviderFailure("deadline", "provider setup timed out")
-                result = invoke(client)
+                try:
+                    result = invoke(client)
+                except ProviderFailure as exc:
+                    if exc.kind == "output_limit":
+                        if remaining_seconds() <= 0:
+                            raise ProviderFailure("deadline", "provider request timed out") from None
+                        if operation == "victims" and retry_cap is None:
+                            next_cap = _victim_retry_cap(client, metrics["output_cap"])
+                    raise  # let stage_attempt record the first failure before retrying
                 if remaining_seconds() <= 0:
                     raise ProviderFailure("deadline", "provider request timed out")
                 return result
         except InputLimitExceeded:
             raise
         except (ProviderFailure, ForensicsModelError, ProviderConfigError) as exc:
+            if next_cap is not None:
+                retry_cap = next_cap
+                continue  # recompute the time bound without retiring this model
+            retry_cap = None
             lanes.pop(0)
             if not lanes:
                 raise ClassifyProvidersDegraded(
