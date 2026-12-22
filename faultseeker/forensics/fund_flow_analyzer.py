@@ -2,6 +2,7 @@ import json
 import re
 from decimal import Decimal, localcontext
 from time import time
+from faultseeker.forensics.classify_lanes import classify_call
 from faultseeker.forensics.contracts import ask_list, parse_victims
 from faultseeker.prompts.forensics.fund_flow_prompts import FundFlowPrompts
 from faultseeker.utils.utils import build_agent
@@ -74,12 +75,15 @@ class FundFlowAnalyzer:
         self.address_memo = address_memo
         
     def _identify_victims(self):
-        prompt_text = self.prompts.identify_victims.format(balance_change_summary=json.dumps(self.balance_change))
-        # Typed contract: a JSON/Python-literal list. A provider failure or an unusable reply raises (the stage fails); it is
-        # never read as "no victims". An explicit [] is a valid answer.
-        reply = ask_list(self.agent, prompt_text, "victim identification")
-        self.potential_victim = parse_victims(reply, self.balance_change)
-    
+        prompt = self.prompts.identify_victims.format(balance_change_summary=json.dumps(self.balance_change))
+
+        def identify(agent):
+            reply = ask_list(agent, prompt, "victim identification")
+            return parse_victims(reply, self.balance_change)
+
+        # A list of full addresses needs more room than a map of short role labels.
+        self.potential_victim = classify_call(self.agent, "victims", prompt, 1024, identify)
+
     def _identify_attackers(self):
         self.potential_attacker.append(self.txn_info['address_info']['from_address'])
         for addr in self.txn_info['address_info']['to_address']:

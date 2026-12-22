@@ -90,6 +90,7 @@ class Run:
         self.log_bytes = 0
         # durable progress: a run must leave a readable record even if the process is killed
         self.memory = ""
+        self.stage_attempts = {}
         self.tokens_total = 0
         self.last_persist_at = 0.0
         self.last_history_push_at = 0.0
@@ -103,7 +104,7 @@ class Run:
             "created_at": self.created_at, "finished_at": self.finished_at,
             "last_activity_at": self.last_activity_at, "error": self.error,
             "stages": self.stages, "current": self.current, "summary": self.summary,
-            "memory": self.memory, "tokens_total": self.tokens_total,
+            "memory": self.memory, "tokens_total": self.tokens_total, "stage_attempts": self.stage_attempts,
             "resume_from": self.resume_from,
         }
 
@@ -437,6 +438,23 @@ class RunManager:
                 self._set_stage(run, "collect", "active")
                 run.current = {"title": "Pipeline started", "description": "Preparing to fetch the transaction."}
                 self._event(run, "Pipeline started", "info")
+            elif event == "stage_attempt":
+                stage = payload.get("stage")
+                latency = payload.get("latency_ms")
+                if (stage in ("classify", "analyze", "rank") and
+                        payload.get("outcome") in ("ok", "failed", "timeout", "output_limit") and
+                        isinstance(latency, (int, float)) and 0 <= latency < float("inf") and
+                        all(isinstance(payload.get(k), str) for k in ("model", "operation"))):
+                    run.stage_attempts.setdefault(stage, []).append({
+                        "model": payload["model"][:160], "operation": payload["operation"][:100],
+                        "outcome": payload["outcome"], "latency_ms": latency,
+                    })
+                    if stage == "classify":
+                        attempt = run.stage_attempts[stage][-1]
+                        for key in ("prompt_chars", "prompt_tokens", "completion_tokens", "output_cap"):
+                            value = payload.get(key)
+                            attempt[key] = value if type(value) is int and value >= 0 else None
+                    run.last_activity_at = time.time()
             elif event == "result":
                 run.result_ready = True
             elif event == "error":
@@ -831,6 +849,10 @@ class RunManager:
     def _classify_failure(self, run: Run, rc) -> dict:
         err = run.worker_error or {}
         message = err.get("message", "")
+        if err.get("type") == "ClassifyProvidersDegraded":
+            return {"code": "all_providers_degraded", "stage": "classify",
+                    "message": run.redactor.clean(message) or "All configured classify providers failed.",
+                    "hint": "Retry when a classify provider recovers or configure a working fallback."}
         if err.get("type") == "AllProvidersDegraded":
             return {"code": "all_providers_degraded",
                     "message": run.redactor.clean(message) or "All configured analysis providers are degraded.",

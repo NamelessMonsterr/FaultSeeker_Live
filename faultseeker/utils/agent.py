@@ -25,6 +25,7 @@ PROVIDER_ERROR_TEXT = "An error occurred."      # what _send_message returns whe
 # Tokens charged by this process so far. The per-candidate persistence needs to know what one candidate cost, and the
 # provider only tells us per call.
 _TOKENS_SPENT = 0
+_CLASSIFY_METRICS = ContextVar("classify_metrics", default=None)
 
 
 def tokens_spent() -> int:
@@ -45,6 +46,9 @@ def _report_usage(completion, label=""):
     prompt = getattr(usage, "prompt_tokens", None)
     completion_tokens = getattr(usage, "completion_tokens", None)
     total = getattr(usage, "total_tokens", None)
+    metrics = _CLASSIFY_METRICS.get()
+    if metrics is not None:
+        metrics.update(prompt_tokens=prompt, completion_tokens=completion_tokens)
     if total is None and prompt is None and completion_tokens is None:
         return
     global _TOKENS_SPENT
@@ -164,9 +168,9 @@ def _attempt_seconds(provider):
     seconds = float(getattr(provider, "timeout_seconds", 120))
     stage = _ATTEMPT_STAGE.get()
     if stage:
-        # Large classification prompts can use the remaining Stage 1 budget.
+        # Allow large prompts while leaving room for failover in Stage 1.
         if stage == "classify":
-            seconds = max(seconds, 900.0)
+            seconds = 300.0
         name = f"FAULTSEEKER_{stage.upper()}_TIMEOUT_SECONDS"
         try:
             override = float(os.environ.get(name, ""))
@@ -196,6 +200,49 @@ def remaining_seconds():
     """Seconds left of the current deadline, or None when there is none."""
     when = _DEADLINE.get()
     return None if when is None else when - monotonic()
+
+
+@contextmanager
+def stage_attempt(stage, model, operation, **metrics):
+    """Record only bounded metadata in the worker stream, including on terminal failure."""
+    start = monotonic()
+    outcome = "failed"
+    if stage == "classify":
+        metrics.update(prompt_tokens=None, completion_tokens=None)
+        token = _CLASSIFY_METRICS.set(metrics)
+    try:
+        yield metrics
+        outcome = "ok"
+    except ProviderFailure as exc:
+        if exc.kind == "deadline":
+            outcome = "timeout"
+        elif exc.kind == "output_limit":
+            outcome = "output_limit"
+        raise
+    finally:
+        if stage == "classify":
+            _CLASSIFY_METRICS.reset(token)
+        if os.getenv("FAULTSEEKER_ISOLATED_RUN") == "1":
+            from faultseeker.server.worker import emit
+            emit(dict(event="stage_attempt", stage=stage, model=model, operation=operation,
+                      outcome=outcome, latency_ms=round((monotonic() - start) * 1000, 2), **metrics))
+
+
+def _check_classify_output(content, finish_reason):
+    """Reject truncation and runaway output before even a syntactically valid answer can be used."""
+    metrics = _CLASSIFY_METRICS.get()
+    if metrics is None:
+        return
+    cap = metrics["output_cap"]
+    prompt, completion = metrics["prompt_tokens"], metrics["completion_tokens"]
+    truncated = str(finish_reason).lower() in ("length", "max_tokens", "max_output_tokens")
+    over_cap = completion is not None and completion >= cap
+    disproportionate = (prompt is not None and completion is not None
+                        and completion > max(128, 2 * prompt))
+    # A gateway may omit usage or ignore the limit. Never pass an enormous reply to the parser.
+    oversized = isinstance(content, str) and len(content) > min(6 * cap, max(768, 2 * metrics["prompt_chars"]))
+    if truncated or over_cap or disproportionate or oversized:
+        raise ProviderFailure("output_limit", f"Classify reply exceeded the output guard (cap {cap} tokens)")
 
 
 def describe_provider_exception(exc: BaseException):
@@ -403,7 +450,7 @@ class AbstractAgent(abc.ABC):
 
         def out_of_time(delay=0.0):
             left = remaining_seconds()
-            return left is not None and left <= delay + 1.0
+            return left is not None and left <= delay + (0 if _ATTEMPT_STAGE.get() == "classify" else 1.0)
 
         while True:
             if out_of_time():
@@ -420,12 +467,19 @@ class AbstractAgent(abc.ABC):
                     content = bounded_call(call, seconds)
                 if candidate and monotonic() - started >= seconds:
                     raise TimeoutError
+            except ProviderFailure:
+                self.memory.append({"role": "assistant", "content": ""})
+                raise
             except TimeoutError:
                 self.memory.append({"role": "assistant", "content": ""})
                 raise ProviderFailure("deadline", "provider request timed out") from None
             except Exception as exc:
-                traceback.print_exc()
                 label, status, transient = describe_provider_exception(exc)
+                if _ATTEMPT_STAGE.get() == "classify":
+                    self.memory.append({"role": "assistant", "content": ""})
+                    kind = "deadline" if "timeout" in label.lower() or status == 408 else "call_failed"
+                    raise ProviderFailure(kind, f"the provider call failed ({label})") from None
+                traceback.print_exc()
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
                 if candidate:
                     self.memory.append({"role": "assistant", "content": ""})
@@ -606,6 +660,9 @@ class AbstractAgent(abc.ABC):
         expect = tuple(expect) if isinstance(expect, (tuple, list)) else (expect,)
         wanted = " or ".join(t.__name__ for t in expect)
 
+        if _ATTEMPT_STAGE.get() == "classify":
+            # Classification owns retries across models, including invalid replies.
+            return self.query_json_once(user_message, temperature, expect)
         failure_message = None
         for attempt in range(len(CONTENT_RETRY_DELAYS) + 1):
             if attempt:
@@ -728,8 +785,16 @@ class OllmaAgent(AbstractAgent):
                 # (it is the one the budget was computed for) and only the retained history is sent, as for the other providers.
                 options['num_ctx'] = self.budget.context_tokens
                 messages = self._truncate_history(self.memory)
+            metrics = _CLASSIFY_METRICS.get()
+            if metrics is not None:
+                options["num_predict"] = metrics["output_cap"]
             response = send(model=self.model, messages=messages, options=options)
-            return response['message']['content']
+            content = response['message']['content']
+            if metrics is not None:
+                metrics.update(prompt_tokens=response.get("prompt_eval_count"),
+                               completion_tokens=response.get("eval_count"))
+                _check_classify_output(content, response.get("done_reason"))
+            return content
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message: str, temperature = 0.3) -> str:
@@ -774,6 +839,13 @@ class GPTAgent(AbstractAgent):
         for key, value in (getattr(self, '_param_overrides', {}) or {}).items():
             if key in params:                      # never send a parameter the model does not declare
                 params[key] = value
+        metrics = _CLASSIFY_METRICS.get()
+        if metrics is not None:
+            key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
+            metrics["output_cap"] = min(metrics["output_cap"], params.get(key, metrics["output_cap"]))
+            params[key] = metrics["output_cap"]
+            if key == "max_completion_tokens":
+                params.pop("max_tokens", None)
         if self.resolved.temperature_mode == 'pass':
             params['temperature'] = temperature
         elif self.resolved.temperature_mode == 'fixed':
@@ -801,10 +873,13 @@ class GPTAgent(AbstractAgent):
                 **extra
             )
             # A late SDK reply must not charge the next candidate's running total.
-            if _CANDIDATE_SLOW_LIMIT.get() is None or remaining_seconds() > 0:
+            if remaining_seconds() is None or remaining_seconds() > 0:
                 _report_usage(completion, getattr(self, '_usage_label', '') or '')
             choices = getattr(completion, 'choices', None)
-            return choices[0].message.content if choices else None       # no choices counts as no content
+            choice = choices[0] if choices else None
+            content = choice.message.content if choice else None
+            _check_classify_output(content, getattr(choice, "finish_reason", None))
+            return content
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message, temperature=0):

@@ -23,7 +23,7 @@ from faultseeker.prompts.function_analysis import (
 )
 from faultseeker.budget import Part, REQUIRED
 from faultseeker.utils.agent import (AbstractAgent, InputLimitExceeded, ModelResponseError, ProviderFailure, deadline,
-                                     provider_stage, remaining_seconds, tokens_spent)
+                                     provider_stage, remaining_seconds, stage_attempt, tokens_spent)
 from faultseeker.utils.evidence import normalize_confidence, normalize_evidence
 from faultseeker.utils.identity import IdentityError, parse_identity, resolve_identity
 from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
@@ -1448,7 +1448,8 @@ class FunctionAnalyzer:
         Labelled, because otherwise its tokens are indistinguishable from the candidate analysis in the
         run log and a chain's cost cannot be attributed to the step that spent it.
         """
-        with self.agent.params_override(_label=f"ranking({effort})", reasoning_effort=effort):
+        with (stage_attempt("rank", getattr(self, 'txn_analyzer_model', ''), "ranking"),
+              self.agent.params_override(_label=f"ranking({effort})", reasoning_effort=effort)):
             return self.agent.query_json(prompt_text, expect=(list, dict))
 
     def _ranking_covers_candidates(self, ranked):
@@ -1492,7 +1493,8 @@ class FunctionAnalyzer:
         reply (text, wrong type, empty) is ignored and the larger candidate list is kept, so nothing is dropped by a
         garbled answer and an unparsed string is never iterated as if it were a list of functions."""
         try:
-            reply = self.agent.query_json(prompt, expect=(list, dict))
+            with stage_attempt("analyze", getattr(self, 'txn_analyzer_model', ''), "narrowing"):
+                reply = self.agent.query_json(prompt, expect=(list, dict))
         except ModelResponseError as exc:
             print(f"         narrowing reply ignored ({exc}); keeping all {current_count} candidates")
             return None
@@ -2098,7 +2100,8 @@ class FunctionAnalyzer:
             'tokens': int(tokens or 0),
             'model': getattr(self, 'txn_analyzer_model', ''),
             **({'run_id': os.environ['FAULTSEEKER_RUN_ID']} if os.getenv('FAULTSEEKER_RUN_ID') else {}),
-            'finished_at': time.time(),
+            'finished_at': 
+time.time(),
             'findings': findings,
             'evidence_gaps': {i: self.evidence_gaps[i] for i in identities if i in getattr(self, 'evidence_gaps', {})},
             'local_error': not ok and bool(set(identities) & getattr(self, 'local_failures', set())),
@@ -2390,7 +2393,8 @@ class FunctionAnalyzer:
                 from faultseeker.utils import agent as _agent_module
                 _agent_module.begin_transcript()
                 label_scope = f"candidate({','.join(identities)[:40]})"
-                with (self._attempt_timer(budget_seconds), deadline(budget_seconds), _agent_module.candidate_requests(),
+                with (stage_attempt("analyze", getattr(self, 'txn_analyzer_model', ''), label_scope),
+                      self._attempt_timer(budget_seconds), deadline(budget_seconds), _agent_module.candidate_requests(),
                       self._candidate_scope(label_scope)):
                     self._function_analysis_init()
                     self._record_evidence_gaps()

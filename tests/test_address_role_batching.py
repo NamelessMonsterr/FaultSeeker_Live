@@ -56,16 +56,15 @@ def addr(n):
 
 def test_one_call_per_batch_and_every_address_classified(monkeypatch):
     addresses = [addr(i) for i in range(20)]
-    agent = BatchScript({"a1": ["lending"], "a2": ["flashloan"], "a3": ["stablecoin"], "a4": ["unknown"],
-                         "a5": ["lending"], "a6": ["lending"], "a7": ["lending"], "a8": ["lending"]})
+    agent = BatchScript({"a1": ["lending"], "a2": ["flashloan"], "a3": ["stablecoin"], "a4": ["unknown"]})
     c = make_classifier(agent, addresses, monkeypatch)
     c._identify_role_of_address()
 
-    assert len(agent.prompts) == 3, "20 addresses at 8 per call is 3 calls, not 20"
-    assert agent.ids_asked(0) == [f"a{i}" for i in range(1, 9)]
+    assert len(agent.prompts) == 5, "20 addresses at 4 per call is 5 calls"
+    assert agent.ids_asked(0) == [f"a{i}" for i in range(1, 5)]
     assert agent.ids_asked(2) == ["a1", "a2", "a3", "a4"]
-    assert len(c.address_inspected) == 17, "roles that are not unknown/vulnerable are inspected"
-    assert all(c.address_to_be_inspected[a]["role"] == ["unknown"] for a in [addr(3), addr(11), addr(19)])
+    assert len(c.address_inspected) == 15, "roles that are not unknown/vulnerable are inspected"
+    assert all(c.address_to_be_inspected[addr(i)]["role"] == ["unknown"] for i in range(3, 20, 4))
     assert addr(0) in c.address_inspected and addr(0) not in c.address_to_be_inspected
 
 

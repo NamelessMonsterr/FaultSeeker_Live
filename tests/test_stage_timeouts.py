@@ -55,7 +55,7 @@ def test_slow_classify(monkeypatch, seconds):
     with agent.deadline(900):
         result = c.run("offline", "avax")
     assert result["inspected_address"][addr(1)]["role"] == ["lending"]
-    assert len(bounds) == 1 and 899 < bounds[0] <= 900
+    assert len(bounds) == 1 and 299 < bounds[0] <= 300
     if real_wait:
         assert time.monotonic() - start >= 150
     print("provider", seconds, "bound", bounds, "elapsed", time.monotonic() - start)
@@ -77,7 +77,7 @@ def test_silent_classify(monkeypatch):
             c.run("offline", "avax")
         elapsed = time.monotonic() - start
         print("silent provider", calls, "elapsed", elapsed)
-        assert calls == [.2] and .19 <= elapsed < .45
+        assert len(calls) == 1 and 0 < calls[0] <= .2 and .19 <= elapsed < .45
     finally:
         release.set()
 
@@ -100,4 +100,4 @@ def test_stage_bounds_restore_and_respect_deadlines(monkeypatch):
 def test_invalid_override_keeps_finite_classify_bound(monkeypatch, bad):
     monkeypatch.setenv("FAULTSEEKER_CLASSIFY_TIMEOUT_SECONDS", bad)
     with agent.provider_stage("classify"):
-        assert agent._attempt_seconds(SimpleNamespace(timeout_seconds=120)) == 900
+        assert agent._attempt_seconds(SimpleNamespace(timeout_seconds=120)) == 300

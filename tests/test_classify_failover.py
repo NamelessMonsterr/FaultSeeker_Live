@@ -1,0 +1,237 @@
+"""Offline classify through GPTAgent, the worker marker stream and the run record."""
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from faultseeker.server import history, runs
+from faultseeker.utils import agent
+from tests.test_stage_timeouts import classifier, addr
+from tests.test_provider_resilience import status_error
+
+PRIMARY = "qwen4-35b-nim"
+BACKUP = "gemini-3.8-flash"
+
+
+def answer(text='{"a1":["lending"]}'):
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
+
+
+@pytest.fixture
+def setup(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("FAULTSEEKER_ISOLATED_RUN", "1")
+    monkeypatch.setenv("FAULTSEEKER_ENABLED_MODELS", f"{PRIMARY},{BACKUP}")
+    monkeypatch.setenv("FAULTSEEKER_ANALYSIS_FALLBACK_MODELS", BACKUP)
+    monkeypatch.setenv("FAULTSEEKER_CLASSIFY_TIMEOUT_SECONDS", ".2")
+    monkeypatch.setenv("GEMINI_API_KEY", "offline")
+    monkeypatch.setattr(agent, "_RATE_SLOTS", {})
+    monkeypatch.setattr(runs.settings, "RUNS_DIR", tmp_path)
+    state = SimpleNamespace(calls=[], limits=[], release=threading.Event(), backup=answer, primary=answer)
+
+    def request(lane, **kw):
+        state.calls.append((lane, kw["timeout"]))
+        state.limits.append(kw.get("max_tokens"))
+        return (state.primary if lane == PRIMARY else state.backup)()
+
+    def silent():
+        state.release.wait(5)
+        return answer()
+
+    def fail():
+        raise status_error(504)
+
+    state.silent, state.fail = silent, fail
+    state.c = classifier(monkeypatch, 120, lambda **kw: request(PRIMARY, **kw))
+    monkeypatch.setattr(agent, "OpenAI", lambda **kw: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=lambda **args: request(BACKUP, **args)))))
+
+    def record(exc=None):
+        manager = runs.RunManager()
+        run = runs.Run("hash", "avax", PRIMARY, "server", "server")
+        manager._write_meta(run)
+        manager._handle_line(run, "Classifying addresses...")
+        for line in capsys.readouterr().out.splitlines():
+            manager._handle_line(run, line)
+        if exc:
+            manager._handle_line(run, runs.MARKER + " " + json.dumps(
+                dict(event="error", type=type(exc).__name__, message=str(exc))))
+            manager._decide(run, False)
+        return history.document(run)
+
+    state.record = record
+    yield state
+    state.release.set()
+
+
+def test_silent_primary_completes_on_backup(setup):
+    setup.primary = setup.silent
+    with agent.deadline(900):
+        result = setup.c.run("offline", "avax")
+    assert result["inspected_address"][addr(1)]["role"] == ["lending"]
+    rows = setup.record()["stage_attempts"]["classify"]
+    assert [(r["model"], r["outcome"]) for r in rows] == [(PRIMARY, "timeout"), (BACKUP, "ok")]
+    assert 150 <= rows[0]["latency_ms"] < 1500
+
+
+def test_all_lanes_fail_fast(setup):
+    setup.primary = setup.backup = setup.fail
+    start = time.monotonic()
+    with agent.deadline(900), pytest.raises(agent.ProviderFailure) as err:
+        setup.c.run("offline", "avax")
+    record = setup.record(err.value)
+    assert record["error"]["code"] == "all_providers_degraded"
+    assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP]
+    assert time.monotonic() - start < 2
+    assert [r["outcome"] for r in record["stage_attempts"]["classify"]] == ["failed", "failed"]
+
+
+def test_both_attempts_share_enclosing_deadline(setup, monkeypatch):
+    monkeypatch.setenv("FAULTSEEKER_CLASSIFY_TIMEOUT_SECONDS", "750")
+    setup.primary = setup.backup = setup.silent
+    start = time.monotonic()
+    with agent.deadline(.6), pytest.raises(agent.ProviderFailure):
+        setup.c.run("offline", "avax")
+    assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP]
+    assert 0 < setup.calls[0][1] <= .3 and 0 < setup.calls[1][1] <= .35
+    assert .5 < time.monotonic() - start < .9
+
+
+def test_victim_failure_switches_all_remaining_roles(setup, monkeypatch):
+    from faultseeker.forensics import fund_flow_analyzer
+    from tests.test_forensics_safe_parsing import txn_info
+
+    monkeypatch.setattr(fund_flow_analyzer, "build_agent", lambda *_: setup.c.agent)
+    setup.c.fundflow_analyzer = fund_flow_analyzer.FundFlowAnalyzer(PRIMARY)
+    setup.c.txn_info_collector.run = lambda *_: txn_info()
+    setup.primary = setup.fail
+    replies = iter(["[]", '{"a1":["lending"]}'])
+    setup.backup = lambda: answer(next(replies))
+    result = setup.c.run("offline", "avax")
+    assert result["inspected_address"][addr(1)]["role"] == ["lending"]
+    assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP, BACKUP]
+    rows = setup.record()["stage_attempts"]["classify"]
+    assert setup.limits == [1024, 1024, 256]
+    assert [row["operation"] for row in rows] == ["victims", "victims", "address_roles"]
+
+
+def test_completed_batch_is_not_replayed(setup):
+    setup.c.ROLE_BATCH_SIZE = 1
+    setup.c.address_to_be_inspected[addr(2)] = {"function_calls": {"second()": 1}, "label": ""}
+    replies = iter(['{"a1":["stablecoin"]}', '{"wrong":[]}'])
+    setup.primary = lambda: answer(next(replies))
+    result = setup.c.run("offline", "avax")
+    assert result["inspected_address"][addr(1)]["role"] == ["stablecoin"]
+    assert result["inspected_address"][addr(2)]["role"] == ["lending"]
+    assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY, BACKUP]
+
+
+def test_stage_one_respects_worker_segment_deadline(setup, monkeypatch):
+    from faultseeker.forensics.orchestrator import ForensicsOrchestrator
+    stage = object.__new__(ForensicsOrchestrator)
+    stage._run = setup.c.run
+    setup.primary = setup.backup = setup.silent
+    monkeypatch.setenv("FAULTSEEKER_CLASSIFY_TIMEOUT_SECONDS", "300")
+    monkeypatch.setenv("FAULTSEEKER_SEGMENT_DEADLINE", str(time.monotonic() + .5))
+    with pytest.raises(agent.ProviderFailure):
+        stage.run("offline", "avax")
+    assert len(setup.calls) == 2 and sum(t for _, t in setup.calls) <= .5
+
+
+def test_expired_deadline_sends_nothing(setup):
+    with agent.deadline(0), pytest.raises(agent.ProviderFailure, match="deadline"):
+        setup.c.run("offline", "avax")
+    assert setup.calls == []
+
+
+def test_stage_one_returns_forensics_result_after_timeout(setup, monkeypatch):
+    from faultseeker.forensics import orchestrator, address_classifier
+    stage = object.__new__(orchestrator.ForensicsOrchestrator)
+    stage._preflight = lambda *_: True
+    stage.model, stage.cache_dir = PRIMARY, None
+    stage.address_classifier = setup.c
+    stage.txn_sequencer = setup.c.txn_sequencer
+    stage.txn_info_collector = setup.c.txn_info_collector
+    trace = dict(trace={}, repeated_patterns={}, function_calls_to_expand_loc=dict(
+        flashloan_callback=[], name_in_hash=[]), address_calls_with_created_contract_in_params=[])
+    for module in (orchestrator, address_classifier):
+        monkeypatch.setattr(module, "TraceAnalyzer", lambda *_: SimpleNamespace(run=lambda: trace))
+    setup.primary = setup.silent
+    result, _, _ = stage.run("offline", "avax")
+    assert result.inspected_address[addr(1)]["role"] == ["lending"]
+    assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP]
+
+
+def test_run_record_keeps_stage_attempts_separate(setup):
+    with agent.stage_attempt("analyze", PRIMARY, "candidate(test)"):
+        pass
+    with agent.stage_attempt("rank", BACKUP, "ranking"):
+        pass
+    rows = setup.record()["stage_attempts"]
+    assert rows["analyze"][0]["model"] == PRIMARY
+    assert rows["rank"][0]["model"] == BACKUP
+    assert rows["rank"][0]["latency_ms"] >= 0
+
+
+def test_6000_completion_tokens_fail_over_even_with_valid_roles(setup):
+    def runaway():
+        result = answer('{"a1":["stablecoin"]}')
+        result.usage = SimpleNamespace(prompt_tokens=790, completion_tokens=6000)
+        return result
+
+    setup.primary = runaway
+    result = setup.c.run("offline", "avax")
+    assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP]
+    assert result["inspected_address"][addr(1)]["role"] == ["lending"]
+    rows = setup.record()["stage_attempts"]["classify"]
+    assert setup.limits == [256, 256]
+    assert rows[0]["outcome"] == "output_limit"
+    assert rows[0]["prompt_tokens"] == 790 and rows[0]["completion_tokens"] == 6000
+    assert rows[1]["outcome"] == "ok"
+
+
+@pytest.mark.parametrize("reason,prompt,completion", [
+    ("length", None, None),    # provider signalled truncation without usage
+    ("stop", 790, 256),        # exactly at the cap even though JSON parses
+    ("stop", 80, 220),         # disproportionate yet below the requested limit
+])
+def test_output_guard_rejects_before_parsing(setup, reason, prompt, completion):
+    def suspicious():
+        result = answer()
+        result.choices[0].finish_reason = reason
+        if prompt is not None:
+            result.usage = SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion)
+        return result
+
+    setup.primary = suspicious
+    setup.c.run("offline", "avax")
+    rows = setup.record()["stage_attempts"]["classify"]
+    assert [(r["model"], r["outcome"]) for r in rows] == [(PRIMARY, "output_limit"), (BACKUP, "ok")]
+    assert rows[0]["completion_tokens"] == completion and rows[0]["prompt_tokens"] == prompt
+
+
+def test_four_roles_then_one_with_separate_caps_and_usage(setup):
+    for i in range(2, 6):
+        setup.c.address_to_be_inspected[addr(i)] = {"function_calls": {f"f{i}()": 1}, "label": ""}
+
+    def normal():
+        result = answer(json.dumps({f"a{i}": ["lending"] for i in range(1, 5)}))
+        result.usage = SimpleNamespace(prompt_tokens=916, completion_tokens=180)
+        return result
+
+    setup.primary = normal
+    result = setup.c.run("offline", "avax")
+    assert len(result["inspected_address"]) == 5
+    assert setup.limits == [512, 256]
+    rows = setup.record()["stage_attempts"]["classify"]
+    assert [r["output_cap"] for r in rows] == [512, 256]
+    assert all(r["completion_tokens"] == 180 and r["outcome"] == "ok" for r in rows)
+    assert "max_tokens" not in setup.c.agent._request_params(0)
+
+
+def test_oversized_unmetered_text_fails_over(setup):
+    setup.primary = lambda: answer(json.dumps({"a1": ["x" * 12000]}))
+    setup.c.run("offline", "avax")
+    assert [m for m, _ in setup.calls] == [PRIMARY, BACKUP]
+    assert setup.record()["stage_attempts"]["classify"][0]["outcome"] == "output_limit"

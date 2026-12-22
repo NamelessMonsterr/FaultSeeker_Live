@@ -104,7 +104,11 @@ class ForensicsOrchestrator:
         return min(max(value, 60), 7200)
 
     def run(self, txn_hash: str, chain: str):
-        with deadline(self._stage_seconds()):
+        seconds = self._stage_seconds()
+        end = os.getenv("FAULTSEEKER_SEGMENT_DEADLINE") or os.getenv("FAULTSEKER_SEGMENT_DEADLINE")
+        if end:
+            seconds = min(seconds, float(end) - time.monotonic())
+        with deadline(seconds):
             return self._run(txn_hash, chain)
 
     @staticmethod

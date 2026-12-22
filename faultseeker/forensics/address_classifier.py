@@ -2,6 +2,7 @@ import json
 from copy import deepcopy
 from faultseeker.data_collection.txn_sequencer import TransactionSequencer
 from faultseeker.data_collection.txn_info_collector import TransactionInfoCollector
+from faultseeker.forensics.classify_lanes import classification_lanes, classify_call
 from faultseeker.forensics.contracts import ForensicsModelError, is_flagged
 from faultseeker.utils.agent import ModelResponseError, ProviderFailure, provider_stage
 from faultseeker.forensics.trace_analyzer import TraceAnalyzer
@@ -66,11 +67,11 @@ class AddressClassifier:
     
     # Addresses classified per model call. One call per address cost ~35 calls and ~19K tokens on an
     # address-heavy candidate; batching sends the same evidence once per batch instead.
-    ROLE_BATCH_SIZE = 8
+    ROLE_BATCH_SIZE = 4
 
     def _role_summary(self, addr):
         """The evidence for one address: its function calls by name, plus the label the fund-flow pass had."""
-        summary = deepcopy(self.address_to_be_inspected[addr])
+        summary = dict(self.address_to_be_inspected[addr])
         summary['function_calls'] = list(self.address_to_be_inspected[addr]['function_calls'].keys())
         summary['address'] = addr
         return summary
@@ -82,12 +83,19 @@ class AddressClassifier:
         an address silently dropped here would be a gap in the analysis. Addresses the reply leaves out are asked
         again by the caller, once.
         """
-        ids = {f"a{i + 1}": addr for i, addr in enumerate(batch)}
-        payload = [dict(self._role_summary(addr), id=key) for key, addr in ids.items()]
+        payload = [dict(self._role_summary(addr), id=f"a{i}") for i, addr in enumerate(batch, 1)]
         prompt = (self.prompts.identify_role_of_address_batch
                   + '\nThe addresses are as follows:' + json.dumps(payload))
+        # A short array of role names per ID, with room for JSON and reasoning.
+        cap = min(512, max(256, 128 * len(batch)))
+        return classify_call(self.agent, "address_roles", prompt, cap,
+                             lambda agent: self._roles_reply(agent, batch, prompt))
+
+    @staticmethod
+    def _roles_reply(agent, batch, prompt):
+        ids = {f"a{i + 1}": addr for i, addr in enumerate(batch)}
         try:
-            reply = self.agent.query_json(prompt, expect=dict)
+            reply = agent.query_json(prompt, expect=dict)
         except ProviderFailure:
             raise
         except ModelResponseError as exc:      # an unusable reply is a typed failure, never a clean classification
@@ -136,10 +144,11 @@ class AddressClassifier:
             apply_roles(batch, roles)
             answered.update(roles)
         missing = [addr for addr in pending if addr not in answered]
-        if missing:
-            with self.agent.params_override(_label=f'stage1:address roles retry x{len(missing)}'):
-                roles = self._ask_roles_batch(missing)
-            apply_roles(missing, roles)
+        for index in range(0, len(missing), size):
+            batch = missing[index:index + size]
+            with self.agent.params_override(_label=f'stage1:address roles retry x{len(batch)}'):
+                roles = self._ask_roles_batch(batch)
+            apply_roles(batch, roles)
 
         for addr in list(self.address_inspected):
             if addr in self.address_to_be_inspected:
@@ -176,14 +185,15 @@ class AddressClassifier:
 
         # Analyze trace and fund flow
         self.tx_analysis = TraceAnalyzer(self.txn_seq, self.txn_info, self.model).run()
-        self.fundflow_analysis_result = self.fundflow_analyzer.run(self.txn_info)
+        with classification_lanes(self.model):
+            self.fundflow_analysis_result = self.fundflow_analyzer.run(self.txn_info)
 
-        if not self.fundflow_analysis_result:
-            return None
+            if not self.fundflow_analysis_result:
+                return None
 
-        # Classify addresses
-        self._filter_address_based_on_victim_attacker()
-        self._identify_role_of_address()
+            # Classify addresses
+            self._filter_address_based_on_victim_attacker()
+            self._identify_role_of_address()
 
         # Build result
         result = {
