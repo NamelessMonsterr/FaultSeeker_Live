@@ -2412,7 +2412,7 @@ time.time(),
                     self.resume_at = identities[0]
                     break
                 kind = exc.kind if isinstance(exc, ProviderFailure) else getattr(exc, 'provider_kind', None)
-                if lanes and kind and kind != 'input_limit':
+                if lanes and kind and kind not in ('input_limit', 'call_budget', 'workers_busy', 'pacing_deadline'):
                     failed = lanes.pop(0)
                     print(f"         [analysis] degraded {failed}: {last_detail}", flush=True)
                     if not lanes:

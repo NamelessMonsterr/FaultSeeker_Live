@@ -91,6 +91,7 @@ class Run:
         # durable progress: a run must leave a readable record even if the process is killed
         self.memory = ""
         self.stage_attempts = {}
+        self.call_spend = []
         self.tokens_total = 0
         self.last_persist_at = 0.0
         self.last_history_push_at = 0.0
@@ -105,7 +106,9 @@ class Run:
             "last_activity_at": self.last_activity_at, "error": self.error,
             "stages": self.stages, "current": self.current, "summary": self.summary,
             "memory": self.memory, "tokens_total": self.tokens_total, "stage_attempts": self.stage_attempts,
-            "resume_from": self.resume_from,
+            "candidates": self.candidates, "log_offset": self.log_offset,
+            "connection_errors": self.connection_errors, "model_errors": self.model_errors,
+            "call_spend": self.call_spend, "resume_from": self.resume_from,
         }
 
 
@@ -283,8 +286,9 @@ class RunManager:
         run = Run(meta["txn_hash"], meta["chain"], meta["model"], meta.get("rpc_mode", "server"),
                   meta.get("key_source", "none"))
         run.id = run_id
-        for key in ("state", "created_at", "finished_at", "last_activity_at", "error", "stages", "current", "summary", "provider", "key_check", "resume_from"):
-            if key in meta:
+        # Restore only persisted fields. Older runs retain defaults for missing keys.
+        for key in run.meta():
+            if key != "id" and key in meta:
                 setattr(run, key, meta[key])
         try:
             run.events = [json.loads(x) for x in (d / "events.jsonl").read_text(encoding="utf-8").splitlines() if x]
@@ -438,6 +442,16 @@ class RunManager:
                 self._set_stage(run, "collect", "active")
                 run.current = {"title": "Pipeline started", "description": "Preparing to fetch the transaction."}
                 self._event(run, "Pipeline started", "info")
+            elif event == "call_spend":
+                fields = ("attempts", "failed_attempts", "failed_tokens", "unconfirmed_reserve")
+                if all(type(payload.get(k)) is int and payload[k] >= 0 for k in fields):
+                    row = {k: payload[k] for k in fields}
+                    stage, reason = payload.get("stage"), payload.get("reason")
+                    statuses = payload.get("http_statuses")
+                    row["stage"] = stage if stage in ("classify", "rank", "analyze") else None
+                    row["reason"] = reason if reason is None or re.fullmatch(r"[a-z_]{1,40}", str(reason)) else "failed"
+                    row["http_statuses"] = [n for n in statuses if type(n) is int and 100 <= n <= 599] if isinstance(statuses, list) else []
+                    run.call_spend.append(row)
             elif event == "stage_attempt":
                 stage = payload.get("stage")
                 latency = payload.get("latency_ms")
@@ -451,6 +465,13 @@ class RunManager:
                     })
                     if stage == "classify":
                         attempt = run.stage_attempts[stage][-1]
+                        reason = payload.get("reason")
+                        if "reason" in payload and (reason in (None, "cap_hit", "disproportionate", "truncated",
+                                                             "malformed_json", "invalid_response", "timeout",
+                                                             "provider_error", "input_limit", "oversized",
+                                                             "workers_busy", "call_budget", "pacing_deadline")
+                                                    or re.fullmatch(r"http_[1-5][0-9]{2}", str(reason))):
+                            attempt["reason"] = reason
                         for key in ("prompt_chars", "prompt_tokens", "completion_tokens", "output_cap"):
                             value = payload.get(key)
                             attempt[key] = value if type(value) is int and value >= 0 else None

@@ -2,7 +2,7 @@ import json
 from copy import deepcopy
 from faultseeker.data_collection.txn_sequencer import TransactionSequencer
 from faultseeker.data_collection.txn_info_collector import TransactionInfoCollector
-from faultseeker.forensics.classify_lanes import classification_lanes, classify_call
+from faultseeker.forensics.classify_lanes import ResizeRoles, classification_lanes, classify_call
 from faultseeker.forensics.contracts import ForensicsModelError, is_flagged
 from faultseeker.utils.agent import ModelResponseError, ProviderFailure, provider_stage
 from faultseeker.forensics.trace_analyzer import TraceAnalyzer
@@ -88,8 +88,12 @@ class AddressClassifier:
                   + '\nThe addresses are as follows:' + json.dumps(payload))
         # Allow 192 tokens per ID for reasoning and role JSON, with a single-ID floor.
         cap = max(256, 192 * len(batch))
-        return classify_call(self.agent, "address_roles", prompt, cap,
-                             lambda agent: self._roles_reply(agent, batch, prompt))
+        try:
+            return classify_call(self.agent, "address_roles", prompt, cap,
+                                 lambda agent: self._roles_reply(agent, batch, prompt), batch_size=len(batch))
+        except ResizeRoles:
+            mid = len(batch) // 2
+            return {**self._ask_roles_batch(batch[:mid]), **self._ask_roles_batch(batch[mid:])}
 
     @staticmethod
     def _roles_reply(agent, batch, prompt):

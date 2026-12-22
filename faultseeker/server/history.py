@@ -159,6 +159,7 @@ def document(run) -> dict:
         "events": (run.events or [])[-200:],
         # What the run cost and what it has settled so far: a record without these could not answer "where did it get to".
         "tokens_total": meta.get("tokens_total"),
+        "call_spend": meta.get("call_spend", []),
         "stage_attempts": meta.get("stage_attempts", {}),
         "resume_from": meta.get("resume_from"), "summary": meta.get("summary"),
         "candidates": list(getattr(run, "candidates", []) or []),

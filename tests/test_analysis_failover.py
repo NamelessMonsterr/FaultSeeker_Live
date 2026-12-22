@@ -92,13 +92,13 @@ def test_candidate_budget_restarts_on_next_lane(review):
     assert "wall-clock" in review.rows()[0]["failed_attempts"][0]["reason"]
 
 
-def test_slow_reply_is_degraded(review, monkeypatch):
+def test_slow_reply_is_used(review, monkeypatch):
     monkeypatch.setenv("FAULTSEEKER_ANALYSIS_SLOW_SECONDS", "0.5")
     review.transports[PRIMARY].script = ["ok"]
     review.transports[PRIMARY].clock = review.clock
     review.a._review_function_calls()
     assert review.transports[PRIMARY].kwargs[0]["timeout"] == 0.5
-    assert review.calls == [("foo", PRIMARY), ("foo", SECOND), ("bar", SECOND)]
+    assert review.calls == [("foo", PRIMARY), ("bar", PRIMARY)]
 
 
 def test_outer_deadline_pauses_without_failover(review):
