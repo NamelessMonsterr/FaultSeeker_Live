@@ -242,6 +242,20 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         name, addr = _split_key(key)
         candidates.append({"function": name, "address": addr, "evidence": ev})
 
+    # Join accepted scores by exact identity without changing the model's ordering.
+    functions = raw.get("function_results")
+    if isinstance(functions, list):
+        scores = {item.get("identity"): item["confidence_scores"] for item in functions
+                  if isinstance(item, dict) and isinstance(item.get("identity"), str)
+                  and item.get("execution") == "completed" and isinstance(item.get("confidence_scores"), list)}
+        for finding in ranking + candidates:
+            values = scores.get(f"{finding['function']}@{finding['address']}", [])
+            if values and all(type(v) in (int, float) and 0 < v <= 1 for v in values):
+                if len(values) == 1:
+                    finding["confidence_score"] = values[0]
+                else:
+                    finding["confidence_scores"] = values
+
     problem = raw.get("ranking_problem")
     problem = _shown(problem, 200) if isinstance(problem, str) and problem.strip() else ""
     if dropped or provider_error_leftovers:
@@ -326,7 +340,12 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
     gaps = raw.get("evidence_gaps")
     if isinstance(gaps, dict) and gaps:
         shortened = [k for k, v in gaps.items() if isinstance(v, list) and any(_is_reduction(x) for x in v)]
-        no_source = [k for k, v in gaps.items() if not (isinstance(v, list) and v and all(_is_reduction(x) for x in v))]
+        no_source = [k for k, v in gaps.items() if isinstance(v, list) and "no function source code" in v]
+        unconfirmed = [k for k, v in gaps.items() if isinstance(v, list) and "adequacy not confirmed" in v]
+        if unconfirmed:
+            shown = ", ".join(_short_identity(k) for k in unconfirmed[:3])
+            warnings.append(f"Findings retained for {len(unconfirmed)} analyzed function(s) without "
+                            f"adequacy confirmation ({shown}).")
         if no_source:
             shown = ", ".join(_short_identity(k) for k in no_source[:3])
             more = f", and {len(no_source) - 3} more" if len(no_source) > 3 else ""
