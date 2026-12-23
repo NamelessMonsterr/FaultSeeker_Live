@@ -57,11 +57,6 @@ def _model_limit(client):
     return min(limit, configured)
 
 
-def _retry_cap(client, used):
-    larger = min(used * 2, 8192, _model_limit(client))
-    return larger if larger > used else None
-
-
 @logical_call()
 def classify_call(original, operation, prompt, output_cap, invoke, *, batch_size=1, retry_prompt=None):
     """Retry only the unfinished operation. Keep responsive lanes available for later batches."""
@@ -80,13 +75,13 @@ def classify_call(original, operation, prompt, output_cap, invoke, *, batch_size
     lanes = state.remaining.copy()
     roles = operation == "address_roles"
     unfinished = False
-    retry_cap = None
+    retrying = False
     while lanes:
         left = remaining_seconds()
         if left is not None and left <= 0:
             raise ProviderFailure("deadline", "Stage 1 deadline reached during classify")
         model = lanes[0]
-        next_cap = None
+        retry = False
         at_limit = False
         try:
             client = state.client(original, model, operation)
@@ -100,9 +95,9 @@ def classify_call(original, operation, prompt, output_cap, invoke, *, batch_size
                 # Even a single configured lane must not spend a whole short stage.
                 shares = max(2, len(lanes)) if lanes[0] == state.primary else len(lanes)
                 seconds = min(seconds, left / shares)
-            text = retry_prompt if retry_cap is not None and retry_prompt is not None else prompt
+            text = retry_prompt if retrying and retry_prompt is not None else prompt
             with (stage_attempt("classify", model, operation, prompt_chars=len(text),
-                                output_cap=retry_cap or output_cap, batch_size=batch_size) as metrics, deadline(seconds)):
+                                output_cap=output_cap, batch_size=batch_size) as metrics, deadline(seconds)):
                 # An earlier completion must not become input for the next independent batch.
                 if getattr(client, "memory", None):
                     client.memory = client.memory[:1]
@@ -115,40 +110,37 @@ def classify_call(original, operation, prompt, output_cap, invoke, *, batch_size
                     result = invoke(client, text) if retry_prompt is not None else invoke(client)
                 except ForensicsModelError:
                     at_limit = metrics["_model_limit"] and metrics["completion_tokens"] == metrics["output_cap"]
+                    retry = not roles and not retrying
                     metrics.setdefault("reason", "invalid_response")
                     raise
                 except ProviderFailure as exc:
-                    if exc.kind in ("output_limit", "truncated", "verbosity"):
+                    if exc.kind in ("output_limit", "truncated", "verbosity", "null_content",
+                                    "empty_content", "non_text_content") or exc.content_failure:
                         if remaining_seconds() <= 0:
                             raise ProviderFailure("deadline", "provider request timed out") from None
                         at_limit = metrics["_model_limit"]
-                        if retry_cap is None:
-                            if roles:
-                                if exc.kind in ("verbosity", "truncated"):
-                                    next_cap = metrics["output_cap"]
-                            else:
-                                next_cap = _retry_cap(client, metrics["output_cap"])
+                        retry = not retrying and (not roles or exc.kind in ("verbosity", "truncated"))
                     raise  # let stage_attempt record the first failure before retrying
                 return result
         except InputLimitExceeded:
             raise
         except (ProviderFailure, ForensicsModelError, ProviderConfigError) as exc:
-            if getattr(exc, "kind", None) in ("call_budget", "workers_busy", "pacing_deadline"):
+            if getattr(exc, "kind", None) in ("call_budget", "workers_busy", "pacing_deadline", "run_token_budget"):
                 raise
             if getattr(exc, "kind", None) == "unsupported_format":
                 # The client disabled the optional format. Keep the same prompt
                 # and cap, recording both requests against the shared budget.
                 continue
-            if next_cap is not None:
-                retry_cap = next_cap
+            if retry:
+                retrying = True
                 continue  # recompute the time bound without retiring this model
-            if roles and getattr(exc, "kind", None) in ("verbosity", "truncated") and retry_cap is not None:
+            if roles and getattr(exc, "kind", None) in ("verbosity", "truncated") and retrying:
                 unfinished = True
             if standalone:
                 if unfinished and batch_size > 1:
                     raise ResizeRoles("verbosity", "Retry a smaller role batch") from exc
                 raise  # preserve the direct caller's typed model/provider failure
-            retry_cap = None
+            retrying = False
             lanes.pop(0)
             # Content failures exhaust this batch, not the transport. Prefer
             # the next lane, keeping this one available for later batches.

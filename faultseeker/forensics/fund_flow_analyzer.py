@@ -3,7 +3,8 @@ import re
 from decimal import Decimal, localcontext
 from time import time
 from faultseeker.forensics.classify_lanes import classify_call
-from faultseeker.forensics.contracts import ask_list, parse_victims
+from faultseeker.forensics.contracts import ForensicsModelError, parse_victims
+from faultseeker.utils.agent import ModelResponseError, ProviderFailure
 from faultseeker.prompts.forensics.fund_flow_prompts import FundFlowPrompts
 from faultseeker.utils.utils import build_agent
 
@@ -77,14 +78,20 @@ class FundFlowAnalyzer:
     def _identify_victims(self):
         prompt = self.prompts.identify_victims.format(balance_change_summary=json.dumps(self.balance_change))
 
-        def identify(agent):
-            reply = ask_list(agent, prompt, "victim identification")
+        def identify(agent, text):
+            try:
+                reply = agent.query_json_once(text, expect=(list, dict))
+            except ProviderFailure:
+                raise
+            except ModelResponseError as exc:
+                raise ForensicsModelError("victim identification", str(exc)[:160]) from None
             return parse_victims(reply, self.balance_change)
 
         # Reserve reasoning room plus up to 48 tokens per full address and its JSON delimiters.
-        # Leave headroom above the first attempt for one bounded retry.
+        terse = ("Return ONLY a JSON array of victim addresses from the balance changes below. "
+                 "Use [] for none. No prose.\n" + json.dumps(self.balance_change, separators=(',', ':')))
         cap = min(4096, max(1536, 1024 + 48 * len(self.balance_change)))
-        self.potential_victim = classify_call(self.agent, "victims", prompt, cap, identify)
+        self.potential_victim = classify_call(self.agent, "victims", prompt, cap, identify, retry_prompt=terse)
 
     def _identify_attackers(self):
         self.potential_attacker.append(self.txn_info['address_info']['from_address'])

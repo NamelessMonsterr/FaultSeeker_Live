@@ -195,10 +195,10 @@ def test_nested_deadlines_keep_the_earlier_one(clock):
 
 
 def test_the_candidate_budget_is_configurable_and_bounded(monkeypatch):
-    assert FunctionAnalyzer._candidate_seconds() == 900
+    assert FunctionAnalyzer._candidate_seconds() == 1800
     monkeypatch.setenv("FAULTSEEKER_CANDIDATE_SECONDS", "120")
     assert FunctionAnalyzer._candidate_seconds() == 120
-    for raw, expected in (("5", 30), ("999999", 7200), ("abc", 900), ("", 900)):
+    for raw, expected in (("5", 30), ("999999", 7200), ("abc", 1800), ("", 1800)):
         monkeypatch.setenv("FAULTSEEKER_CANDIDATE_SECONDS", raw)
         assert FunctionAnalyzer._candidate_seconds() == expected
 

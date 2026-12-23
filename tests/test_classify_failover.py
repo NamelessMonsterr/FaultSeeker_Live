@@ -324,9 +324,9 @@ def test_timely_victim_limit_retries_same_lane_and_keeps_it_for_roles(victims):
     assert [m for m, _ in victims.calls] == [PRIMARY, PRIMARY, PRIMARY]
     rows = victims.record()["stage_attempts"]["classify"]
     assert [row["outcome"] for row in rows] == ["output_limit", "ok", "ok"]
-    assert [row["output_cap"] for row in rows] == victims.limits == [1536, 3072, 256]
+    assert [row["output_cap"] for row in rows] == victims.limits == [1536, 1536, 256]
     assert rows[0]["completion_tokens"] == rows[0]["output_cap"]
-    assert rows[0]["prompt_chars"] == rows[1]["prompt_chars"]
+    assert rows[0]["prompt_chars"] > rows[1]["prompt_chars"]
 
 
 @pytest.mark.parametrize("count,cap", [(1, 1536), (32, 2560), (500, 4096)])
@@ -345,7 +345,7 @@ def test_second_victim_limit_fails_over_and_resets_cap(victims):
     victims.primary = lambda: capped_victims(victims.limits[-1])
     victims.c.run("offline", "avax")
     assert [m for m, _ in victims.calls] == [PRIMARY, PRIMARY, BACKUP]
-    assert victims.limits == [1536, 3072, 1536]
+    assert victims.limits == [1536, 1536, 1536]
 
 
 @pytest.mark.parametrize("both_silent", [False, True])
@@ -402,7 +402,7 @@ def test_late_cap_hit_is_a_timeout_not_a_retry(victims, monkeypatch):
     assert victims.record()["stage_attempts"]["classify"][0]["outcome"] == "timeout"
 
 
-@pytest.mark.parametrize("ceiling,expected", [(2000, [1536, 2000]), (1536, [1536])])
+@pytest.mark.parametrize("ceiling,expected", [(2000, [1536, 1536, 1536]), (1536, [1536])])
 def test_victim_retry_respects_provider_ceiling(victims, ceiling, expected):
     from dataclasses import replace
     model = victims.c.agent
@@ -410,10 +410,10 @@ def test_victim_retry_respects_provider_ceiling(victims, ceiling, expected):
     victims.primary = lambda: capped_victims(victims.limits[-1])
     victims.c.run("offline", "avax")
     rows = victims.record()["stage_attempts"]["classify"]
-    assert [row["output_cap"] for row in rows if row["model"] == PRIMARY] == expected
+    assert [row["output_cap"] for row in rows if row["model"] == PRIMARY] == expected[:2]
     assert victims.limits == expected
     assert rows[-1]["outcome"] == "ok"
-    assert all(row["model"] == PRIMARY for row in rows)
+    assert [row["model"] for row in rows] == ([PRIMARY] if ceiling == 1536 else [PRIMARY, PRIMARY, BACKUP])
 
 
 def four_roles(setup):
@@ -545,8 +545,9 @@ def test_new_capped_operation_needs_no_name_specific_rule(setup):
         result = classify_call(setup.c.agent, "test_operation", "prompt", 320,
                                lambda client: client.query_json("prompt", expect=dict))
     assert result["a1"] == ["lending"]
-    assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY]
-    assert setup.limits == [320, 640]
+    assert [m for m, _ in setup.calls] == [PRIMARY, PRIMARY, BACKUP]
+    assert setup.limits == [320, 320, 320]
+    assert [r["outcome"] for r in setup.record()["stage_attempts"]["classify"]] == ["output_limit", "output_limit", "ok"]
 
 
 @pytest.fixture
@@ -729,3 +730,32 @@ def test_specific_http_failure_survives_reload(setup, status):
     doc = setup.record()
     assert doc["stage_attempts"]["classify"][0]["reason"] == f"http_{status}"
     assert doc["call_spend"][0]["http_statuses"] == [status]
+
+
+def test_bsc_victims_prose_reasks_same_cap(victims):
+    flow = victims.c.fundflow_analyzer
+    flow.balance_change = {addr(i): {} for i in range(26)}
+    flow.address_memo = {}
+    flow._get_balance_change = lambda: None
+    prose = answer("Explanation " * 2272)
+    prose.usage = SimpleNamespace(prompt_tokens=4533, completion_tokens=2272)
+    replies = iter([prose, answer("Result " + json.dumps([addr(2)]) + " done")])
+    victims.primary = lambda: next(replies)
+    victims.c.run("offline", "bsc")
+    assert flow.potential_victim == [addr(2)]
+    assert victims.limits == [2272, 2272]
+    assert [m for m, _ in victims.calls] == [PRIMARY, PRIMARY]
+    rows = victims.record()["stage_attempts"]["classify"]
+    assert [r["output_cap"] for r in rows] == [2272, 2272]
+    assert [r["outcome"] for r in rows] == ["output_limit", "ok"]
+    assert rows[1]["prompt_chars"] < rows[0]["prompt_chars"]
+
+
+@pytest.mark.parametrize("invalid", ['["not-a-key"]', '[4]', '{"victims":["not-a-key"]}', 'missing', "['bad']"])
+def test_invalid_victims_rejected_before_explicit_empty_fallback(victims, invalid):
+    victims.primary = lambda: answer(invalid)
+    victims.c.run("offline", "bsc")
+    rows = victims.record()["stage_attempts"]["classify"]
+    assert [(r["model"], r["outcome"]) for r in rows] == [
+        (PRIMARY, "failed"), (PRIMARY, "failed"), (BACKUP, "ok")]
+    assert victims.c.fundflow_analyzer.potential_victim == []

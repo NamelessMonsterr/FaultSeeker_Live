@@ -23,7 +23,8 @@ from faultseeker.prompts.function_analysis import (
 )
 from faultseeker.budget import Part, REQUIRED
 from faultseeker.utils.agent import (AbstractAgent, InputLimitExceeded, ModelResponseError, ProviderFailure, deadline,
-                                     item_coverage, logical_call, provider_stage, remaining_seconds, stage_attempt, tokens_spent)
+                                     item_coverage, logical_call, provider_stage, remaining_seconds, stage_attempt, tokens_spent,
+                                     token_budget, check_token_limits, analysis_request_seconds)
 from faultseeker.utils.evidence import normalize_confidence, normalize_evidence
 from faultseeker.utils.identity import IdentityError, parse_identity, resolve_identity
 from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
@@ -83,7 +84,8 @@ class AllProvidersDegraded(RuntimeError):
 class CandidateIncomplete(RuntimeError):
     """A candidate's task loop ended without an explicit completion signal (iteration limit, or stopped by an error)."""
 
-    def __init__(self, message, retryable=False, provider_kind=None):
+    def __init__(self, message, retryable=False, provider_kind=None, provider_error=None):
+        self.provider_error = provider_error
         self.provider_kind = provider_kind
         super().__init__(message)
         self.retryable = bool(retryable)
@@ -409,6 +411,9 @@ class FunctionAnalyzer:
                 continue                                   # malformed entry or not a real address: never look it up
             function_name, address = ref[0], self._same_function_next_address(ref[0], ref[1])
             retrieved_source_code = self._retrieve_source_code(address, function_name)
+            if retrieved_source_code:
+                self.__dict__.setdefault('_retrieved_sources', set()).add(
+                    self._identity(function_name, address))
             fallback = ('no source code found, proceed to other analysis for other functions'
                         if isinstance(raw_source, dict) else 'no source code found, proceed to other analysis')
             source_code[f'{function_name}_{address}'] = retrieved_source_code if retrieved_source_code else fallback
@@ -639,7 +644,9 @@ class FunctionAnalyzer:
         for identifier, has_source in out:
             if identifier not in seen:
                 seen.add(identifier)
-                unique.append((identifier, has_source))
+                name, _, address = identifier.rpartition('_')
+                fetched = self._identity(name, address) in getattr(self, '_retrieved_sources', ())
+                unique.append((identifier, has_source or fetched))
         return unique
 
     def _record_evidence_gaps(self):
@@ -649,9 +656,16 @@ class FunctionAnalyzer:
                 if self._INPUT_LIMIT_GAP not in gaps:
                     gaps.append(self._INPUT_LIMIT_GAP)
         for identifier, has_source in self._candidate_context():
-            if not has_source:
-                function, _, address = identifier.rpartition('_')
-                gaps = self.evidence_gaps.setdefault(self._identity(function, address), [])
+            function, _, address = identifier.rpartition('_')
+            identity = self._identity(function, address)
+            if has_source:
+                gaps = self.evidence_gaps.get(identity, [])
+                if 'no function source code' in gaps:
+                    gaps.remove('no function source code')
+                    if not gaps:
+                        del self.evidence_gaps[identity]
+            else:
+                gaps = self.evidence_gaps.setdefault(identity, [])
                 if 'no function source code' not in gaps:
                     gaps.append('no function source code')
 
@@ -937,6 +951,8 @@ class FunctionAnalyzer:
         if isinstance(result, dict) and "__assessment" in result:
             # The invariant answer is required of every verdict, including an empty one, and is not a candidate.
             self.last_assessment = result.pop("__assessment")
+            if not result:
+                self.empty_verdict = {"reason": "empty_verdict", "assessment": deepcopy(self.last_assessment)}
         logging.info(f"Vulnerable function: {result}")
         accepted, ignored, seen, rejected, named_empty = 0, 0, set(), [], []
         for raw_key in result:
@@ -1080,7 +1096,7 @@ class FunctionAnalyzer:
         Entries are shared between summaries: nothing mutates a summary once it is built, and the
         only reader copies what it hands out (_retrieve_chidlren_calls_memo_single). Copying every
         entry at every merge is what pushed this phase past a gigabyte of resident memory on a
-        5168-node trace: the same node is merged once per ancestor, so the copies multiplied.
+     5168-node trace: the same node is merged once per ancestor, so the copies multiplied.
         Only a key that appears on both sides allocates, and then it allocates a new dict and a new
         params list rather than editing one that is already shared.
         """
@@ -1238,11 +1254,26 @@ hat node's children, which is exactly
                     if self._adequacy_verdict(result):
                         completed = True
                         break
+                    answer = result.strip().lower() if isinstance(result, str) else ""
+                    try:
+                        parsed = json.loads(AbstractAgent._unfence(answer))
+                    except ValueError:
+                        parsed = {}
+                    if (answer.rstrip(".") in ("unanswerable", "cannot determine", "insufficient evidence")
+                            or isinstance(parsed, dict) and parsed.get("unanswerable") is True):
+                        stopped = 'adequacy_unanswerable'
+                        break
+                    context = self._candidate_context()
+                    if context and not any(has_source for _, has_source in context):
+                        stopped = 'source_unavailable'
+                        break
 
             except ProviderFailure as exc:
                 # The provider gave no usable text (already re-asked by the agent). That is neither "adequate" nor "not
                 # adequate": the candidate stops here, as a provider failure, instead of burning the iteration cap.
                 # An input-budget refusal is the application's own limit, not a provider failure, and is named as such.
+                if exc.kind in ('candidate_token_budget', 'run_token_budget'):
+                    raise
                 last_error = exc
                 stopped = ('input budget' if isinstance(exc, InputLimitExceeded)
                            else 'wall-clock' if getattr(exc, 'kind', '') == 'deadline' else 'provider')
@@ -1263,6 +1294,8 @@ hat node's children, which is exactly
 
         if not completed:
             reason = {
+                'adequacy_unanswerable': 'adequacy_unanswerable: model reported insufficient evidence',
+                'source_unavailable': 'source_unavailable: no function source code and trace alone was inadequate',
                 'iteration limit': f"iteration limit ({i}) reached without an adequacy confirmation",
                 'provider': "stopped by a provider failure without an adequacy confirmation",
                 'input budget': "stopped because a request did not fit the model input budget (an application limit, not a provider outage)",
@@ -1286,6 +1319,7 @@ hat node's children, which is exactly
             raise CandidateIncomplete(
                 detail,
                 retryable=retryable,
+                provider_error=last_error if isinstance(last_error, ProviderFailure) else None,
                 provider_kind=('deadline' if stopped == 'wall-clock' else
                                last_error.kind if isinstance(last_error, ProviderFailure) else None),
             ) from None  # no chaining: the raw provider text stays out of tracebacks
@@ -1612,6 +1646,7 @@ hat node's children, which is exactly
             'status': 'no_candidates' if not universe else ('limited' if limited else 'complete'),
             'limited': limited, 'candidates': len(universe), 'selected': len(selected), 'analyzed': len(analyzed),
             'resume_at': getattr(self, 'resume_at', None), 'pending': pending,
+            **(self.review_stop if getattr(self, 'review_stop', None) else {}),
             'omitted': omitted, 'failed': failed, 'selection_rejected': self.selection_rejected,
             'narrowing_disabled': os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on'),
             'selection_replies_ignored': self.selection_replies_ignored,
@@ -1643,7 +1678,8 @@ hat node's children, which is exactly
                 record['reductions'] = [{k: r[k] for k in ('step', 'section', 'tier', 'original_bytes', 'kept_bytes', 'action')}
                                         for r in log[identity][:12]]
             if execution == 'pending':
-                record['reason'] = 'run budget reached, awaiting resume'
+                stop = self._coverage.get('stop_reason', 'run budget reached')
+                record['reason'] = stop.replace('_', ' ') + ', awaiting resume'
             if execution == 'failed':
                 record['failure'] = str(self.unresolved_failures[identity])[:300]
             if execution == 'omitted':
@@ -1726,6 +1762,16 @@ hat node's children, which is exactly
         if not pending or getattr(self, 'resume_at', None):
             yield []
             return
+        if getattr(self, 'review_stop', None):
+            # Walk the remaining groups for accounting only. A repeated pattern
+            # can have several identities but is one candidate.
+            unseen = set(pending) - self._untouched
+            if unseen:
+                self._untouched.update(unseen)
+                self.review_stop['remaining_candidates'] += 1
+                self.review_stop.setdefault('next_candidate', next(i for i in pending if i in unseen))
+            yield []
+            return
         if self._segment_expired():
             self.resume_at = pending[0]
             yield []
@@ -1738,6 +1784,7 @@ hat node's children, which is exactly
             self._record_item_error(pending, exc)
 
     def _record_item_error(self, identities, exc):
+        self._provider_streak = 0
         self.local_failures.update(identities)
         reason = scrub_error(f"{type(exc).__name__}: {exc}")
         for identity in identities:
@@ -1747,12 +1794,19 @@ hat node's children, which is exactly
             self.unresolved_failures[identity] = reason
         self._carry_append(self._candidate_record(identities, False, reason, 0))
 
+    @token_budget()
     def _review_function_calls(self):
         # The CLI may reuse the same analyzer for another transaction.
-        if hasattr(self, '_configured_lanes') and self._lanes != self._configured_lanes:
+        if hasattr(self, '_configured_lanes') and (self._lanes != self._configured_lanes
+                                                  or self.txn_analyzer_model != self._configured_lanes[0]):
             self._lanes = self._configured_lanes.copy()
             self._build_agents(self._lanes[0])
         self.resume_at = None
+        self.review_stop = None
+        self._untouched = set()
+        self._provider_streak = 0
+        self._terminal_gaps = set()
+        self._retry_at = {}
         self.local_failures = set()
         self.selection_plan = None
         self.selection_rejected = 0
@@ -2033,6 +2087,10 @@ hat node's children, which is exactly
                         'current_understanding': self.understanding_result
                     }
         self._run_deferred_budget_retries()
+        if self.review_stop:
+            next_item = self.review_stop.pop('next_candidate', self.review_stop['stopped_at'])
+            self.resume_at = (self.review_stop['stopped_at'] if self.review_stop['stop_reason'] == 'run_token_budget'
+                              else next_item)
         # Keep retry eligibility when the segment ends before the retry pass.
         waiting = set(self.retry_records) - set(self.attempted_function_memo)
         for line in dict.fromkeys(self.retry_records[i] for i in sorted(waiting)):
@@ -2145,6 +2203,7 @@ time.time(),
             # the key it used is the only evidence of why, and filtering by identity used to drop exactly that case.
             'transcript': _agent_transcript(),
             'invariant_assessment': deepcopy(getattr(self, 'last_assessment', None)),
+            **({'empty_verdict': deepcopy(self.empty_verdict)} if getattr(self, 'empty_verdict', None) else {}),
             'verdict_rejections': {k: deepcopy(v) for k, v in rejections.items()
                                    if (not ok) or any(i in str(k) for i in identities)},
         }
@@ -2261,7 +2320,7 @@ time.time(),
                     self.unresolved_failures[identity] = str(record.get('reason'))
                     self.deferred_budget_retry.add(identity)
                     self.retry_records[identity] = line
-            elif self._is_provider_reason(record.get('reason')):
+            elif self._is_provider_reason(record.get('reason')) or 'run_token_budget' in str(record.get('reason')):
                 # A provider outage is not a verdict on the candidate. It stays pending so a later run can analyse it, and
                 # keeps the earlier reason in case it fails again. Freezing it as a named gap makes an outage permanent:
                 # run 3e37e2babde844f3 lost 39 candidates to the provider answering "DEGRADED function cannot be invoked",
@@ -2314,12 +2373,15 @@ time.time(),
 
     @staticmethod
     def _candidate_seconds():
-        """Wall-clock budget of one candidate attempt: FAULTSEEKER_CANDIDATE_SECONDS (30-7200), default 900 (15 minutes)."""
+        """Shared wall clock across all attempts, including retries and pauses."""
+        # Two full 600s requests + 600s to iterate = 1,800s, above the observed
+        # 19 minutes (1,140s). A larger request override needs at least two slots.
+        default = max(1800, math.ceil(2 * min(analysis_request_seconds(), 3600)))
         raw = os.environ.get('FAULTSEEKER_CANDIDATE_SECONDS', '').strip()
         try:
-            value = int(raw) if raw else 900
+            value = int(raw) if raw else default
         except ValueError:
-            value = 900
+            value = default
         return min(max(value, 30), 7200)
 
     def _candidate_budget_seconds(self, budget_raised=False):
@@ -2383,6 +2445,7 @@ time.time(),
         finally:
             self._memory_line(f"after ({label})")
 
+    @token_budget('candidate')
     def _run_candidate_impl(self, identities, label, budget_raised=False):
         """Run a candidate with bounded real attempts and isolated per-attempt state.
 
@@ -2393,12 +2456,17 @@ time.time(),
             if identity not in self.attempted_function_memo:
                 self.attempted_function_memo.append(identity)
         self._current_identities = list(identities)
+        self.empty_verdict = self.last_assessment = None
         self.__dict__.setdefault('reduction_log', {})
 
         baseline = self._capture_candidate_attempt_state()
         last_detail = "candidate analysis did not complete"
         attempts_used = 0
 
+        from faultseeker.utils import agent as _agent_module
+        ledger = _agent_module.current_ledger('candidate')
+        started = _agent_module.monotonic()
+        wall_limit = self._candidate_seconds()
         tokens_at_start = tokens_spent()
         self._budget_raised_attempt = bool(budget_raised)
         budget_seconds = self._candidate_budget_seconds(budget_raised)
@@ -2407,30 +2475,90 @@ time.time(),
 
         def persist(ok, reason):
             record = self._candidate_record(identities, ok, reason, tokens_spent() - tokens_at_start)
+            record.update(token_limit=ledger.limit, wall_limit_seconds=wall_limit,
+                          elapsed_seconds=round(_agent_module.monotonic() - started, 3),
+                          unconfirmed_reserve=ledger.reserved)
             record['failed_attempts'] = failed_attempts
             record['failed_tokens'] = sum(row['tokens'] for row in failed_attempts)
             self._carry_append(record)
 
-        # A provider failure removes one lane permanently. Formatting retries have
-        # a separate fixed allowance and cannot expand the provider list.
+        # Keep the last successful lane first. Each candidate gets a fresh
+        # queue, but a provider's explicit cooldown survives candidate changes.
+        counts, causes = {}, {}
+        terminal = None
+        # Respect an explicitly shorter candidate deadline by sizing requests
+        # to fit twice. Two lanes x two tries gives 1,800 / 4 = 450s, so
+        # the 600s request floor wins. All attempts share the same wall clock.
+        request_seconds = min(analysis_request_seconds(), wall_limit / 2, budget_seconds)
+        if lanes:
+            budget_seconds = max(request_seconds, budget_seconds / (2 * len(lanes)))
+        retry_at = self.__dict__.setdefault('_retry_at', {})
+        queue = list(lanes or [])
         format_retries = 0 if budget_raised else self.MAX_CANDIDATE_ATTEMPTS - 1
         while True:
             left = remaining_seconds()
             if self._segment_expired() or (left is not None and left <= 1):
                 self.resume_at = identities[0]
                 break
+            wall_left = started + wall_limit - _agent_module.monotonic()
+            if wall_left <= 0:
+                terminal = 'candidate_time_budget'
+                break
+            model = getattr(self, 'txn_analyzer_model', '')
+            if lanes:
+                now = _agent_module.monotonic()
+                end = getattr(self, 'segment_deadline', None)
+                if end is not None:
+                    left = min(left if left is not None else float('inf'), end - time.monotonic())
+                # Never spend a long Retry-After waiting in front of a usable lane.
+                while queue:
+                    model = queue.pop(0)
+                    delay = retry_at.get(model, 0) - now
+                    if delay <= 30 and (left is None or delay + 1 < left):
+                        break
+                    causes.setdefault(model, "unavailable during Retry-After")
+                else:
+                    if left is not None and left <= 31:
+                        self.resume_at = identities[0]
+                    break
+                if delay >= wall_left:
+                    terminal = 'candidate_time_budget'
+                    break
+                if delay > 0:
+                    _agent_module.sleep(delay)
+                    queue.insert(0, model)
+                    continue
+                if model != self.txn_analyzer_model or model in causes:
+                    self._build_agents(model)
+                    self.agent._pin_analysis_model = True
+            causes.pop(model, None)
+            counts[model] = counts.get(model, 0) + 1
             attempts_used += 1
             self._restore_candidate_attempt_state(baseline)
-            self.last_assessment = None
+            self.last_assessment = self.empty_verdict = None
+            self._retrieved_sources = set()
             before = tokens_spent()
             try:
-                from faultseeker.utils import agent as _agent_module
                 _agent_module.begin_transcript()
                 label_scope = f"candidate({','.join(identities)[:40]})"
-                with (stage_attempt("analyze", getattr(self, 'txn_analyzer_model', ''), label_scope),
-                      self._attempt_timer(budget_seconds), deadline(budget_seconds), _agent_module.candidate_requests(),
+                attempt_limit = min(budget_seconds, started + wall_limit - _agent_module.monotonic())
+                if attempt_limit <= 0:
+                    terminal = 'candidate_time_budget'
+                    break
+                timeout = min(attempt_limit, left) if left is not None else attempt_limit
+                if getattr(self, 'segment_deadline', None) is not None:
+                    timeout = min(timeout, max(0, self.segment_deadline - time.monotonic()))
+                with (stage_attempt("analyze", model, label_scope, attempt=counts[model],
+                                    timeout_seconds=timeout) as metrics,
+                      self._attempt_timer(attempt_limit), deadline(timeout), _agent_module.candidate_requests(request_seconds),
                       self._candidate_scope(label_scope)):
+                    provider = getattr(getattr(getattr(self, 'agent', None), 'resolved', None), 'provider', None)
+                    metrics['request_timeout_seconds'] = _agent_module._attempt_seconds(provider)
+                    check_token_limits()
                     self._function_analysis_init()
+                    check_token_limits()
+                    if _agent_module.monotonic() - started >= wall_limit:
+                        raise ProviderFailure('candidate_time_budget', 'candidate_time_budget')
                     self._record_evidence_gaps()
                     if remaining_seconds() <= 0:
                         raise ProviderFailure("deadline", "candidate wall-clock budget ended")
@@ -2439,25 +2567,51 @@ time.time(),
                 break
             except Exception as exc:  # noqa: BLE001 - model/tool failures are per-candidate
                 last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
-                failed_attempts.append({"model": getattr(self, 'txn_analyzer_model', ''),
+                failed_attempts.append({"model": model, "attempt": counts[model], "timeout_seconds": timeout,
                                         "reason": last_detail, "tokens": tokens_spent() - before})
                 left = remaining_seconds()
                 if self._segment_expired() or (left is not None and left <= 1):
                     self.resume_at = identities[0]
                     break
                 kind = exc.kind if isinstance(exc, ProviderFailure) else getattr(exc, 'provider_kind', None)
+                if kind in ('candidate_token_budget', 'run_token_budget', 'candidate_time_budget'):
+                    terminal = kind
+                    break
+                if _agent_module.monotonic() - started >= wall_limit:
+                    terminal = 'candidate_time_budget'
+                    break
+                if isinstance(exc, CandidateIncomplete) and str(exc).startswith(('source_unavailable:', 'adequacy_unanswerable:')):
+                    terminal = str(exc).split(':', 1)[0]
+                    self._record_evidence_gaps()
+                    break
                 if lanes and kind and kind not in ('input_limit', 'call_budget', 'workers_busy', 'pacing_deadline'):
-                    failed = lanes.pop(0)
-                    print(f"         [analysis] degraded {failed}: {last_detail}", flush=True)
-                    if not lanes:
-                        break
-                    self._build_agents(lanes[0])
-                    self.agent._pin_analysis_model = True
-                    continue
+                    error = exc if isinstance(exc, ProviderFailure) else getattr(exc, 'provider_error', None)
+                    status = getattr(error, 'status', None)
+                    transport = kind in ('call_failed', 'deadline') and not getattr(error, 'content_failure', False)
+                    if transport:
+                        causes[model] = (f"HTTP {status}" if status else
+                                         "timeout" if kind == "deadline" else str(error or last_detail)[:80])
+                        asked = getattr(error, 'retry_after', None)
+                        transient = status is None or status in (408, 409, 425, 429) or status >= 500
+                        retry = transient and counts[model] < 2
+                        if retry or asked:
+                            retry_at[model] = _agent_module.monotonic() + max(2, asked or 0)
+                        if retry:
+                            # Retry brief overloads in place. After a long timeout
+                            # give the next lane a chance before coming back.
+                            if status in (429, 503) and (asked or 0) <= 30:
+                                queue.insert(0, model)
+                            else:
+                                queue.append(model)
+                    if queue:
+                        continue
+                    break
                 if not isinstance(exc, (CandidateIncomplete, ModelResponseError)):
                     self.__dict__.setdefault('local_failures', set()).update(identities)
-                if isinstance(exc, CandidateIncomplete) and exc.retryable and format_retries:
+                if isinstance(exc, CandidateIncomplete) and exc.retryable and format_retries and counts[model] < 2:
                     format_retries -= 1
+                    if lanes:
+                        queue.insert(0, model)
                     continue
                 break
 
@@ -2467,6 +2621,10 @@ time.time(),
                     self.unresolved_failures.pop(identity, None)
                     if identity not in self.examined_function_memo:
                         self.examined_function_memo.append(identity)
+                self._provider_streak = 0
+                if lanes:
+                    lanes.remove(model)
+                    lanes.insert(0, model)
                 persist(True, '')
                 self._budget_raised_attempt = False
                 return None
@@ -2484,9 +2642,20 @@ time.time(),
                 if identity in getattr(self, 'retry_records', {}):
                     self.attempted_function_memo.remove(identity)
             return 'run budget reached'
+        if terminal:
+            self.__dict__.setdefault('_terminal_gaps', set()).update(identities)
+            if terminal == 'candidate_time_budget':
+                last_detail = f'candidate_time_budget: {wall_limit}s ceiling'
+            elif terminal == 'run_token_budget':
+                self.review_stop = dict(stop_reason=terminal, stopped_at=identities[0], remaining_candidates=0)
+        exhausted = not terminal and bool(lanes) and len(causes) == len(lanes)
+        if exhausted:
+            detail = ', '.join(f"{m} {why}" for m, why in causes.items())
+            last_detail = scrub_error(f"Provider failure on every lane ({detail})")
         for identity in identities:
             self.failed_function_memo[identity] = (
-                self.failed_function_memo.get(identity, 0) + attempts_used
+                max(self.MAX_CANDIDATE_ATTEMPTS if exhausted or terminal else 0,
+                    self.failed_function_memo.get(identity, 0) + attempts_used)
             )
             self.unresolved_failures[identity] = last_detail
 
@@ -2496,15 +2665,17 @@ time.time(),
         )
         persist(False, last_detail)
         self._budget_raised_attempt = False
-        if lanes == []:
-            raise AllProvidersDegraded(
-                "Stage 2 (Function Analysis) incomplete. All configured analysis providers are degraded. "
-                f"{scrub_error(', '.join(identities), 150)} ({last_detail})"
-            )
+        if exhausted:
+            self.__dict__.setdefault('_terminal_gaps', set()).update(identities)
+            self._provider_streak = getattr(self, '_provider_streak', 0) + 1
+            if self._provider_streak == 3:
+                self.review_stop = dict(stop_reason='provider_outage', stopped_at=identities[0], remaining_candidates=0)
+        else:
+            self._provider_streak = 0
         return last_detail
 
     # Preserve classification of provider failures carried from earlier runs.
-    _PROVIDER_FAILURE_MARKERS = ('ProviderFailure', 'provider returned null content', 'provider returned an empty')
+    _PROVIDER_FAILURE_MARKERS = ('Provider failure on every lane', 'ProviderFailure', 'provider returned null content', 'provider returned an empty')
 
     def _provider_caused(self, detail) -> bool:
         text = str(detail or '')
@@ -2517,15 +2688,19 @@ time.time(),
         and why: coverage marks the run limited and function_results carries one record per candidate with its failure. The bar
         is no silent gaps, not zero gaps: the model's output varies, and a parser that refuses a shape costs the whole candidate.
 
-        The one case that still fails the run is a total outage, where nothing at all was analyzed and there is no report to
-        qualify."""
+        Transport gaps yield a partial report even if no candidate completed.
+        Keep the existing fail-closed rule for wholly unusable model replies."""
         if not self.unresolved_failures:
             return
         total, failed = len(self.attempted_function_memo), list(self.unresolved_failures.items())
-        # An isolated local failure can itself be reported. Keep the fail-closed
-        # contract for a total model outage with no usable analysis.
+        # An isolated local failure can itself be reported.
         single_local = len(failed) == 1 and failed[0][0] in getattr(self, 'local_failures', set())
-        if not self.examined_function_memo and not getattr(self, 'resume_at', None) and not single_local:
+        if (not self.examined_function_memo and not getattr(self, 'resume_at', None)
+                and not single_local and not getattr(self, '_terminal_gaps', None)):
+            # Preserve the no-usable-content error after the entire review, never mid-chain.
+            if getattr(self, '_lanes', None) and all(self._provider_caused(d) for _, d in failed):
+                identity, detail = failed[0]
+                raise AllProvidersDegraded(f"Stage 2 (Function Analysis) incomplete: {identity} ({detail})")
             head = (f"Stage 2 (Function Analysis) incomplete: {len(failed)} of {total} attempted candidate(s) failed "
                     f"and nothing was analyzed: ")
             parts, used = [], len(head)
@@ -2668,7 +2843,8 @@ time.time(),
             self.ranking_problem = 'No candidate could be analyzed.'
         elif self.resume_at:
             self.ranked_result = []
-            self.ranking_problem = 'Run budget reached. Resume this run to finish analysis and ranking.'
+            cause = self.review_stop['stop_reason'].replace('_', ' ').capitalize() if self.review_stop else 'Run budget reached'
+            self.ranking_problem = f'{cause}. Resume this run to finish analysis and ranking.'
         else:
             try:
                 self._rank_potentially_vulnerable_functions()

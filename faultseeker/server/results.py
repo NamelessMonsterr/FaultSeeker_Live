@@ -107,7 +107,11 @@ def _coverage(raw_cov) -> Any:
     omitted = raw_cov.get("omitted")
     failed = raw_cov.get("failed")
     resume_at = raw_cov.get("resume_at")
-    return {**({"resume_at": _shown(resume_at, 256), "pending_count": len(raw_cov.get("pending") or [])}
+    stop = {}
+    if raw_cov.get("stop_reason") in ("provider_outage", "run_token_budget"):
+        stop = dict(stop_reason=raw_cov["stop_reason"], stopped_at=_shown(raw_cov.get("stopped_at", ""), 256),
+                      remaining_candidates=_count(raw_cov.get("remaining_candidates")))
+    return {**stop, **({"resume_at": _shown(resume_at, 256), "pending_count": len(raw_cov.get("pending") or [])}
                if isinstance(resume_at, str) and resume_at else {}),
             "status": raw_cov["status"], "limited": raw_cov.get("limited") is True, "candidates": _count(raw_cov.get("candidates")),
             "selected": _count(raw_cov.get("selected")), "analyzed": _count(raw_cov.get("analyzed")),
@@ -297,8 +301,10 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         else:
             warnings.append("No potentially vulnerable functions were identified for this transaction.")
     if coverage and coverage.get("resume_at"):
-        warnings.append(f"Run budget reached. {coverage['pending_count']} candidate(s) await resume.")
+        cause = coverage.get("stop_reason", "run budget reached").replace("_", " ").capitalize()
+        warnings.append(f"{cause}. {coverage['pending_count']} candidate(s) await resume.")
     if coverage and coverage["limited"]:
+        warnings.append("Partial chain. Candidate accounting lists each unanalysed function and its reason.")
         omitted, total_c, failed = coverage["omitted_count"], coverage["candidates"], coverage["failed_count"]
         if omitted:
             why = ("the model narrowed the list to the functions it judged most likely"

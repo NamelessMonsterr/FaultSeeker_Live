@@ -112,6 +112,17 @@ class FaultSeekerPipeline:
             ValueError: If input parameters are invalid
             RuntimeError: If analysis stages fail
         """
+        from faultseeker.utils.agent import token_budget
+        with token_budget() as ledger:
+            result = self._analyze_transaction(txn_link, txn_hash, chain)
+            if ledger.blocked and not (result.get("coverage") or {}).get("stop_reason"):
+                # Ranking can return a diagnostic unranked result after a refusal.
+                result["run_stop_reason"] = "run_token_budget"
+            result["run_token_limit"] = ledger.limit
+            result["run_unconfirmed_reserve"] = ledger.reserved
+            return result
+
+    def _analyze_transaction(self, txn_link, txn_hash, chain):
         start_time = time.time()
 
         # Validate and parse input

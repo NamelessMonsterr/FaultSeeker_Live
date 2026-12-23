@@ -46,6 +46,64 @@ def _positive_limit(name, default):
     return value if value > 0 else default
 
 
+_SPENDING = ContextVar("token_limits", default=())
+
+
+class TokenLedger:
+    """Reserve before sending. A missing usage receipt never frees a reservation."""
+
+    def __init__(self, scope, limit):
+        self.scope = scope
+        self.limit = limit
+        self.start = tokens_spent()
+        self.reserved = 0
+        self.blocked = False
+
+    def check(self, cost=0):
+        used = tokens_spent() - self.start + self.reserved
+        if self.blocked or used >= self.limit or used + cost > self.limit:
+            self.blocked = True
+            reason = self.scope + "_token_budget"
+            raise ProviderFailure(reason, f"{reason}: {used} charged or reserved, "
+                                  f"{cost} requested, limit {self.limit}")
+
+
+def current_ledger(scope):
+    return next((ledger for ledger in _SPENDING.get() if ledger.scope == scope), None)
+
+
+@contextmanager
+def token_budget(scope="run"):
+    # The pipeline covers collection through ranking. A standalone review
+    # inherits that ledger or creates one when called directly.
+    ledger = current_ledger(scope)
+    if ledger is not None:
+        yield ledger
+        return
+    # The observed 26 calls cost 343,252 tokens. One more large call
+    # (27,689 in + 15,136 out) brings that to 386,077, leaving 13,923 at 400k.
+    limit = _positive_limit(f"FAULTSEEKER_{scope.upper()}_TOKENS",
+                            12000000 if scope == "run" else 400000)
+    ledger = TokenLedger(scope, limit)
+    token = _SPENDING.set((*_SPENDING.get(), ledger))
+    try:
+        yield ledger
+    finally:
+        _SPENDING.reset(token)
+
+
+def check_token_limits(cost=0):
+    for ledger in _SPENDING.get():
+        ledger.check(cost)
+
+
+def _output_allowance(client):
+    """Use the actual request ceiling, including for unregistered transports."""
+    params = getattr(getattr(client, "resolved", None), "extra_params", {})
+    configured = params.get("max_completion_tokens", params.get("max_tokens"))
+    return configured or getattr(client.budget, "output_reserve_tokens", 4096)
+
+
 class _CallBudget:
     """One ledger across structured re-asks, transport retries and lane switches."""
 
@@ -61,13 +119,17 @@ class _CallBudget:
         # chars/token ratio. Keep the reservation if the provider omits usage.
         messages = client._truncate_history(client.memory) if client.budget else client.memory
         prompt = sum(len(m["content"].encode("utf-8")) + 16 for m in messages)
-        output = getattr(client.budget, "output_reserve_tokens", 32768)
+        output = (_output_allowance(client) if _SPENDING.get() else
+                  getattr(client.budget, "output_reserve_tokens", 32768))
         metrics = _CLASSIFY_METRICS.get()
         if metrics is not None:
             output = min(output, metrics["output_cap"])
         cost = prompt + output
         if self.attempts >= self.max_attempts or self.tokens + self.reserved + cost > self.max_tokens:
             raise ProviderFailure("call_budget", "Logical provider call exhausted its attempt or token allowance")
+        check_token_limits(cost)
+        for ledger in _SPENDING.get():
+            ledger.reserved += cost
         self.attempts += 1
         self.last_tokens = 0
         self.last_reserved = cost
@@ -77,6 +139,8 @@ class _CallBudget:
         self.tokens += total
         self.last_tokens = total
         if complete:
+            for ledger in _SPENDING.get():
+                ledger.reserved -= self.last_reserved
             self.reserved -= self.last_reserved
             self.last_reserved = 0
 
@@ -188,10 +252,12 @@ class ProviderFailure(ModelResponseError):
 
     kind: call_failed | null_content | empty_content | non_text_content | deadline | output_limit | truncated | runaway_output. The message never quotes the provider's reply."""
 
-    def __init__(self, kind: str, message: str, *, status=None):
+    def __init__(self, kind: str, message: str, *, status=None, retry_after=None, content_failure=False):
         super().__init__(message)
         self.kind = kind
         self.status = status
+        self.retry_after = retry_after
+        self.content_failure = content_failure
 
 
 class InputLimitExceeded(ProviderFailure):
@@ -236,14 +302,19 @@ def provider_stage(stage):
 _CANDIDATE_SLOW_LIMIT = ContextVar("candidate_slow_limit", default=None)
 
 
-@contextmanager
-def candidate_requests():
-    """The candidate owns transport failover. Keep other stages' retry policies intact."""
+def analysis_request_seconds():
+    # The gateway answered after 451.1s and 518.6s. Allow 81.4s beyond the latter.
     try:
-        limit = float(os.getenv("FAULTSEEKER_ANALYSIS_SLOW_SECONDS", "90"))
+        limit = float(os.getenv("FAULTSEEKER_ANALYSIS_SLOW_SECONDS", "600"))
     except ValueError:
-        limit = 90
-    token = _CANDIDATE_SLOW_LIMIT.set(limit if math.isfinite(limit) and limit > 0 else 90)
+        limit = 600
+    return limit if math.isfinite(limit) and limit > 0 else 600
+
+
+@contextmanager
+def candidate_requests(ceiling=None):
+    """Candidate calls use their own timeout instead of the registry probe default."""
+    token = _CANDIDATE_SLOW_LIMIT.set(analysis_request_seconds() if ceiling is None else ceiling)
     try:
         yield
     finally:
@@ -251,7 +322,8 @@ def candidate_requests():
 
 
 def _attempt_seconds(provider):
-    seconds = float(getattr(provider, "timeout_seconds", 120))
+    ceiling = _CANDIDATE_SLOW_LIMIT.get()
+    seconds = ceiling if ceiling is not None else float(getattr(provider, "timeout_seconds", 120))
     stage = _ATTEMPT_STAGE.get()
     if stage:
         # Allow large prompts while leaving room for failover in Stage 1.
@@ -264,8 +336,8 @@ def _attempt_seconds(provider):
             override = 0
         if math.isfinite(override) and override > 0:
             seconds = override
-    if _CANDIDATE_SLOW_LIMIT.get() is not None:
-        seconds = min(seconds, _CANDIDATE_SLOW_LIMIT.get())
+    if ceiling is not None:
+        seconds = min(seconds, ceiling)
     left = remaining_seconds()
     return seconds if left is None else min(seconds, left)
 
@@ -294,7 +366,8 @@ def stage_attempt(stage, model, operation, **metrics):
     start = monotonic()
     outcome = "failed"
     if stage == "classify":
-        metrics.update(prompt_tokens=None, completion_tokens=None, _role_map=operation == "address_roles")
+        metrics.update(prompt_tokens=None, completion_tokens=None, _role_map=operation == "address_roles",
+                       _victims=operation == "victims")
         token = _CLASSIFY_METRICS.set(metrics)
     try:
         yield metrics
@@ -323,6 +396,7 @@ def stage_attempt(stage, model, operation, **metrics):
             metrics.setdefault("reason", None if outcome == "ok" else "provider_error")
             metrics.pop("_model_limit", None)
             metrics.pop("_role_map", None)
+            metrics.pop("_victims", None)
             metrics.pop("_cutoff", None)
             _CLASSIFY_METRICS.reset(token)
         if os.getenv("FAULTSEEKER_ISOLATED_RUN") == "1":
@@ -352,7 +426,7 @@ def _structured_reply(text, expect):
     decoder = json.JSONDecoder(object_pairs_hook=unique_ids if roles else None)
     body = AbstractAgent._unfence(text)
     # Do not extract a nested JSON fragment from a valid legacy Python literal.
-    if not roles and text.strip().startswith(("{", "[", "(", "```")):
+    if not roles and not (metrics and metrics.get("_victims")) and text.strip().startswith(("{", "[", "(", "```")):
         try:
             value = AbstractAgent._literal(body)
         except (ValueError, RecursionError):
@@ -366,6 +440,9 @@ def _structured_reply(text, expect):
         try:
             value, _ = decoder.raw_decode(text, match.start())
         except (json.JSONDecodeError, RecursionError):
+            if metrics and metrics.get("_victims"):
+                # A nested [] inside a broken wrapper is not an empty answer.
+                break
             continue
         if not isinstance(value, expect):
             raise ModelResponseError("the model reply has the wrong JSON type")
@@ -466,7 +543,12 @@ def _retry_after_seconds(exc: BaseException):
     try:
         return max(0.0, float(str(raw).strip()))
     except ValueError:
-        return None
+        from email.utils import parsedate_to_datetime
+        try:
+            when = parsedate_to_datetime(str(raw))
+            return max(0.0, (when - datetime.now(when.tzinfo)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 _RATE_LOCK = threading.Lock()
@@ -616,7 +698,7 @@ class AbstractAgent(abc.ABC):
         if not content.strip():
             raise ProviderFailure("empty_content", "the provider returned empty content")
         if content.strip() == PROVIDER_ERROR_TEXT:
-            raise ProviderFailure("call_failed", "the provider call failed")
+            raise ProviderFailure("call_failed", "the provider call failed", content_failure=True)
         return content
 
     def _send_message_strict(self, user_message: str, temperature = 0) -> str:
@@ -696,7 +778,8 @@ class AbstractAgent(abc.ABC):
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
                 if candidate:
                     self.memory.append({"role": "assistant", "content": ""})
-                    raise ProviderFailure("call_failed", f"the provider call failed ({label})", status=status) from None
+                    raise ProviderFailure("call_failed", f"the provider call failed ({label})", status=status,
+                                          retry_after=_retry_after_seconds(exc)) from None
                 if not single and status == 429 and getattr(provider, 'switch_model_on_rate_limit', False) \
                         and transient_used == 0 and self._switch_to_fallback_model(label):
                     # The cap is per model, so another model has its own capacity right now: switching beats waiting
@@ -896,12 +979,15 @@ class AbstractAgent(abc.ABC):
             else:
                 retry_message = user_message
 
-            # Keep ProviderFailure behavior unchanged; only structured parsing/type
-            # failures below are eligible for these re-asks.
-            text = self._send_message_strict(retry_message, temperature)
             try:
+                text = self._send_message_strict(retry_message, temperature)
                 return _structured_reply(text, expect)
-            except ProviderFailure:
+            except ProviderFailure as exc:
+                # Task selection and ranking own their own single cutoff retries.
+                if (not attempt and _ATTEMPT_STAGE.get() == "analyze"
+                        and exc.kind in ("output_limit", "truncated")):
+                    return self.query_json_once(
+                        f"Return only compact JSON ({wanted}). No prose.\n{user_message}", temperature, expect)
                 raise
             except ModelResponseError as exc:
                 failure_message = str(exc)
@@ -966,6 +1052,8 @@ class OllmaAgent(AbstractAgent):
             metrics = _CLASSIFY_METRICS.get()
             if metrics is not None:
                 options["num_predict"] = metrics["output_cap"]
+            elif _SPENDING.get():
+                options["num_predict"] = _output_allowance(self)
             extra = {"format": "json"} if metrics and metrics.get("_role_map") else {}
             response = send(model=self.model, messages=messages, options=options, **extra)
             content = response['message']['content']
@@ -1026,6 +1114,8 @@ class GPTAgent(AbstractAgent):
             params[key] = metrics["output_cap"]
             if key == "max_completion_tokens":
                 params.pop("max_tokens", None)
+        elif _SPENDING.get() and not ("max_completion_tokens" in params or "max_tokens" in params):
+            params["max_tokens"] = _output_allowance(self)
         if self.resolved.temperature_mode == 'pass':
             params['temperature'] = temperature
         elif self.resolved.temperature_mode == 'fixed':

@@ -486,6 +486,11 @@ class RunManager:
                         "outcome": payload["outcome"], "latency_ms": latency,
                     })
                     attempt = run.stage_attempts[stage][-1]
+                    if stage == "analyze":
+                        for key in ("attempt", "timeout_seconds", "request_timeout_seconds"):
+                            value = payload.get(key)
+                            if type(value) in (int, float) and 0 < value < float("inf"):
+                                attempt[key] = value
                     if stage == "rank":
                         entries, candidates = payload.get("entries"), payload.get("candidates")
                         if type(entries) is int and type(candidates) is int and 0 <= entries <= candidates:
@@ -648,7 +653,9 @@ class RunManager:
         if not records:
             return
         run.candidates = [{"identities": r.get("identities"), "ok": r.get("ok"), "reason": r.get("reason"),
-                           **{k: r[k] for k in ("failed_attempts", "failed_tokens", "model", "run_id") if k in r},
+                           **{k: r[k] for k in ("failed_attempts", "failed_tokens", "model", "run_id",
+                                               "token_limit", "wall_limit_seconds", "elapsed_seconds",
+                                               "unconfirmed_reserve", "empty_verdict", "evidence_gaps") if k in r},
                            "tokens": r.get("tokens"), "finished_at": r.get("finished_at")} for r in records]
         if len(records) > run.candidates_pushed and history.enabled():
             # Only a successful push advances the counter: a failed one used to be skipped for good, so the off-box
@@ -797,12 +804,20 @@ class RunManager:
                     top = normalized["ranking"][0]["function"] if normalized["ranking"] else None
                     summary = {"findings": len(normalized["ranking"]), "top_function": top,
                                "warnings": len(normalized["warnings"]), "duration": normalized.get("duration")}
+                    if raw.get("run_stop_reason") == "run_token_budget":
+                        summary.update(stop_reason="run_token_budget", stopped_at="rank", remaining_candidates=0)
+                    for key in ("run_token_limit", "run_unconfirmed_reserve"):
+                        if type(raw.get(key)) is int:
+                            summary[key] = raw[key]
                     accounting = normalized.get("candidate_accounting")
                     if accounting:
                         failures = [i for i in accounting["items"] if i["disposition"] == "failed"]
                         summary.update(analyzed=accounting["analyzed"], failed_count=accounting["failed"],
                                        failures=failures)
-                    resume_at = (normalized.get("coverage") or {}).get("resume_at")
+                    coverage = normalized.get("coverage") or {}
+                    resume_at = coverage.get("resume_at")
+                    if coverage.get("stop_reason"):
+                        summary.update({k: coverage[k] for k in ("stop_reason", "stopped_at", "remaining_candidates")})
                     if resume_at:
                         summary.update(paused=True, resume_at=resume_at, resume_from=run.id)
                     self._write_result(run, normalized)
@@ -815,7 +830,8 @@ class RunManager:
                 run.summary = summary
                 run.current = {"title": "Report ready", "description": "The analysis finished."}
                 if resume_at:
-                    run.current = {"title": "Analysis paused", "description": "Run budget reached. Partial report ready."}
+                    cause = summary.get("stop_reason", "run budget reached").replace("_", " ").capitalize()
+                    run.current = {"title": "Analysis paused", "description": f"{cause}. Partial report ready."}
                     self._event(run, f"Resume from run {run.id} at {resume_at}", "warn")
                 else:
                     self._event(run, "Report ready", "success")
@@ -912,6 +928,9 @@ class RunManager:
         message = err.get("message", "")
         if err.get("type") == "PartialRanking":
             return self._partial_ranking_error()
+        if err.get("type") == "ProviderFailure" and message.startswith("run_token_budget:"):
+            return {"code": "run_token_budget", "message": run.redactor.clean(message),
+                    "hint": "Review token usage before starting another run."}
         if err.get("type") == "ClassifyProvidersDegraded":
             return {"code": "all_providers_degraded", "stage": "classify",
                     "message": run.redactor.clean(message) or "All configured classify providers failed.",

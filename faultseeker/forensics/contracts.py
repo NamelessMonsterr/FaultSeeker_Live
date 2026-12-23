@@ -49,15 +49,22 @@ def ask_list(agent, prompt: str, operation: str) -> list:
     return _as_list(reply, operation)
 
 
-def parse_victims(reply: list, balance_change: Dict[str, dict]) -> List[str]:
+def parse_victims(reply: list | dict, balance_change: Dict[str, dict]) -> List[str]:
     """Addresses of the reply that are in the balance-change summary (matched case-insensitively, returned as keyed there),
-    excluding the zero address and duplicates. Entries that are not text are ignored; an explicit [] is a valid answer."""
+    excluding the zero address and duplicates. Every entry must be a known address string; an explicit [] is a valid answer."""
+    if isinstance(reply, dict):
+        arrays = [value for value in reply.values() if isinstance(value, list)]
+        if len(arrays) != 1:
+            raise ForensicsModelError("victim identification", "expected exactly one results array")
+        reply = arrays[0]
+    if not isinstance(reply, list):
+        raise ForensicsModelError("victim identification", "expected a JSON array")
     by_lower = {str(k).lower(): k for k in balance_change}
     out: List[str] = []
     for item in reply:
-        if not isinstance(item, str):
-            continue
-        key = by_lower.get(item.strip().lower())
+        if not isinstance(item, str) or item.lower() not in by_lower:
+            raise ForensicsModelError("victim identification", "entry is not a balance-change address")
+        key = by_lower[item.lower()]
         if key and key.lower() != ZERO_ADDRESS and key not in out:
             out.append(key)
     return out

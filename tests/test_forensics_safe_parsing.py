@@ -106,16 +106,18 @@ def fund_flow(monkeypatch, *replies):
 
 
 def test_a_valid_victim_list_flows_through_run(monkeypatch):
-    f, agent = fund_flow(monkeypatch, f'["{V1}", "{ZERO}", "0x{"d4" * 20}", "{V1.upper().replace("0X", "0x")}"]')
+    f, agent = fund_flow(monkeypatch, f'["{V1}", "{V1.upper().replace("0X", "0x")}"]')
     result = f.run(txn_info())
     assert result["potential_victim"] == [V1] and len(agent.prompts) == 1
     assert V1 not in result["potential_attacker"]
 
 
-@pytest.mark.parametrize("reply", [f"```json\n['{V1}']\n```", f"['{V1}']", f'["{V1}", null, 5, {{"x": 1}}, ""]'])
-def test_victim_replies_in_valid_legacy_shapes_are_accepted(monkeypatch, reply):
-    f, _ = fund_flow(monkeypatch, reply)
-    assert f.run(txn_info())["potential_victim"] == [V1]
+@pytest.mark.parametrize("reply", [f'["{V1}", "{ZERO}", "0x{"d4" * 20}"]', f"```json\n['{V1}']\n```", f"['{V1}']", f'["{V1}", null, 5, {{"x": 1}}, ""]'])
+def test_non_json_or_invalid_victim_entries_are_rejected(monkeypatch, reply):
+    f, agent = fund_flow(monkeypatch, reply)
+    with pytest.raises(ForensicsModelError):
+        f.run(txn_info())
+    assert len(agent.prompts) == 2 and not f.potential_victim
 
 
 def test_an_explicit_empty_victim_list_is_a_valid_answer(monkeypatch):
@@ -137,7 +139,7 @@ def test_an_unusable_victim_reply_is_a_typed_failure_not_an_empty_list(monkeypat
     with pytest.raises(ForensicsModelError) as err:
         f.run(txn_info())
     assert reply not in str(err.value) and "victim" in str(err.value).lower()
-    assert len(agent.prompts) == 3, "exactly the existing structured-reply budget: no nested retry amplification"
+    assert len(agent.prompts) == 2, "one terse retry, no nested retry amplification"
     assert PROBE not in os.environ
 
 
@@ -231,3 +233,14 @@ def test_one_failing_address_does_not_leave_earlier_ones_unaccounted(monkeypatch
     with pytest.raises(ForensicsModelError):
         c._identify_role_of_address()
     assert V1 in c.address_inspected and V2 not in c.address_inspected, "the failure is surfaced; nothing is faked for the failed address"
+
+
+def test_parse_victims_validates_after_unwrapping():
+    from faultseeker.forensics.contracts import parse_victims
+    keys = {V1: {}, V2: {}}
+    assert parse_victims([], keys) == []
+    assert parse_victims({"victims": [], "note": "none"}, keys) == []
+    assert parse_victims({"victims": [V2]}, keys) == [V2]
+    for reply in ([V1, V3], {"victims": [V3]}, {"victims": [3]}, {}, {"a": [], "b": []}):
+        with pytest.raises(ForensicsModelError):
+            parse_victims(reply, keys)

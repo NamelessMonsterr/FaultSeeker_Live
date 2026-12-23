@@ -54,13 +54,24 @@ def test_504_retries_same_candidate(review):
     assert row["failed_attempts"][0]["model"] == PRIMARY
 
 
-def test_exhaustion_stops_run_with_cost(review):
+def test_two_exhausted_candidates_preserve_both_costs(review, capsys):
     review.transports[SECOND].script = [status_error(504)]
-    with pytest.raises(RuntimeError) as caught:
-        review.a._review_function_calls()
-    assert review.calls == [("foo", PRIMARY), ("foo", SECOND)]
+    result = report(review, capsys)
+    assert review.calls == [(name, lane) for name in ("foo", "bar")
+                            for lane in (PRIMARY, SECOND, PRIMARY, SECOND)]
+    assert result["coverage"]["failed_count"] == 2
+    assert [row["failed_tokens"] for row in review.run.candidates] == [80, 80]
+    assert [row["tokens"] for row in review.run.summary["failed_candidate_costs"]] == [80, 80]
+    assert "stop_reason" not in review.run.summary
+
+
+def test_legacy_worker_exhaustion_stops_run_with_cost(review):
+    # An older worker can still send the terminal exception after the first pass.
     run = review.run
-    run.worker_error = {"type": type(caught.value).__name__, "message": str(caught.value)}
+    row = review.a._candidate_record([f"foo@{A}"], False, "HTTP 504", 40)
+    row.update(failed_tokens=40, failed_attempts=[dict(model=m, tokens=20) for m in (PRIMARY, SECOND)])
+    review.a._carry_append(row)
+    run.worker_error = {"type": "AllProvidersDegraded", "message": "HTTP 504"}
     manager = RunManager()
     manager._collect_candidates(run)
     manager._decide(run, False)
@@ -188,3 +199,111 @@ def test_total_only_usage_counts_toward_failure(review):
     review.a._review_function_calls()
     assert review.rows()[0]["failed_tokens"] == 120
     assert review.rows()[0]["tokens"] == 140
+
+
+def report(review, capsys):
+    a, run = review.a, review.run
+    a._review_function_calls()
+    a._raise_if_unresolved_failures()
+    manager = RunManager()
+    for line in capsys.readouterr().out.splitlines():
+        if "stage_attempt" in line:
+            manager._handle_line(run, line)
+    raw = {"coverage": a.coverage_report(), "function_results": a.function_results()}
+    (settings.RUNS_DIR / run.id / "result.raw.json").write_text(json.dumps(raw))
+    run.proc = SimpleNamespace(returncode=0)
+    run.result_ready = True
+    manager._collect_candidates(run)
+    manager._decide(run, False)
+    assert run.state == "completed"
+    return manager.result(run.id)
+
+
+def test_one_gap_in_53_candidates(review, monkeypatch, capsys):
+    monkeypatch.setenv("FAULTSEEKER_ANALYZE_ALL", "1")
+    review.a.functions_to_be_inspected = {f"f{i}_{A}": entry() for i in range(53)}
+    review.transports[PRIMARY].script = [status_error(504)] * 2 + ["ok"]
+    review.transports[SECOND].script = [status_error(503)] * 2 + ["ok"]
+    result = report(review, capsys)
+    assert len(review.rows()) == 53
+    assert review.rows()[0]["failed_tokens"] == 80
+    assert all(row["ok"] for row in review.rows()[1:])
+    assert result["coverage"]["analyzed"] == 52
+    assert any("partial chain" in w.lower() for w in result["warnings"])
+    gaps = [i for i in result["candidate_accounting"]["items"] if i["disposition"] != "completed"]
+    assert len(gaps) == 1 and gaps[0]["identity"].startswith("f0@")
+    assert "504" in gaps[0]["reason"] and "503" in gaps[0]["reason"]
+    assert len(review.run.stage_attempts["analyze"]) == 56
+    assert all(r["timeout_seconds"] == 600 and r["request_timeout_seconds"] == 600
+               for r in review.run.stage_attempts["analyze"])
+
+
+def test_provider_outage_only_after_three_consecutive_gaps(review, monkeypatch, capsys):
+    monkeypatch.setenv("FAULTSEEKER_ANALYZE_ALL", "1")
+    review.a.functions_to_be_inspected = {f"f{i}_{A}": entry() for i in range(8)}
+    review.transports[PRIMARY].script = [status_error(504)] * 2 + ["ok", status_error(504)]
+    review.transports[SECOND].script = [status_error(503)]
+    result = report(review, capsys)
+    assert [r["ok"] for r in review.rows()] == [False, True, False, False, False]
+    assert review.a.examined_function_memo == [f"f1@{A}"]
+    summary = review.run.summary
+    assert summary["stop_reason"] == "provider_outage"
+    assert summary["stopped_at"] == f"f4@{A}"
+    assert summary["resume_at"] == f"f5@{A}" and summary["remaining_candidates"] == 3
+    items = result["candidate_accounting"]["items"]
+    assert len(items) == 8 and all(i["reason"] for i in items)
+    assert sum(i["disposition"] == "pending" and "outage" in i["reason"] for i in items) == 3
+    assert "budget reached" not in str(result["warnings"]).lower()
+
+
+def test_503_retry_after_recovers_on_same_lane(review, capsys):
+    busy = status_error(503)
+    busy.response.headers["Retry-After"] = "7"
+    review.transports[PRIMARY].script = [busy, "ok"]
+    report(review, capsys)
+    assert review.calls == [("foo", PRIMARY), ("foo", PRIMARY), ("bar", PRIMARY)]
+    assert 7 in review.clock.sleeps
+    assert review.rows()[0]["ok"] and review.rows()[0]["failed_tokens"] == 20
+    assert review.run.stage_attempts["analyze"][1]["attempt"] == 2
+
+
+def test_grouped_gap_counts_once(review, capsys):
+    from tests.test_function_analysis_state import pattern, call
+    a = review.a
+    a.repeated_patterns = [pattern(call("first", A), call("second", B))]
+    original = a._function_analysis_init
+
+    def analyze():
+        a.function_call_info_summary.setdefault("function", "group")
+        original()
+
+    a._function_analysis_init = analyze
+    review.transports[SECOND].script = [status_error(503)]
+    result = report(review, capsys)
+    assert len(review.rows()) == 3
+    assert result["coverage"]["failed_count"] == 4
+    assert result["coverage"]["remaining_candidates"] == 0
+    assert result["coverage"]["stopped_at"] == f"bar@{B}"
+    assert len(result["candidate_accounting"]["items"]) == 4
+
+
+def test_resume_retries_gap_only(review, capsys, tmp_path):
+    review.transports[PRIMARY].script = [status_error(504)] * 2 + ["ok"]
+    review.transports[SECOND].script = [status_error(503)] * 2 + ["ok"]
+    report(review, capsys)
+    a = review.a
+    a.carry_in, a.carry_out = a.carry_out, str(tmp_path / "next.jsonl")
+    review.calls.clear()
+    a._review_function_calls()
+    assert review.calls == [("foo", PRIMARY)]
+    assert a.coverage_report()["analyzed"] == 2 and not a.unresolved_failures
+
+
+def test_long_retry_after_does_not_block_available_fallback(review):
+    busy = status_error(503)
+    busy.response.headers["Retry-After"] = "3600"
+    review.transports[PRIMARY].script = [busy]
+    review.transports[SECOND].script = [status_error(504), "ok"]
+    review.a._review_function_calls()
+    assert review.calls == [("foo", PRIMARY), ("foo", SECOND), ("foo", SECOND), ("bar", SECOND)]
+    assert sum(review.clock.sleeps) < 30
