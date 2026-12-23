@@ -304,6 +304,31 @@ TRANSIENT_RETRY_DELAYS = (2.0, 6.0, 15.0)
 # longer ladder, and the provider's own Retry-After is honoured when it sends one.
 RATE_LIMIT_RETRY_DELAYS = (10.0, 30.0, 60.0, 60.0)
 
+# The Codex proxy answers a rapid successive call with HTTP 429 and body code turn_rate_limit_exceeded ("Codex is at
+# capacity, please try again later"), and the condition clears. Exactly that case is retried in the client, with a
+# bounded exponential backoff and one log line per attempt. Every other 4xx is never retried here.
+PROXY_CAPACITY_CODE = "turn_rate_limit_exceeded"
+PROXY_CAPACITY_BACKOFF = (5.0, 10.0, 20.0, 40.0)
+# The proxy caps turns in a window and refuses bursts at admission, so its calls are strictly sequential: at most one
+# request to that provider is in flight, whatever the caller's batch size or threading.
+PROXY_SEQUENTIAL_PROVIDERS = frozenset({"codex_proxy"})
+_PROXY_LANE_LOCK = threading.Lock()
+
+
+def _proxy_capacity_error(exc):
+    """True only for the proxy's own capacity 429: an HTTP 429 whose body names turn_rate_limit_exceeded."""
+    if getattr(exc, "status_code", None) != 429:
+        return False
+    body = getattr(exc, "body", None)
+    code = body.get("code") if isinstance(body, dict) else None
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        code = code or body["error"].get("code")
+    if isinstance(code, str):
+        return code.strip() == PROXY_CAPACITY_CODE
+    detail = " ".join(str(part) for part in (getattr(exc, "message", ""), body if isinstance(body, str) else "") if part)
+    return PROXY_CAPACITY_CODE in detail
+
+
 # Wall-clock budget of the current stage/candidate (a monotonic deadline). Once it has passed no further provider request is started
 # and the failure is terminal, so a flaky provider cannot keep a run silent for tens of minutes.
 _DEADLINE = ContextVar("faultseeker_deadline", default=None)
@@ -1231,12 +1256,32 @@ class GPTAgent(AbstractAgent):
                     raise TimeoutError
                 extra['timeout'] = seconds
             params = self._request_params(temperature)
-            completion = self._client.chat.completions.create(
-                messages=self._drop_empty_system(self._truncate_history(self.memory)),
-                model=self.model,
-                **params,
-                **extra
-            )
+            sequential = getattr(provider, "id", None) in PROXY_SEQUENTIAL_PROVIDERS
+            if sequential:
+                _PROXY_LANE_LOCK.acquire()
+            try:
+                for attempt in range(len(PROXY_CAPACITY_BACKOFF) + 1):
+                    try:
+                        completion = self._client.chat.completions.create(
+                            messages=self._drop_empty_system(self._truncate_history(self.memory)),
+                            model=self.model,
+                            **params,
+                            **extra
+                        )
+                        break
+                    except Exception as exc:
+                        delay = PROXY_CAPACITY_BACKOFF[attempt] if attempt < len(PROXY_CAPACITY_BACKOFF) else None
+                        if delay is None or not _proxy_capacity_error(exc):
+                            raise
+                        left = remaining_seconds()
+                        if left is not None and left <= delay:
+                            raise
+                        print(f"         provider at capacity ({PROXY_CAPACITY_CODE}); retrying in {delay:g}s "
+                              f"({attempt + 1}/{len(PROXY_CAPACITY_BACKOFF)})", flush=True)
+                        sleep(delay)
+            finally:
+                if sequential:
+                    _PROXY_LANE_LOCK.release()
             choices = getattr(completion, 'choices', None)
             choice = choices[0] if choices else None
             message = choice.message if choice else None

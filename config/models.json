@@ -185,6 +185,19 @@
       }
     },
     {
+      "id": "codex-proxy-sol",
+      "label": "Codex proxy (Sol)",
+      "provider": "codex_proxy",
+      "model": "gpt-6.1-sol-low",
+      "params": {
+        "temperature": {
+          "env": "CODEX_PROXY_TEMPERATURE",
+          "type": "float",
+          "when_unset": "omit"
+        }
+      }
+    },
+    {
       "id": "mercury",
       "label": "Inception Mercury",
       "provider": "mercury",

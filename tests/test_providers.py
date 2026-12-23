@@ -113,7 +113,7 @@ def test_unconfigured_models_say_which_variable_is_missing_never_a_value(monkeyp
 def test_enabled_models_come_from_one_source_and_can_be_filtered(monkeypatch):
     reg = providers.load_registry()
     env = {"CODEX_PROXY_BASE_URL": "http://127.0.0.1:1/v1", "CODEX_PROXY_MODEL": "m1", "MERCURY_BASE_URL": "https://x/v1", "MERCURY_MODEL": "m2"}
-    assert [m.id for m in reg.enabled(env)] == ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "codex-proxy", "mercury", "deepseek-v4.1-flash-free", "glm-5.3-flash-nim", "nemotron-3-ultra-nim", "qwen4-35b-nim",
+    assert [m.id for m in reg.enabled(env)] == ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "codex-proxy", "codex-proxy-sol", "mercury", "deepseek-v4.1-flash-free", "glm-5.3-flash-nim", "nemotron-3-ultra-nim", "qwen4-35b-nim",
         "qwen3.8-27b-ovh", "qwen3.6-27b-ovh", "freeai-auto-coding", "deepseek-v4.1-flash-ovh",
         "pollinations-gpt6-luna", "freeai-glyph-cluster", "freeai-beam-contributor", "deepseek-flash-direct", "gemini-3.8-flash"]
     assert [m.id for m in reg.enabled({**env, "FAULTSEEKER_ENABLED_MODELS": "mercury, gpt-4o"})] == ["mercury", "gpt-4o"]
