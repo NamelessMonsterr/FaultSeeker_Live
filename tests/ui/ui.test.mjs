@@ -24,7 +24,7 @@ const VULN_ADDR = '0x45e15d1e4f92f28a916f4f2971ad9adc278e148b';
 const hash = (prefix, fill = '1') => '0x' + prefix + fill.repeat(64 - prefix.length);
 // Exact configured registry plus the fixture's local Ollama model.
 const EXPECTED_MODELS = [
-  'codex-proxy', 'deepseek-flash-direct', 'deepseek-v4.1-flash-free', 'deepseek-v4.1-flash-ovh',
+  'codex-proxy', 'codex-proxy-sol', 'deepseek-flash-direct', 'deepseek-v4.1-flash-free', 'deepseek-v4.1-flash-ovh',
   'freeai-auto-coding', 'freeai-beam-contributor', 'freeai-glyph-cluster', 'gemini-3.8-flash',
   'glm-5.3-flash-nim', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini', 'mercury',
   'nemotron-3-ultra-nim', 'ollama:llama3', 'pollinations-gpt6-luna', 'qwen3.6-27b-ovh',
