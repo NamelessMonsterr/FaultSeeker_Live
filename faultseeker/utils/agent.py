@@ -1,4 +1,7 @@
 import abc
+import math
+from types import SimpleNamespace
+from typing import NamedTuple
 import ast
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -30,25 +33,124 @@ def tokens_spent() -> int:
     return _TOKENS_SPENT
 
 
-def _report_usage(completion, label=""):
-    """One line per provider call with the tokens the provider says it charged.
+class ApplicationLimit(RuntimeError):
+    """A local ceiling. Never enter the transport retry or provider-failure paths."""
+    def __init__(self, kind, detail):
+        self.kind = kind
+        super().__init__(f"{kind}: {detail}")
 
-    The console had no way to answer "what did this run cost in tokens" after the fact:
-    the provider reports usage on every response and it was being dropped. Printed rather
-    than logged at debug so it reaches the run's log like the [memory] lines do.
-    """
+
+_SPENDING = ContextVar("token_limits", default=())
+
+
+class TokenLedger:
+    def __init__(self, scope):
+        self.scope = scope
+        default = 400000 if scope == "candidate" else 12000000
+        try:
+            limit = int(os.getenv(f"FAULTSEEKER_{scope.upper()}_TOKENS", default))
+        except ValueError:
+            limit = default
+        self.limit = limit if limit > 0 else default
+        # An isolated worker owns exactly one transaction, including collection and ranking.
+        self.start = 0 if scope == "run" and os.getenv("FAULTSEEKER_ISOLATED_RUN") == "1" else tokens_spent()
+        self.reserved = 0
+        self.bases = set()
+
+    @property
+    def basis(self):
+        return "mixed" if len(self.bases) > 1 else next(iter(self.bases), "none")
+
+    def check(self, cost=0):
+        used = tokens_spent() - self.start + self.reserved
+        if used >= self.limit or used + cost > self.limit:
+            raise ApplicationLimit(self.scope + "_token_budget",
+                                   f"{used} charged or reserved, {cost} requested, limit {self.limit}")
+
+
+def current_ledger(scope):
+    return next((l for l in _SPENDING.get() if l.scope == scope), None)
+
+
+@contextmanager
+def token_budget(scope="run"):
+    existing = current_ledger(scope)
+    if existing is not None:
+        yield existing
+        return
+    ledger = TokenLedger(scope)
+    token = _SPENDING.set((*_SPENDING.get(), ledger))
+    try:
+        yield ledger
+    finally:
+        _SPENDING.reset(token)
+
+
+def check_token_limits(cost=0):
+    for ledger in _SPENDING.get():
+        ledger.check(cost)
+
+
+class _Reply(NamedTuple):
+    completion: object
+    text: object
+    messages: list
+    reasoning: object = None
+
+
+@contextmanager
+def _reservation(client):
+    ledgers = _SPENDING.get()
+    if not ledgers:
+        yield
+        return
+    messages = client.memory
+    if client.budget or isinstance(client, GPTAgent):
+        messages = client._truncate_history(messages)
+    params = {}
+    if isinstance(client, GPTAgent):
+        messages = client._drop_empty_system(messages)
+        params = client._request_params(0)
+    output = (params.get("max_completion_tokens") or params.get("max_tokens")
+              or getattr(client.budget, "output_reserve_tokens", 4096))
+    cost = output + sum(len(m["content"].encode("utf-8")) + 16 for m in messages)
+    check_token_limits(cost)
+    for ledger in ledgers:
+        ledger.reserved += cost
+    try:
+        yield
+    finally:
+        for ledger in ledgers:
+            ledger.reserved -= cost
+
+
+def _report_usage(completion, label="", reply=None):
+    """A receipt is authoritative even when partial. Only an actual unmetered reply is estimated."""
     usage = getattr(completion, "usage", None)
+    basis = "provider"
     if usage is None:
-        return
-    prompt = getattr(usage, "prompt_tokens", None)
-    completion_tokens = getattr(usage, "completion_tokens", None)
-    total = getattr(usage, "total_tokens", None)
-    if prompt is None and completion_tokens is None:
-        return
+        if reply is None:
+            return
+        basis = "estimated_utf8_4"
+        prompt = sum(math.ceil(len(m["content"].encode("utf-8")) / 4) + 4 for m in reply.messages)
+        size = sum(len(x.encode("utf-8")) for x in (reply.text, reply.reasoning) if isinstance(x, str))
+        completion_tokens = math.ceil(size / 4)
+        total = prompt + completion_tokens
+    else:
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion_tokens = getattr(usage, "completion_tokens", None)
+        total = getattr(usage, "total_tokens", None)
+        if total is None and prompt is None and completion_tokens is None:
+            return
+        if total is None:
+            total = (prompt or 0) + (completion_tokens or 0)
     global _TOKENS_SPENT
-    _TOKENS_SPENT += int(total if total is not None else (prompt or 0) + (completion_tokens or 0))
+    _TOKENS_SPENT += int(total)
+    for ledger in _SPENDING.get():
+        ledger.bases.add(basis)
     step = f"{label} " if label else ""
-    print(f"      [tokens] {step}prompt {prompt or 0}, completion {completion_tokens or 0}, total {total or ((prompt or 0) + (completion_tokens or 0))}", flush=True)
+    suffix = "" if basis == "provider" else f", basis {basis}"
+    print(f"      [tokens] {step}prompt {prompt or 0}, completion {completion_tokens or 0}, total {total}{suffix}", flush=True)
 
 
 class ModelResponseError(ValueError):
@@ -320,12 +422,22 @@ class AbstractAgent(abc.ABC):
         while True:
             if out_of_time():
                 self.memory.append({"role": "assistant", "content": ''})
+                if current_ledger("candidate"):
+                    raise ApplicationLimit("candidate_time_budget", "no time left for another request")
                 raise ProviderFailure("deadline", "the wall-clock budget for this stage ended before the provider answered")
             try:
                 provider = getattr(getattr(self, "resolved", None), "provider", None)
                 timeout = float(getattr(provider, "timeout_seconds", 120))
                 left = remaining_seconds()
-                content = bounded_call(call, timeout if left is None else min(timeout, left))
+                with _reservation(self):
+                    content = bounded_call(call, timeout if left is None else min(timeout, left))
+                    # Settle on the waiting side. A late SDK thread cannot charge the next candidate.
+                    if isinstance(content, _Reply):
+                        _report_usage(content.completion, getattr(self, "_usage_label", "") or "", content)
+                        content = content.text
+            except ApplicationLimit:
+                self.memory.append({"role": "assistant", "content": ""})
+                raise
             except TimeoutError:
                 self.memory.append({"role": "assistant", "content": ""})
                 raise ProviderFailure("deadline", "provider request timed out") from None
@@ -625,7 +737,11 @@ class OllmaAgent(AbstractAgent):
                 options['num_ctx'] = self.budget.context_tokens
                 messages = self._truncate_history(self.memory)
             response = send(model=self.model, messages=messages, options=options)
-            return response['message']['content']
+            prompt, output = response.get("prompt_eval_count"), response.get("eval_count")
+            usage = (None if prompt is None and output is None else
+                     SimpleNamespace(prompt_tokens=prompt, completion_tokens=output))
+            return _Reply(SimpleNamespace(usage=usage), response['message']['content'], messages,
+                          response['message'].get("thinking"))
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message: str, temperature = 0.3) -> str:
@@ -687,15 +803,17 @@ class GPTAgent(AbstractAgent):
             left = remaining_seconds()
             if left is not None:                       # never wait longer than the stage has left
                 extra['timeout'] = max(0.001, min(float(getattr(getattr(self.resolved, 'provider', None), 'timeout_seconds', 120.0)), left))
+            messages = self._drop_empty_system(self._truncate_history(self.memory))
             completion = self._client.chat.completions.create(
-                messages=self._drop_empty_system(self._truncate_history(self.memory)),
+                messages=messages,
                 model=self.model,
                 **self._request_params(temperature),
                 **extra
             )
-            _report_usage(completion, getattr(self, '_usage_label', '') or '')
             choices = getattr(completion, 'choices', None)
-            return choices[0].message.content if choices else None       # no choices counts as no content
+            message = choices[0].message if choices else None
+            return _Reply(completion, getattr(message, "content", None), messages,
+                          getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None))
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message, temperature=0):

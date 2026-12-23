@@ -6,6 +6,7 @@ import math
 import os
 import re
 import signal
+import sys
 import threading
 import networkx as nx
 from copy import deepcopy
@@ -22,7 +23,8 @@ from faultseeker.prompts.function_analysis import (
 )
 from faultseeker.budget import Part, REQUIRED
 from faultseeker.utils.agent import (AbstractAgent, InputLimitExceeded, ModelResponseError, ProviderFailure, deadline,
-                                     remaining_seconds, tokens_spent)
+                                     remaining_seconds, tokens_spent, ApplicationLimit, token_budget,
+                                     current_ledger, check_token_limits)
 from faultseeker.utils.evidence import normalize_confidence, normalize_evidence
 from faultseeker.utils.identity import IdentityError, parse_identity, resolve_identity
 from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
@@ -1138,6 +1140,8 @@ class FunctionAnalyzer:
                            else 'wall-clock' if getattr(exc, 'kind', '') == 'deadline' else 'provider')
                 break
 
+            except ApplicationLimit:
+                raise
             except CandidateIncomplete as exc:
                 last_error, stopped = exc, 'error'
                 break
@@ -1402,6 +1406,10 @@ class FunctionAnalyzer:
         garbled answer and an unparsed string is never iterated as if it were a list of functions."""
         try:
             reply = self.agent.query_json(prompt, expect=(list, dict))
+        except ApplicationLimit as exc:
+            # Keep the selection intact. The first pending item owns the named stop.
+            self._selection_limit = exc
+            return None
         except ModelResponseError as exc:
             print(f"         narrowing reply ignored ({exc}); keeping all {current_count} candidates")
             return None
@@ -1472,7 +1480,13 @@ class FunctionAnalyzer:
         reduced = sorted(i for i in analyzed if log.get(i))
         source_missing = sorted(i for i in analyzed if 'no function source code' in self.evidence_gaps.get(i, []))
         self._selected_identities, self._analyzed_identities, self._universe_identities = selected, set(analyzed), universe
+        limits = {i: kind for i, kind in getattr(self, "_limit_stops", {}).items() if i in failed}
+        stop = {}
+        if limits:
+            at = next((i for i in limits if limits[i] == "run_token_budget"), next(iter(limits)))
+            stop = dict(stop_reason=limits[at], stopped_at=at, limit_stops=limits, remaining_candidates=len(pending))
         self._coverage = {
+            **stop,
             # execution axis: did every candidate get analyzed (status / limited)
             # evidence axis: was the evidence each analyzed function saw adequate (evidence_limited): reduced to fit the input budget
             # and/or its contract source missing. A completed execution with limited evidence is NOT a clean negative.
@@ -1517,6 +1531,8 @@ class FunctionAnalyzer:
                 record['reason'] = 'run budget reached, awaiting resume'
             if execution == 'failed':
                 record['failure'] = str(self.unresolved_failures[identity])[:300]
+                if identity in getattr(self, "_limit_stops", {}):
+                    record["stop_reason"] = self._limit_stops[identity]
             if execution == 'omitted':
                 key = next((k for k in self.narrowed_out if self._identity(*self._split_function_key(k)) == identity), None)
                 record['reason'] = self.narrowed_out.get(key, 'not selected for analysis') if key else 'not selected for analysis'
@@ -1598,7 +1614,12 @@ class FunctionAnalyzer:
             self._record_item_error(pending, exc)
 
     def _record_item_error(self, identities, exc):
-        self.local_failures.update(identities)
+        if isinstance(exc, ApplicationLimit):
+            self._limit_stops.update(dict.fromkeys(identities, exc.kind))
+            if exc.kind == "run_token_budget":
+                self.resume_at = identities[0]
+        else:
+            self.local_failures.update(identities)
         reason = scrub_error(f"{type(exc).__name__}: {exc}")
         for identity in identities:
             if identity not in self.attempted_function_memo:
@@ -1607,8 +1628,11 @@ class FunctionAnalyzer:
             self.unresolved_failures[identity] = reason
         self._carry_append(self._candidate_record(identities, False, reason, 0))
 
+    @token_budget()
     def _review_function_calls(self):
         self.resume_at = None
+        self._limit_stops = {}
+        self._selection_limit = None
         self.local_failures = set()
         self.selection_plan = None
         self.selection_rejected = 0
@@ -1623,6 +1647,9 @@ class FunctionAnalyzer:
         self.unresolved_failures = {}
         self.narrowed_out = {}                      # candidate key -> why it was not analysed (never silent)
         self._carry_load()
+        if os.getenv("FAULTSEEKER_REQUIRE_CARRY") == "1" and (
+                not self.resumed_from or self.resumed_from["skipped_lines"]):
+            raise RuntimeError("Verified checkpoint could not be loaded")
         analyze_all = os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on')
         selected_functions = list(self.functions_to_be_inspected)
         plan = self.selection_plan
@@ -1634,7 +1661,7 @@ class FunctionAnalyzer:
         if analyze_all:
             print(f"         narrowing disabled (FAULTSEEKER_ANALYZE_ALL): analysing all {len(selected_functions)} candidates", flush=True)
         count = 0
-        while not plan and (not analyze_all) and (len(selected_functions) > 5) and (count < 3):
+        while not plan and not self._selection_limit and (not analyze_all) and (len(selected_functions) > 5) and (count < 3):
             count += 1
             function_call_to_be_inspected_summary = {}
             for function_call in self.functions_to_be_inspected:
@@ -1655,7 +1682,7 @@ class FunctionAnalyzer:
                 self.narrowed_out.setdefault(dropped, f"narrowing round {count}: the model did not name it among the functions most likely to be vulnerable")
         selected_functions_with_created_contract_in_params = list(self.address_calls_with_created_contract_in_params.keys())
         count = 0
-        while not plan and (not analyze_all) and (len(selected_functions_with_created_contract_in_params) > 5) and (count < 3):
+        while not plan and not self._selection_limit and (not analyze_all) and (len(selected_functions_with_created_contract_in_params) > 5) and (count < 3):
             count += 1
             function_call_to_be_inspected_summary = {}
             for function_call in self.address_calls_with_created_contract_in_params:
@@ -1900,7 +1927,13 @@ class FunctionAnalyzer:
                     findings[key] = deepcopy(self.potentially_vulnerable_functions[key])
         log = self.__dict__.get('reduction_log', {}) or {}
         rejections = self.__dict__.get('verdict_rejections', {}) or {}
+        ledger = current_ledger("candidate")
+        limit = getattr(self, "_limit_stops", {}).get(identities[0]) if identities else None
         return {
+            **({"stop_reason": limit} if limit else {}),
+            **({"run_id": os.environ["FAULTSEEKER_RUN_ID"]} if os.getenv("FAULTSEEKER_RUN_ID") else {}),
+            "token_basis": ledger.basis if ledger else "none",
+            "unconfirmed_reserve": ledger.reserved if ledger else 0,
             # The transaction and chain ride on every line: a record of another transaction must never be carried in,
             # because the findings were grounded in that transaction's trace.
             'txn_hash': getattr(self, 'txn_hash', ''),
@@ -1935,9 +1968,17 @@ class FunctionAnalyzer:
             self.candidates_done = getattr(self, 'candidates_done', 0) + 1
             print(f"         [candidates] {self.candidates_done} recorded "
                   f"({'analysed' if record['ok'] else 'failed'}, {record['tokens']} tokens)", flush=True)
-        except Exception as exc:                       # noqa: BLE001 - losing the record costs time, never the run
+            self._wait_for_checkpoint()
+        except Exception as exc:
+            if os.getenv("FAULTSEEKER_CHECKPOINT_ACK") == "1":
+                raise SystemExit("Checkpoint write failed") from exc
             print(f"         ! could not write the candidate record ({type(exc).__name__}): a restart would lose this run",
                   flush=True)
+
+    @staticmethod
+    def _wait_for_checkpoint():
+        if os.getenv("FAULTSEEKER_CHECKPOINT_ACK") == "1" and sys.stdin.readline() != "ok\n":
+            raise SystemExit("Checkpoint was not acknowledged")
 
     def _carry_load(self):
         """Take the candidates an earlier run of this same transaction and chain already finished.
@@ -1961,7 +2002,7 @@ class FunctionAnalyzer:
             print(f"         \u21ba candidate record could not be read ({type(exc).__name__}): running cold", flush=True)
             return
         inherited = []
-        carried, skipped = 0, 0
+        carried, skipped, retryable = 0, 0, False
         for line in lines:
             try:
                 record = json.loads(line)
@@ -1984,6 +2025,8 @@ class FunctionAnalyzer:
                     for field in ('findings', 'evidence_gaps', 'reduction_log', 'verdict_rejections')):
                 skipped += 1
                 continue
+            if record.get("stop_reason") in ("candidate_token_budget", "candidate_time_budget"):
+                self.__dict__.setdefault("_limit_stops", {}).update(dict.fromkeys(identities, record["stop_reason"]))
             if record.get('local_error'):
                 self.__dict__.setdefault('local_failures', set()).update(identities)
             plan = record.get('plan')
@@ -1992,6 +2035,9 @@ class FunctionAnalyzer:
                     and all(isinstance(plan.get(k), list) and all(isinstance(x, str) for x in plan[k])
                             for k in ('inspected', 'created'))):
                 self.selection_plan = plan
+            if record.get("stop_reason") == "run_token_budget":
+                retryable = True
+                continue
             self.__dict__.setdefault('evidence_gaps', {}).update(record.get('evidence_gaps') or {})
             if getattr(self, 'carry_out', '') and os.path.abspath(self.carry_out) != os.path.abspath(carry_in):
                 inherited.append(line)
@@ -2017,7 +2063,7 @@ class FunctionAnalyzer:
                     self.unresolved_failures[identity] = record.get('reason') or 'failed in an earlier run'
                     self.carried_identities.add(identity)
             carried += 1
-        if not carried:
+        if not carried and not retryable:
             print("         \u21ba candidate record held nothing usable: running cold", flush=True)
             return
         if inherited:
@@ -2029,6 +2075,7 @@ class FunctionAnalyzer:
             os.replace(self.carry_out + '.tmp', self.carry_out)
             self.candidates_done = carried
             print(f"         [candidates] {carried} recorded (inherited)", flush=True)
+            self._wait_for_checkpoint()
         self.resumed_from = {
             'run': getattr(self, 'carry_in_label', '') or 'an earlier run',
             'candidates': carried,
@@ -2064,6 +2111,19 @@ class FunctionAnalyzer:
             value = 900
         return min(max(value, 30), 7200)
 
+    @contextmanager
+    def _candidate_deadline(self):
+        with deadline(self._candidate_seconds()):
+            try:
+                yield
+            except Exception:
+                if remaining_seconds() <= 0 and not self._segment_expired():
+                    raise ApplicationLimit("candidate_time_budget", "attempt ceiling reached") from None
+                raise
+            if remaining_seconds() <= 0 and not self._segment_expired():
+                raise ApplicationLimit("candidate_time_budget", "attempt ceiling reached")
+
+    @token_budget("candidate")
     def _run_candidate(self, identities, label):
         """Run a candidate with bounded real attempts and isolated per-attempt state.
 
@@ -2082,6 +2142,7 @@ class FunctionAnalyzer:
         attempts_used = 0
 
         tokens_at_start = tokens_spent()
+        limit = None
         for attempt in range(self.MAX_CANDIDATE_ATTEMPTS):
             if self._segment_expired():
                 break
@@ -2092,14 +2153,22 @@ class FunctionAnalyzer:
             self._restore_candidate_attempt_state(baseline)
 
             try:
-                with self._attempt_timer(), deadline(self._candidate_seconds()), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
+                with self._attempt_timer(), self._candidate_deadline(), self._candidate_scope(f"candidate({','.join(identities)[:40]})"):
+                    if getattr(self, "_selection_limit", None):
+                        raise self._selection_limit
+                    check_token_limits()
                     self._function_analysis_init()
+                    check_token_limits()
                     self._record_evidence_gaps()
 
             except _SegmentExpired:
                 self._restore_candidate_attempt_state(baseline)
                 self.resume_at = identities[0]
                 return 'run budget reached'
+            except ApplicationLimit as exc:
+                limit = exc.kind
+                last_detail = scrub_error(str(exc))
+                break
             except ProviderFailure as exc:
                 if self._segment_expired():
                     break
@@ -2147,9 +2216,13 @@ class FunctionAnalyzer:
             self.resume_at = identities[0]
             return 'run budget reached'
 
+        if limit:
+            self.__dict__.setdefault('_limit_stops', {}).update(dict.fromkeys(identities, limit))
+            if limit == "run_token_budget":
+                self.resume_at = identities[0]
         for identity in identities:
             self.failed_function_memo[identity] = (
-                self.failed_function_memo.get(identity, 0) + attempts_used
+                self.MAX_CANDIDATE_ATTEMPTS if limit else self.failed_function_memo.get(identity, 0) + attempts_used
             )
             self.unresolved_failures[identity] = last_detail
 
@@ -2184,7 +2257,7 @@ class FunctionAnalyzer:
         # An isolated local failure can itself be reported. Keep the fail-closed
         # contract for a total model outage with no usable analysis.
         single_local = len(failed) == 1 and failed[0][0] in getattr(self, 'local_failures', set())
-        if not self.examined_function_memo and not getattr(self, 'resume_at', None) and not single_local:
+        if not self.examined_function_memo and not getattr(self, 'resume_at', None) and not single_local and not getattr(self, '_limit_stops', None):
             head = (f"Stage 2 (Function Analysis) incomplete: {len(failed)} of {total} attempted candidate(s) failed "
                     f"and nothing was analyzed: ")
             parts, used = [], len(head)
@@ -2244,6 +2317,8 @@ class FunctionAnalyzer:
             except Exception:
                 if self.potentially_vulnerable_functions:
                     break
+
+    @token_budget()
     def run(self, forensics_result, txn_seq: dict, txn_info: dict, ranking_result: RankingResult) -> dict:
         """
         Run function analysis using forensics results from Stage 1 and ranking results.
@@ -2325,7 +2400,12 @@ class FunctionAnalyzer:
             self.ranked_result = []
             self.ranking_problem = 'Run budget reached. Resume this run to finish analysis and ranking.'
         else:
-            self._rank_potentially_vulnerable_functions()
+            try:
+                self._rank_potentially_vulnerable_functions()
+            except ApplicationLimit as exc:
+                self.ranked_result = []
+                self.ranking_problem = str(exc)
+                self._coverage.update(stop_reason=exc.kind, stopped_at="rank", remaining_candidates=0)
 
         # Build result
         result = {

@@ -98,6 +98,9 @@ def _count(value) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+LIMITS = ("candidate_token_budget", "candidate_time_budget", "run_token_budget")
+
+
 def _coverage(raw_cov) -> Any:
     """The coverage block the UI shows, or None when absent/malformed. Lists are reduced to counts."""
     if not isinstance(raw_cov, dict) or raw_cov.get("status") not in _COVERAGE_STATUS:
@@ -107,7 +110,14 @@ def _coverage(raw_cov) -> Any:
     omitted = raw_cov.get("omitted")
     failed = raw_cov.get("failed")
     resume_at = raw_cov.get("resume_at")
-    return {**({"resume_at": _shown(resume_at, 256), "pending_count": len(raw_cov.get("pending") or [])}
+    stop = {}
+    if raw_cov.get("stop_reason") in LIMITS and isinstance(raw_cov.get("stopped_at"), str):
+        limits = raw_cov.get("limit_stops")
+        stop = dict(stop_reason=raw_cov["stop_reason"], stopped_at=_shown(raw_cov["stopped_at"], 256),
+                    remaining_candidates=_count(raw_cov.get("remaining_candidates")),
+                    limit_stops={_shown(i, 256): k for i, k in limits.items() if isinstance(i, str) and k in LIMITS}
+                    if isinstance(limits, dict) else {})
+    return {**stop, **({"resume_at": _shown(resume_at, 256), "pending_count": len(raw_cov.get("pending") or [])}
                if isinstance(resume_at, str) and resume_at else {}),
             "status": raw_cov["status"], "limited": raw_cov.get("limited") is True, "candidates": _count(raw_cov.get("candidates")),
             "selected": _count(raw_cov.get("selected")), "analyzed": _count(raw_cov.get("analyzed")),
@@ -153,6 +163,8 @@ def _functions(raw_list) -> List[Dict[str, Any]]:
                                              "original_bytes": _count(r.get("original_bytes")), "kept_bytes": _count(r.get("kept_bytes"))})
         if item["execution"] == "failed" and isinstance(item.get("failure"), str):
             record["failure"] = _shown(item["failure"], 240)
+            if item.get("stop_reason") in LIMITS:
+                record["stop_reason"] = item["stop_reason"]
         out.append(record)
     return out
 
@@ -173,7 +185,8 @@ def _accounting(function_results, coverage):
             reason = item["failure"]
         if disposition == "completed" and isinstance(item.get("evidence"), str) and item["evidence"] != "complete":
             reason = f"analyzed; evidence {item['evidence']}"
-        items.append({"identity": _short_identity(identity), "disposition": disposition,
+        limit = (coverage or {}).get("limit_stops", {}).get(_shown(identity, 256))
+        items.append({**({"stop_reason": limit} if limit else {}), "identity": _short_identity(identity), "disposition": disposition,
                       "reason": _shown(reason, 160) if reason else ("analyzed" if disposition == "completed" else "not analyzed")})
     if not coverage:
         return None
@@ -296,6 +309,9 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
                             "function(s)); this is not a clean result.")
         else:
             warnings.append("No potentially vulnerable functions were identified for this transaction.")
+    if coverage and coverage.get("limit_stops"):
+        for identity, reason in coverage["limit_stops"].items():
+            warnings.append(f"Unanalysed: {identity} stopped at {reason}.")
     if coverage and coverage.get("resume_at"):
         warnings.append(f"Run budget reached. {coverage['pending_count']} candidate(s) await resume.")
     if coverage and coverage["limited"]:
