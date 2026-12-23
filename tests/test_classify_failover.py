@@ -303,8 +303,8 @@ def victims(setup, monkeypatch):
     return setup
 
 
-def capped_victims(limit):
-    result = answer("[]")
+def capped_victims(limit, text="["):
+    result = answer(text)
     result.usage = SimpleNamespace(prompt_tokens=2153, completion_tokens=limit)
     return result
 
@@ -407,7 +407,7 @@ def test_victim_retry_respects_provider_ceiling(victims, ceiling, expected):
     from dataclasses import replace
     model = victims.c.agent
     model.resolved = replace(model.resolved, extra_params={"max_tokens": ceiling})
-    victims.primary = lambda: capped_victims(victims.limits[-1])
+    victims.primary = lambda: capped_victims(victims.limits[-1], "[]" if ceiling == 1536 else "[")
     victims.c.run("offline", "avax")
     rows = victims.record()["stage_attempts"]["classify"]
     assert [row["output_cap"] for row in rows if row["model"] == PRIMARY] == expected[:2]

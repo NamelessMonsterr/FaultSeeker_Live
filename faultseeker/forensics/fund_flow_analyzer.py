@@ -2,6 +2,7 @@ import json
 import re
 from decimal import Decimal, localcontext
 from time import time
+from faultseeker.prompts.answer_first import ARRAY_FIRST
 from faultseeker.forensics.classify_lanes import classify_call
 from faultseeker.forensics.contracts import ForensicsModelError, parse_victims
 from faultseeker.utils.agent import ModelResponseError, ProviderFailure
@@ -76,7 +77,7 @@ class FundFlowAnalyzer:
         self.address_memo = address_memo
         
     def _identify_victims(self):
-        prompt = self.prompts.identify_victims.format(balance_change_summary=json.dumps(self.balance_change))
+        prompt = ARRAY_FIRST + self.prompts.identify_victims.format(balance_change_summary=json.dumps(self.balance_change))
 
         def identify(agent, text):
             try:
@@ -88,7 +89,7 @@ class FundFlowAnalyzer:
             return parse_victims(reply, self.balance_change)
 
         # Reserve reasoning room plus up to 48 tokens per full address and its JSON delimiters.
-        terse = ("Return ONLY a JSON array of victim addresses from the balance changes below. "
+        terse = ARRAY_FIRST + ("Return ONLY a JSON array of victim addresses from the balance changes below. "
                  "Use [] for none. No prose.\n" + json.dumps(self.balance_change, separators=(',', ':')))
         cap = min(4096, max(1536, 1024 + 48 * len(self.balance_change)))
         self.potential_victim = classify_call(self.agent, "victims", prompt, cap, identify, retry_prompt=terse)

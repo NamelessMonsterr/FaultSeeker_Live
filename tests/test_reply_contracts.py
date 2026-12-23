@@ -88,7 +88,7 @@ def test_runaway_outside_classify(monkeypatch):
 @pytest.mark.parametrize("finish", ["stop", "length"])
 def test_task_cap_reasks_once(monkeypatch, finish):
     a = make_analyzer(monkeypatch, "")
-    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":"cut"}', finish, 256),
+    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":"cut', finish, 256),
                                           completion('Result: {"task_description":"review"} Done.'))
     a._select_task()
     assert a.current_task["task_description"] == "review"

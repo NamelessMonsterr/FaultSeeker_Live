@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from faultseeker.prompts.answer_first import OBJECT_FIRST
 from faultseeker.data_collection.txn_sequencer import TransactionSequencer
 from faultseeker.data_collection.txn_info_collector import TransactionInfoCollector
 from faultseeker.forensics.classify_lanes import ResizeRoles, classification_lanes, classify_call
@@ -89,7 +90,7 @@ class AddressClassifier:
         payload = [dict(self._role_summary(addr), id=f"a{i}") for i, addr in enumerate(batch, 1)]
         evidence = '\nThe addresses are as follows:' + json.dumps(payload)
         prompt = self.prompts.identify_role_of_address_batch + evidence
-        terse = ("Reply with only the JSON object, no other words. Map every id exactly once to a "
+        terse = OBJECT_FIRST + ("Reply with only the JSON object, no other words. Map every id exactly once to a "
                  "nonempty array using only " + ", ".join(ROLE_VOCABULARY)
                  + ". Include vulnerable for suspect code and unknown if unsure." + evidence)
         cap = max(256, 192 * len(batch))

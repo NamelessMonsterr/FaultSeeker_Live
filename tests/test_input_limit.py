@@ -535,6 +535,7 @@ def test_the_report_sanitizes_per_function_records():
 
 def test_an_input_budget_refusal_at_the_adequacy_check_is_named_as_such_not_as_a_provider_failure(monkeypatch):
     agent = verdict_agent(monkeypatch, 2048, 256)
+    agent._client.script = ['{"task_tree":"1. Check evidence"}']
     a = object.__new__(FunctionAnalyzer)
     a.function_prompts = SimpleNamespace(function_analysis_init_prompt="init", check_analysis_adequacy="A" * 6000)    # required text over the budget
     a.function_call_info_summary, a.understanding_result = {}, "U" * 6000

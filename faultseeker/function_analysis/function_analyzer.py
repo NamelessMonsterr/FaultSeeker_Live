@@ -14,6 +14,7 @@ from faultseeker.data_collection import signature_lookup
 from faultseeker.utils.agent import transcript as _agent_transcript
 from faultseeker.data_collection.contract_downloader import ContractDownloader, ContractInfoStore
 from faultseeker.function_analysis.function_ranker import RankingResult
+from faultseeker.prompts.answer_first import OBJECT_FIRST, ARRAY_FIRST, TREE_FIRST, ADEQUACY_FIRST
 from faultseeker.prompts.function_analysis import (
     OrchestrationSessionPrompts,
     TaskCoordinatorPrompts,
@@ -380,7 +381,7 @@ class FunctionAnalyzer:
 
     def _retrieve_additional_info(self, additional_info):
         prompt = self._fit_prompt(self.generation_agent, [
-            Part('instructions', self.function_prompts.retrieve_additional_info, REQUIRED),
+            Part('instructions', OBJECT_FIRST + self.function_prompts.retrieve_additional_info, REQUIRED),
             Part('current available information (label)', "Current available information:", REQUIRED),
             *self._dict_parts(self.function_call_info_summary, 'candidate evidence', fmt='repr'),
             Part('additional information (label)', "\nAdditional information to be reorganized:", REQUIRED),
@@ -479,7 +480,7 @@ class FunctionAnalyzer:
     def _select_task(self):
         task_selection_prompt = self._fit_prompt(
             self.generation_agent,
-            self._template_parts(self.function_prompts.function_call_task_selection, {
+            self._template_parts(OBJECT_FIRST + self.function_prompts.function_call_task_selection, {
                 'task_tree': (str(self.task_tree), 'history'),
                 'function_call_info_summary': self._dict_parts(self.function_call_info_summary, 'candidate evidence', fmt='repr'),
                 'current_understanding': (str(self.understanding_result), 'history')}),
@@ -492,7 +493,7 @@ class FunctionAnalyzer:
                 task_selection_prompt
                 if attempt == 0
                 else (
-                    "The previous task selection was unusable. "
+                    OBJECT_FIRST + "The previous task selection was unusable. "
                     "Please reformat the task into a standard JSON object "
                     "with a non-empty task_description. Preserve the original "
                     "requested task and do not invent missing information."
@@ -503,7 +504,7 @@ class FunctionAnalyzer:
                 # Preserve the evidence: a failed transport turn adds no usable history.
                 _, marker, context = task_selection_prompt.partition("Task tree:")
                 context = (marker + context).partition("Return your answer in the following JSON")[0] if marker else task_selection_prompt
-                message = "Return only one compact JSON object with a nonempty task_description. No prose.\n" + context
+                message = OBJECT_FIRST + "Return only one compact JSON object with a nonempty task_description. No prose.\n" + context
             try:
                 # One model request per iteration; no nested query_json retries.
                 task = self.generation_agent.query_json_once(
@@ -537,16 +538,35 @@ class FunctionAnalyzer:
             retryable=True
         ) from None
 
+    @logical_call()
+    def _read_task_tree(self, prompt):
+        try:
+            text = self.reasoning_agent.query_text(prompt)
+        except ProviderFailure as exc:
+            if exc.kind not in ("output_limit", "truncated"):
+                raise
+            text = self.reasoning_agent.query_text(
+                TREE_FIRST + "Only the compact tree.\n" + prompt.removeprefix(TREE_FIRST))
+        # Older agents supply the numbered tree directly.
+        if not text.lstrip().startswith("{"):
+            return text
+        try:
+            tree, _ = json.JSONDecoder().raw_decode(text.lstrip())
+        except ValueError:
+            raise ModelResponseError("Incomplete task tree object") from None
+        if not isinstance(tree.get("task_tree"), str) or not tree["task_tree"].strip():
+            raise ModelResponseError("Missing task_tree text")
+        return tree["task_tree"]
+
     def _update_task_tree(self):
         prompt = self._fit_prompt(
             self.reasoning_agent,
-            self._template_parts(self.task_prompts.update_task_tree, {
+            self._template_parts(TREE_FIRST + self.task_prompts.update_task_tree, {
                 'task_tree': (str(self.task_tree), 'history'),
                 'current_understanding': (str(self.understanding_result), 'history'),
                 'task_completed': (str(self.processing_result), 'context')}),
             'task tree update')
-        result = self.reasoning_agent.query_text(prompt)
-        self.task_tree = result
+        self.task_tree = self._read_task_tree(prompt)
         logging.info(f"Task tree: {self.task_tree}")
 
     # ---- budgeted prompts: what is required, what may be reduced, in which order ------------------------------------------
@@ -888,9 +908,10 @@ class FunctionAnalyzer:
         text = reply.strip()
         if len(text) > 96:
             return False
-        if re.fullmatch(r"yes(?:[,.!:-]?\s+(?:(?:the analysis|it|this analysis) is )?"
-                        r"(?:adequate|complete|sufficient))?[.!]?", text, re.I):
-            return True
+        if re.match(r"yes(?:$|[,.!:\s-])", text, re.I):
+            return not re.search(r"\b(?:yes|no|not|never|but|however|incomplete|inadequate|"
+                                 r"insufficient|uncertain|maybe|unsure|cannot|unless)\b|\?",
+                                 text[3:], re.I)
         if re.match(r"no\b", text, re.I):
             return False
         try:
@@ -900,7 +921,7 @@ class FunctionAnalyzer:
         return isinstance(value, dict) and value.get('adequate') is True
 
     def _update_potentially_vulnerable_function(self):
-        instructions = self.vulnerability_prompts.update_potentially_vulnerable_function
+        instructions = OBJECT_FIRST + self.vulnerability_prompts.update_potentially_vulnerable_function
         context = self._candidate_context()
         allowed = self._verdict_allowed()
         if context:
@@ -1202,7 +1223,7 @@ hat node's children, which is exactly
         if self._temp_check():
             return
         self._update_current_understanding(is_init=True)
-        prompt = self.function_prompts.function_analysis_init_prompt
+        prompt = TREE_FIRST + self.function_prompts.function_analysis_init_prompt
         initial_task_tree = '''1. Basic Function Call Info Gathering - [completed]
    1.1 Summary of appreance in the transaction - (completed)
    1.2 Summary of the relation with other addresses - (completed)
@@ -1215,8 +1236,7 @@ hat node's children, which is exactly
                 'current_understanding': (str(self.understanding_result), 'history'),
                 'function_call_info_summary': self._dict_parts(self.function_call_info_summary, 'candidate evidence')}),
             'analysis init')
-        result = self.reasoning_agent.query_text(prompt)
-        self.task_tree = result
+        self.task_tree = self._read_task_tree(prompt)
         logging.info(f"Function call info summary: {json.dumps(self.function_call_info_summary)}")
         logging.info(f"Current understanding: {self.understanding_result}")
         logging.info(f"Task tree: {self.task_tree}")
@@ -1248,7 +1268,7 @@ hat node's children, which is exactly
 
                 if i % 3 == 0:
                     check_prompt = self._fit_prompt(self.organization_agent, [
-                        Part('instructions', self.function_prompts.check_analysis_adequacy, REQUIRED),
+                        Part('instructions', ADEQUACY_FIRST + self.function_prompts.check_analysis_adequacy, REQUIRED),
                         Part('current understanding', "Current understanding:" + self.understanding_result, 'trace')], 'adequacy check')   # the very text being judged: reduced last
                     result = self.organization_agent.query_text(check_prompt)
                     if self._adequacy_verdict(result):
@@ -1506,7 +1526,7 @@ hat node's children, which is exactly
         with (stage_attempt("rank", getattr(self, 'txn_analyzer_model', ''), "ranking") as row,
               self.agent.params_override(_label=f"ranking({effort})", reasoning_effort=effort)):
             row.update(item_coverage(self.potentially_vulnerable_functions, ()))
-            ranked = self._normalize_ranking(self.agent.query_json(prompt_text, expect=(list, dict)))
+            ranked = self._normalize_ranking(self.agent.query_json(ARRAY_FIRST + prompt_text, expect=(list, dict)))
             self.ranking_coverage = item_coverage(self.potentially_vulnerable_functions, ranked)
             row.update(self.ranking_coverage)
             if not self._ranking_covers_candidates(ranked):
@@ -1560,7 +1580,7 @@ hat node's children, which is exactly
         garbled answer and an unparsed string is never iterated as if it were a list of functions."""
         try:
             with stage_attempt("analyze", getattr(self, 'txn_analyzer_model', ''), "narrowing"):
-                reply = self.agent.query_json(prompt, expect=(list, dict))
+                reply = self.agent.query_json(ARRAY_FIRST + prompt, expect=(list, dict))
                 names = [name for name in reply if isinstance(name, str) and name.strip()]
                 if not names:
                     raise ModelResponseError("no usable narrowing names")
@@ -2722,7 +2742,7 @@ time.time(),
 
     def _txn_analysis_init(self):
         self._update_current_understanding(is_init=True)
-        prompt = self.function_prompts.function_analysis_init_prompt
+        prompt = TREE_FIRST + self.function_prompts.function_analysis_init_prompt
         initial_task_tree = '''1. Basic Function Call Info Gathering - [completed]
    1.1 Summary of appreance in the transaction - (completed)
    1.2 Summary of the relation with other addresses - (completed)
@@ -2733,8 +2753,7 @@ time.time(),
             current_understanding = self.understanding_result,
             function_call_info_summary = json.dumps(self.function_call_info_summary)
         )
-        result = self.reasoning_agent.query_text(prompt)
-        self.task_tree = result
+        self.task_tree = self._read_task_tree(prompt)
 
         logging.info(f"Function call info summary: {json.dumps(self.function_call_info_summary)}")
         logging.info(f"Current understanding: {self.understanding_result}")
@@ -2748,7 +2767,7 @@ time.time(),
                 self._update_task_tree()
                 self._update_potentially_vulnerable_function()
                 if i > 0:
-                    check_prompt = self.function_prompts.check_analysis_adequacy_alt
+                    check_prompt = ADEQUACY_FIRST + self.function_prompts.check_analysis_adequacy_alt
                     check_prompt += "Current understanding:" + self.understanding_result
                     result = self.organization_agent.query_text(check_prompt)
                     if self._adequacy_verdict(result):

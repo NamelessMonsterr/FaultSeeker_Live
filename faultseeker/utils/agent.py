@@ -13,6 +13,7 @@ import traceback
 from ollama import Client as OllamaClient, chat
 from openai import OpenAI
 import os
+from faultseeker.prompts.answer_first import OBJECT_FIRST, ARRAY_FIRST, ADEQUACY_FIRST
 from faultseeker.utils.provider_io import ProviderBusy, bounded_call
 from faultseeker.budget import BudgetExceeded, InputBudget, Part, fit_parts
 from faultseeker.providers import ProviderConfigError, ResolvedModel, load_registry
@@ -464,6 +465,36 @@ def _truncated(finish):
     return str(finish).lower() in ("length", "max_tokens", "max_output_tokens", "max_completion_tokens")
 
 
+def _answer_at_cutoff(reply, message):
+    """Discard only a cut-off suffix. Never search inside an unfinished outer value."""
+    usage = getattr(reply.response, "usage", None)
+    count = getattr(usage, "completion_tokens", None)
+    if reply.cap is not None and count is not None and count > reply.cap:
+        return None
+    if not (_truncated(reply.finish) or (reply.cap is not None and count == reply.cap)):
+        return None
+    text = reply.text
+    if not isinstance(text, str):
+        return None
+    if message.startswith(ADEQUACY_FIRST):
+        word = re.match(r"(?i)^(yes|no)\b", text)
+        if word:
+            # Keep the visible qualification for the adequacy validator.
+            return text[:96]
+    if not message.startswith((OBJECT_FIRST, ARRAY_FIRST, ADEQUACY_FIRST)):
+        return None
+    # Role parsing has its own duplicate-ID check and legacy fenced-map recovery.
+    if (_CLASSIFY_METRICS.get() or {}).get("_role_map"):
+        return None
+    try:
+        value, end = json.JSONDecoder().raw_decode(text)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(value, (dict, list)):
+        return text[:end]  # the caller still applies its type and coverage checks
+    return None
+
+
 def _check_output(reply, prompt_chars):
     if _CLASSIFY_METRICS.get() is not None:
         return _check_classify_output(reply.text, reply.finish)
@@ -479,7 +510,7 @@ def _check_output(reply, prompt_chars):
 
 
 def _check_classify_output(content, finish_reason):
-    """Only role maps may recover a complete, fully validated object at a cutoff."""
+    """Check replies without a recovered prefix, including legacy fenced role maps."""
     metrics = _CLASSIFY_METRICS.get()
     if metrics is None:
         return
@@ -748,8 +779,12 @@ class AbstractAgent(abc.ABC):
                     content = bounded_call(call, seconds)
                 if isinstance(content, _ChatReply):
                     _report_usage(content.response, getattr(self, "_usage_label", "") or "")
-                    _check_output(content, len(user_message))
-                    content = content.text
+                    prefix = _answer_at_cutoff(content, user_message)
+                    if prefix is None:
+                        _check_output(content, len(user_message))
+                        content = content.text
+                    else:
+                        content = prefix
             except ProviderFailure:
                 self.memory.append({"role": "assistant", "content": ""})
                 raise
@@ -986,8 +1021,9 @@ class AbstractAgent(abc.ABC):
                 # Task selection and ranking own their own single cutoff retries.
                 if (not attempt and _ATTEMPT_STAGE.get() == "analyze"
                         and exc.kind in ("output_limit", "truncated")):
-                    return self.query_json_once(
-                        f"Return only compact JSON ({wanted}). No prose.\n{user_message}", temperature, expect)
+                    first = ARRAY_FIRST if user_message.startswith(ARRAY_FIRST) else OBJECT_FIRST
+                    terse = first + f"Return only compact JSON ({wanted}). No prose.\n"
+                    return self.query_json_once(terse + user_message.removeprefix(first), temperature, expect)
                 raise
             except ModelResponseError as exc:
                 failure_message = str(exc)
