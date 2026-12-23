@@ -409,7 +409,8 @@ class FunctionAnalyzer:
                 continue                                   # malformed entry or not a real address: never look it up
             function_name, address = ref[0], self._same_function_next_address(ref[0], ref[1])
             retrieved_source_code = self._retrieve_source_code(address, function_name)
-            if retrieved_source_code:
+            if any(isinstance(item, dict) and str(item.get('source_code') or '').strip()
+                   for item in retrieved_source_code or []):
                 self.__dict__.setdefault('_retrieved_sources', set()).add(
                     self._identity(function_name, address))
             fallback = ('no source code found, proceed to other analysis for other functions'
@@ -662,12 +663,18 @@ class FunctionAnalyzer:
             if identifier not in seen:
                 seen.add(identifier)
                 name, _, address = identifier.rpartition('_')
-                fetched = self._identity(name, address) in getattr(self, '_retrieved_sources', ())
-                unique.append((identifier, has_source or fetched))
+                identity = self._identity(name, address)
+                fetched = identity in getattr(self, '_retrieved_sources', ())
+                cited = identity in getattr(self, '_cited_sources', ())
+                unique.append((identifier, has_source or fetched or cited))
         return unique
 
     def _record_evidence_gaps(self):
         for identity in (getattr(self, '_current_identities', None) or []):
+            if getattr(self, '_adequacy_unconfirmed', False):
+                gaps = self.evidence_gaps.setdefault(identity, [])
+                if self._ADEQUACY_GAP not in gaps:
+                    gaps.append(self._ADEQUACY_GAP)
             if self.__dict__.get('reduction_log', {}).get(identity):
                 gaps = self.evidence_gaps.setdefault(identity, [])
                 if self._INPUT_LIMIT_GAP not in gaps:
@@ -1054,6 +1061,17 @@ class FunctionAnalyzer:
                 else:
                     self.potentially_vulnerable_functions[key]['confidence_score'].append(confidence_score)
                     self.potentially_vulnerable_functions[key]['evidence'].extend(texts)
+                self._accepted_in_attempt = True
+                # A candidate can cite retrieved implementation helpers even if
+                # its own setup lookup was empty. Never infer source from prose alone.
+                name, address = self._split_function_key(key)
+                for ref in getattr(self, '_retrieved_sources', ()):
+                    helper, _, contract = ref.partition('@')
+                    if contract == address.lower() and any(
+                            re.search(r'(?<![\w$])' + re.escape(helper) + r'(?![\w$])', text)
+                            for text in texts):
+                        self.__dict__.setdefault('_cited_sources', set()).add(self._identity(name, address))
+                        break
                 accepted += 1
             except Exception as exc:
                 ignored += 1
@@ -1073,6 +1091,7 @@ class FunctionAnalyzer:
             print(f"         {len(named_empty)} verdict entr{'y' if len(named_empty) == 1 else 'ies'} named a candidate with no evidence "
                   f"and no score: counted as analyzed with no finding", flush=True)
 
+    _ADEQUACY_GAP = 'adequacy not confirmed'
     _INPUT_LIMIT_GAP = 'evidence reduced to fit the model input budget'
 
     def _update_children_call_memo(self, function_call, function_name=''):
@@ -1248,11 +1267,9 @@ hat node's children, which is exactly
         logging.info(f"Current understanding: {self.understanding_result}")
         logging.info(f"Task tree: {self.task_tree}")
 
-        # Why the loop ended decides whether the candidate is done. Only an explicit completion signal counts:
-        #   - the adequacy check giving an explicit completion response (_adequacy_verdict: a short confirmation or {"adequate": true}), or
-        #   - _temp_check() returning True (the hook's own "finished" signal; it is a constant False today).
-        # Running out of iterations, or being stopped by an error, is NOT completion, however many steps succeeded or
-        # whatever was found on the way.
+        # Findings accumulate across the run. Only a verdict accepted in this
+        # attempt can settle this candidate without an affirmative adequacy reply.
+        self._accepted_in_attempt = False
         i = 0
         completed_steps, last_error, completed, stopped = 0, None, False, 'iteration limit'
         while True:
@@ -1279,6 +1296,10 @@ hat node's children, which is exactly
                         Part('current understanding', "Current understanding:" + self.understanding_result, 'trace')], 'adequacy check')   # the very text being judged: reduced last
                     result = self.organization_agent.query_text(check_prompt)
                     if self._adequacy_verdict(result):
+                        completed = True
+                        break
+                    if self._accepted_in_attempt:
+                        self._adequacy_unconfirmed = True
                         completed = True
                         break
                     answer = result.strip().lower() if isinstance(result, str) else ""
@@ -1466,6 +1487,9 @@ hat node's children, which is exactly
         return finalized_potentially_vulnerable_functions
         
     def _process_potentially_vulnerable_functions(self):
+        # Keep scores out of the ranking prompt, but retain them for the report.
+        self._verdict_scores = {key: value.get('confidence_score', [])
+                                for key, value in self.potentially_vulnerable_functions.items()}
         potentially_vulnerable_functions = {}
         for func in self.potentially_vulnerable_functions:
             potentially_vulnerable_functions[func] = self.potentially_vulnerable_functions[func]['evidence']
@@ -1669,7 +1693,8 @@ hat node's children, which is exactly
             # evidence axis: was the evidence each analyzed function saw adequate (evidence_limited): reduced to fit the input budget
             # and/or its contract source missing. A completed execution with limited evidence is NOT a clean negative.
             'reduced_count': len(reduced), 'source_missing_count': len(source_missing),
-            'evidence_limited': bool(reduced or source_missing),
+            'evidence_limited': bool(reduced or source_missing or any(
+                self._ADEQUACY_GAP in self.evidence_gaps.get(i, []) for i in analyzed)),
             'status': 'no_candidates' if not universe else ('limited' if limited else 'complete'),
             'limited': limited, 'candidates': len(universe), 'selected': len(selected), 'analyzed': len(analyzed),
             'resume_at': getattr(self, 'resume_at', None), 'pending': pending,
@@ -1701,6 +1726,12 @@ hat node's children, which is exactly
             evidence = ('not_analyzed' if not analyzed else 'reduced_source_missing' if reduced and no_source
                         else 'reduced' if reduced else 'source_missing' if no_source else 'complete')
             record = {'identity': identity, 'function': function, 'address': address, 'execution': execution, 'evidence': evidence}
+            if analyzed:
+                scores = getattr(self, '_verdict_scores', {}).get(f"{function}_{address}")
+                if scores:
+                    record['confidence_scores'] = list(scores)
+                if self._ADEQUACY_GAP in self.evidence_gaps.get(identity, []):
+                    record['reason'] = self._ADEQUACY_GAP
             if reduced:
                 record['reductions'] = [{k: r[k] for k in ('step', 'section', 'tier', 'original_bytes', 'kept_bytes', 'action')}
                                         for r in log[identity][:12]]
@@ -1832,6 +1863,7 @@ hat node's children, which is exactly
         self.review_stop = None
         self._untouched = set()
         self._provider_streak = 0
+        self._verdict_scores = {}
         self._terminal_gaps = set()
         self._retry_at = {}
         self.local_failures = set()
@@ -2564,6 +2596,8 @@ time.time(),
             self._restore_candidate_attempt_state(baseline)
             self.last_assessment = self.empty_verdict = None
             self._retrieved_sources = set()
+            self._cited_sources = set()
+            self._adequacy_unconfirmed = False
             before = tokens_spent()
             try:
                 _agent_module.begin_transcript()
