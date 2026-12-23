@@ -14,28 +14,28 @@ OBJECT = "Your reply must begin with the JSON object and nothing else before it.
 ARRAY = OBJECT.replace("object", "array")
 
 
-def test_one_role_at_256_after_thinking_only(setup):
-    replies = iter([completion("Reasoning without an answer", "length", 256),
-                    completion('{"a1":["lending"]} Explanation cut off...', "length", 256)])
+def test_one_role_at_4096_after_thinking_only(setup):
+    replies = iter([completion("Reasoning without an answer", "length", 4096),
+                    completion('{"a1":["lending"]} Explanation cut off...', "length", 4096)])
     setup.primary = lambda: next(replies)
     result = setup.c.run("offline", "eth")
     assert result["inspected_address"][addr(1)]["role"] == ["lending"]
-    assert setup.limits == [256, 256]
+    assert setup.limits == [4096, 4096]
     rows = setup.record()["stage_attempts"]["classify"]
     assert [(r["model"], r["outcome"], r["reason"]) for r in rows] == [
         (PRIMARY, "failed", "verbosity"), (PRIMARY, "ok", None)]
     for request, row in zip(setup.requests, rows):
         prompt = request["messages"][-1]["content"]
         assert prompt.startswith(OBJECT)
-        assert row["prompt_chars"] == len(prompt) and row["completion_tokens"] == 256
+        assert row["prompt_chars"] == len(prompt) and row["completion_tokens"] == 4096
 
 
 def test_victims_array_first_after_same_cap_retry(victims):
-    replies = iter([completion("Thinking", "length", 1536, 2153),
-                    completion("[] Explanation cut", "length", 1536, 2153)])
+    replies = iter([completion("Thinking", "length", 4096, 2153),
+                    completion("[] Explanation cut", "length", 4096, 2153)])
     victims.primary = lambda: next(replies)
     victims.c.run("offline", "eth")
-    assert victims.limits == [1536, 1536]
+    assert victims.limits == [4096, 4096]
     assert all(r["messages"][-1]["content"].startswith(ARRAY) for r in victims.requests)
     assert [(r["model"], r["outcome"]) for r in victims.record()["stage_attempts"]["classify"]] == [
         (PRIMARY, "output_limit"), (PRIMARY, "ok")]
@@ -44,7 +44,7 @@ def test_victims_array_first_after_same_cap_retry(victims):
 @pytest.mark.parametrize("finish", ["length", "stop"])
 def test_task_first_at_cap(monkeypatch, finish):
     a = make_analyzer(monkeypatch, "")
-    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":"review"} Why...', finish, 256))
+    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":"review"} Why...', finish, 4096))
     a._select_task()
     assert a.current_task["task_description"] == "review"
     assert len(sent) == 1 and sent[0]["messages"][-1]["content"].startswith(OBJECT)
@@ -54,23 +54,23 @@ def test_rank_first_still_checks_coverage(monkeypatch):
     a = ranking(monkeypatch, True)
     keys = list(a.potentially_vulnerable_functions)[:2]
     a.potentially_vulnerable_functions = dict.fromkeys(keys, ["evidence"])
-    a.agent, sent = transport(monkeypatch, completion(json.dumps(keys[:1]), "length", 256),
-                              completion(json.dumps(keys) + " Explanation cut", "length", 256))
+    a.agent, sent = transport(monkeypatch, completion(json.dumps(keys[:1]), "length", 4096),
+                              completion(json.dumps(keys) + " Explanation cut", "length", 4096))
     a._rank_potentially_vulnerable_functions()
     assert a.ranked_result == keys
-    assert [r["max_tokens"] for r in sent] == [256, 256]
+    assert [r["max_tokens"] for r in sent] == [4096, 4096]
     assert all(r["messages"][-1]["content"].startswith(ARRAY) for r in sent)
 
 
 def test_verdict_and_tree_first(monkeypatch):
     a, prompt = verdict_prompt({"function": "foo", "address": addr(1)})
     assert prompt.startswith(OBJECT)
-    a.organization_agent, sent = transport(monkeypatch, completion('{"__assessment":{"why":"safe"}} more', "length", 256))
+    a.organization_agent, sent = transport(monkeypatch, completion('{"__assessment":{"why":"safe"}} more', "length", 4096))
     a._update_potentially_vulnerable_function()
     assert a.last_assessment == {"why": "safe"}
     a.task_tree = "previous"
     a.task_prompts = SimpleNamespace(update_task_tree="Update {task_tree}")
-    a.reasoning_agent, sent = transport(monkeypatch, completion('{"task_tree":"next"} more', "length", 256))
+    a.reasoning_agent, sent = transport(monkeypatch, completion('{"task_tree":"next"} more', "length", 4096))
     a._update_task_tree()
     assert a.task_tree == "next" and sent[0]["messages"][-1]["content"].startswith(OBJECT)
 
@@ -84,23 +84,23 @@ def test_adequacy_answer_precedes_explanation():
 def test_tree_and_adequacy_instructions_through_loop(monkeypatch):
     from tests.test_provider_resilience import _loop_analyzer, Clock
     a = _loop_analyzer(Clock())
-    a.reasoning_agent, trees = transport(monkeypatch, completion("thinking", "length", 256),
-                                           completion('{"task_tree":"1. Review"} more', "length", 256))
-    a.organization_agent, checks = transport(monkeypatch, completion("Yes. The trace covers every transfer.", "length", 256))
+    a.reasoning_agent, trees = transport(monkeypatch, completion("thinking", "length", 4096),
+                                           completion('{"task_tree":"1. Review"} more', "length", 4096))
+    a.organization_agent, checks = transport(monkeypatch, completion("Yes. The trace covers every transfer.", "length", 4096))
     a._function_analysis_init()
     assert len(trees) == 2 and a.task_tree == "1. Review"
-    assert all(t["messages"][-1]["content"].startswith(OBJECT) and t["max_tokens"] == 256 for t in trees)
+    assert all(t["messages"][-1]["content"].startswith(OBJECT) and t["max_tokens"] == 4096 for t in trees)
     assert len(checks) == 1
     assert checks[0]["messages"][-1]["content"].startswith("Start at the first character with Yes or No.")
 
 
 def test_terse_task_reask_keeps_first_sentence(monkeypatch):
     a = make_analyzer(monkeypatch, "")
-    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":', "length", 256),
+    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":', "length", 4096),
                                         completion('{"task_description":"review"}'))
     a._select_task()
     assert len(sent) == 2
-    assert all(r["messages"][-1]["content"].startswith(OBJECT) and r["max_tokens"] == 256 for r in sent)
+    assert all(r["messages"][-1]["content"].startswith(OBJECT) and r["max_tokens"] == 4096 for r in sent)
 
 
 def test_nemotron_registry_one_address_first_call_at_cap(setup, monkeypatch):
@@ -113,14 +113,14 @@ def test_nemotron_registry_one_address_first_call_at_cap(setup, monkeypatch):
     setup.c.agent.resolved = model
     setup.c.agent.model = model.model_id
     setup.c.agent.budget = model.budget
-    setup.primary = lambda: completion('{"a1":["lending"]} The address...', "length", 256)
+    setup.primary = lambda: completion('{"a1":["lending"]} The address...', "length", 4096)
     result = setup.c.run("offline", "eth")
     request, = setup.requests
-    assert request["model"] == model.model_id and request["max_tokens"] == 256
+    assert request["model"] == model.model_id and request["max_tokens"] == 4096
     assert request["messages"][-1]["content"].startswith(OBJECT)
     assert result["inspected_address"][addr(1)]["role"] == ["lending"]
     row, = setup.record()["stage_attempts"]["classify"]
-    assert (row["model"], row["outcome"], row["completion_tokens"], row["output_cap"]) == (lane, "ok", 256, 256)
+    assert (row["model"], row["outcome"], row["completion_tokens"], row["output_cap"]) == (lane, "ok", 4096, 4096)
 
 
 @pytest.mark.parametrize("reply, expected", [
@@ -151,7 +151,7 @@ def test_adequacy_explanation_does_not_force_another_iteration(monkeypatch, fini
     clock = Clock()
     a = _loop_analyzer(clock)
     text = "Yes. The trace does not omit the callback. " + "No other calls were made. " * 8
-    a.organization_agent, sent = transport(monkeypatch, completion(text, finish, 256 if finish == "length" else 64))
+    a.organization_agent, sent = transport(monkeypatch, completion(text, finish, 4096 if finish == "length" else 64))
     a._function_analysis_init()
     assert len(sent) == 1 and clock.now == 1300
 

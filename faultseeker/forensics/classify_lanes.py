@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from faultseeker.forensics.contracts import ForensicsModelError
 from faultseeker.providers import load_registry, ProviderConfigError
-from faultseeker.utils.agent import (InputLimitExceeded, ProviderFailure, deadline,
+from faultseeker.utils.agent import (STRUCTURED_FLOOR, InputLimitExceeded, ProviderFailure, deadline,
                                      logical_call, pace, provider_stage, remaining_seconds, stage_attempt, _attempt_seconds)
 from faultseeker.utils.utils import build_agent
 
@@ -54,12 +54,13 @@ def _model_limit(client):
     params = getattr(getattr(client, "resolved", None), "extra_params", {})
     limit = budget.output_reserve_tokens if budget else float("inf")
     configured = params.get("max_completion_tokens", params.get("max_tokens", limit))
-    return min(limit, configured)
+    return max(STRUCTURED_FLOOR, min(limit, configured))
 
 
 @logical_call()
 def classify_call(original, operation, prompt, output_cap, invoke, *, batch_size=1, retry_prompt=None):
     """Retry only the unfinished operation. Keep responsive lanes available for later batches."""
+    output_cap = max(STRUCTURED_FLOOR, output_cap)
     state = _lanes.get()
     standalone = state is None
     if standalone:
@@ -114,12 +115,12 @@ def classify_call(original, operation, prompt, output_cap, invoke, *, batch_size
                     metrics.setdefault("reason", "invalid_response")
                     raise
                 except ProviderFailure as exc:
-                    if exc.kind in ("output_limit", "truncated", "verbosity", "null_content",
+                    if exc.kind in ("output_limit", "truncated", "reasoning_exhausted", "verbosity", "null_content",
                                     "empty_content", "non_text_content") or exc.content_failure:
                         if remaining_seconds() <= 0:
                             raise ProviderFailure("deadline", "provider request timed out") from None
                         at_limit = metrics["_model_limit"]
-                        retry = not retrying and (not roles or exc.kind in ("verbosity", "truncated"))
+                        retry = not retrying and (not roles or exc.kind in ("verbosity", "truncated", "reasoning_exhausted"))
                     raise  # let stage_attempt record the first failure before retrying
                 return result
         except InputLimitExceeded:
@@ -134,7 +135,7 @@ def classify_call(original, operation, prompt, output_cap, invoke, *, batch_size
             if retry:
                 retrying = True
                 continue  # recompute the time bound without retiring this model
-            if roles and getattr(exc, "kind", None) in ("verbosity", "truncated") and retrying:
+            if roles and getattr(exc, "kind", None) in ("verbosity", "truncated", "reasoning_exhausted") and retrying:
                 unfinished = True
             if standalone:
                 if unfinished and batch_size > 1:
@@ -145,7 +146,7 @@ def classify_call(original, operation, prompt, output_cap, invoke, *, batch_size
             # Content failures exhaust this batch, not the transport. Prefer
             # the next lane, keeping this one available for later batches.
             if roles and (isinstance(exc, ForensicsModelError)
-                          or getattr(exc, "kind", None) in ("verbosity", "truncated", "output_limit")):
+                          or getattr(exc, "kind", None) in ("verbosity", "truncated", "reasoning_exhausted", "output_limit")):
                 state.remaining.remove(model)
                 state.remaining.append(model)
             elif not at_limit:

@@ -36,9 +36,12 @@ def test_reject_roles_outside_vocabulary(setup, monkeypatch, word):
 
 def test_split_only_after_same_cap_reasks_and_failover(setup, monkeypatch):
     four_roles(setup)
-    setup.primary = setup.backup = lambda: verbose() if setup.limits[-1] == 768 else role_reply(44, size=2)
+    setup.primary = setup.backup = lambda: verbose() if len(setup.calls) <= 4 else role_reply(44, size=2)
     assert len(run_stage(setup, monkeypatch).inspected_address) == 4
-    assert setup.limits == [768] * 4 + [384, 384]
+    assert setup.limits == [4096] * 6
+    batches = [json.loads(r["messages"][-1]["content"].split("The addresses are as follows:")[1])
+               for r in setup.requests]
+    assert [len(batch) for batch in batches] == [4, 4, 4, 4, 2, 2]
     rows = setup.record()["stage_attempts"]["classify"]
     assert [r["reason"] for r in rows] == ["verbosity"] * 4 + [None, None]
 
@@ -88,17 +91,17 @@ def test_runaway_outside_classify(monkeypatch):
 @pytest.mark.parametrize("finish", ["stop", "length"])
 def test_task_cap_reasks_once(monkeypatch, finish):
     a = make_analyzer(monkeypatch, "")
-    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":"cut', finish, 256),
+    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":"cut', finish, 4096),
                                           completion('Result: {"task_description":"review"} Done.'))
     a._select_task()
     assert a.current_task["task_description"] == "review"
-    assert [r["max_tokens"] for r in sent] == [256, 256]
+    assert [r["max_tokens"] for r in sent] == [4096, 4096]
     assert "only" in sent[1]["messages"][-1]["content"].lower()
 
 
 def test_repeated_task_truncation_is_bounded(monkeypatch):
     a = make_analyzer(monkeypatch, "")
-    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":', "length", 256))
+    a.generation_agent, sent = transport(monkeypatch, completion('{"task_description":', "length", 4096))
     with pytest.raises(agent.ProviderFailure):
         a._select_task()
     assert len(sent) == 2

@@ -5,7 +5,7 @@ from faultseeker.data_collection.txn_sequencer import TransactionSequencer
 from faultseeker.data_collection.txn_info_collector import TransactionInfoCollector
 from faultseeker.forensics.classify_lanes import ResizeRoles, classification_lanes, classify_call
 from faultseeker.forensics.contracts import ForensicsModelError, is_flagged
-from faultseeker.utils.agent import ModelResponseError, ProviderFailure, item_coverage, provider_stage
+from faultseeker.utils.agent import STRUCTURED_FLOOR, ModelResponseError, ProviderFailure, item_coverage, provider_stage
 from faultseeker.forensics.trace_analyzer import TraceAnalyzer
 from faultseeker.forensics.fund_flow_analyzer import FundFlowAnalyzer
 from faultseeker.prompts.forensics.address_classification_prompts import AddressClassificationPrompts, ROLE_VOCABULARY
@@ -93,7 +93,7 @@ class AddressClassifier:
         terse = OBJECT_FIRST + ("Reply with only the JSON object, no other words. Map every id exactly once to a "
                  "nonempty array using only " + ", ".join(ROLE_VOCABULARY)
                  + ". Include vulnerable for suspect code and unknown if unsure." + evidence)
-        cap = max(256, 192 * len(batch))
+        cap = max(STRUCTURED_FLOOR, 192 * len(batch))
         try:
             return classify_call(self.agent, "address_roles", prompt, cap,
                                  lambda agent, text: self._roles_reply(agent, batch, text),

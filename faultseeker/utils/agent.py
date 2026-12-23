@@ -28,6 +28,20 @@ PROVIDER_ERROR_TEXT = "An error occurred."      # what _send_message returns whe
 # Tokens charged by this process so far. The per-candidate persistence needs to know what one candidate cost, and the
 # provider only tells us per call.
 _TOKENS_SPENT = 0
+# Hidden reasoning and the visible answer share a single completion allowance.
+STRUCTURED_FLOOR = 4096
+_STRUCTURED = ContextVar("structured_reply", default=False)
+
+
+@contextmanager
+def _structured_request():
+    token = _STRUCTURED.set(True)
+    try:
+        yield
+    finally:
+        _STRUCTURED.reset(token)
+
+
 _CLASSIFY_METRICS = ContextVar("classify_metrics", default=None)
 
 
@@ -102,7 +116,8 @@ def _output_allowance(client):
     """Use the actual request ceiling, including for unregistered transports."""
     params = getattr(getattr(client, "resolved", None), "extra_params", {})
     configured = params.get("max_completion_tokens", params.get("max_tokens"))
-    return configured or getattr(client.budget, "output_reserve_tokens", 4096)
+    limit = configured or getattr(client.budget, "output_reserve_tokens", STRUCTURED_FLOOR)
+    return max(STRUCTURED_FLOOR, limit) if _STRUCTURED.get() else limit
 
 
 class _CallBudget:
@@ -120,11 +135,11 @@ class _CallBudget:
         # chars/token ratio. Keep the reservation if the provider omits usage.
         messages = client._truncate_history(client.memory) if client.budget else client.memory
         prompt = sum(len(m["content"].encode("utf-8")) + 16 for m in messages)
-        output = (_output_allowance(client) if _SPENDING.get() else
+        output = (_output_allowance(client) if _SPENDING.get() or _STRUCTURED.get() else
                   getattr(client.budget, "output_reserve_tokens", 32768))
         metrics = _CLASSIFY_METRICS.get()
         if metrics is not None:
-            output = min(output, metrics["output_cap"])
+            output = metrics["output_cap"]
         cost = prompt + output
         if self.attempts >= self.max_attempts or self.tokens + self.reserved + cost > self.max_tokens:
             raise ProviderFailure("call_budget", "Logical provider call exhausted its attempt or token allowance")
@@ -178,6 +193,7 @@ class _ChatReply(NamedTuple):
     text: object
     finish: object
     cap: object
+    reasoning_chars: int = 0
 
 
 def _report_usage(completion, label=""):
@@ -251,7 +267,7 @@ class ProviderFailure(ModelResponseError):
     """The provider call failed, or answered without usable text (null, empty or non-text content). This is a provider
     failure, never a model answer: it can not be read as "yes", "not adequate" or any other reply.
 
-    kind: call_failed | null_content | empty_content | non_text_content | deadline | output_limit | truncated | runaway_output. The message never quotes the provider's reply."""
+    kind: call_failed | null_content | empty_content | non_text_content | deadline | output_limit | truncated | reasoning_exhausted | runaway_output. The message never quotes the provider's reply."""
 
     def __init__(self, kind: str, message: str, *, status=None, retry_after=None, content_failure=False):
         super().__init__(message)
@@ -259,6 +275,12 @@ class ProviderFailure(ModelResponseError):
         self.status = status
         self.retry_after = retry_after
         self.content_failure = content_failure
+
+
+class ReasoningExhausted(ProviderFailure):
+    def __init__(self, chars):
+        super().__init__("reasoning_exhausted", "Completion ended during reasoning before any answer")
+        self.reasoning_chars = chars
 
 
 class InputLimitExceeded(ProviderFailure):
@@ -391,6 +413,9 @@ def stage_attempt(stage, model, operation, **metrics):
             elif exc.kind == "output_limit":
                 reason = "truncated"
             metrics["reason"] = reason
+        if isinstance(exc, ReasoningExhausted):
+            outcome = exc.kind
+            metrics.update(reason=exc.kind, reasoning_chars=exc.reasoning_chars)
         raise
     finally:
         if stage == "classify":
@@ -399,6 +424,7 @@ def stage_attempt(stage, model, operation, **metrics):
             metrics.pop("_role_map", None)
             metrics.pop("_victims", None)
             metrics.pop("_cutoff", None)
+            metrics.pop("_visible_tokens", None)
             _CLASSIFY_METRICS.reset(token)
         if os.getenv("FAULTSEEKER_ISOLATED_RUN") == "1":
             from faultseeker.server.worker import emit
@@ -479,8 +505,8 @@ def _answer_at_cutoff(reply, message):
     if message.startswith(ADEQUACY_FIRST):
         word = re.match(r"(?i)^(yes|no)\b", text)
         if word:
-            # Keep the visible qualification for the adequacy validator.
-            return text[:96]
+            # The adequacy validator bounds the leading clause, including qualifiers.
+            return text
     if not message.startswith((OBJECT_FIRST, ARRAY_FIRST, ADEQUACY_FIRST)):
         return None
     # Role parsing has its own duplicate-ID check and legacy fenced-map recovery.
@@ -496,16 +522,26 @@ def _answer_at_cutoff(reply, message):
 
 
 def _check_output(reply, prompt_chars):
-    if _CLASSIFY_METRICS.get() is not None:
-        return _check_classify_output(reply.text, reply.finish)
     usage = getattr(reply.response, "usage", None)
     prompt = getattr(usage, "prompt_tokens", None)
     completion = getattr(usage, "completion_tokens", None)
+    # Charge the entire completion. For the verbosity check alone use visible
+    # tokens, or the existing text-size guard when the split is unmetered.
+    hidden = getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None)
+    visible = completion
+    if isinstance(hidden, int) and hidden > 0 and isinstance(completion, int) and hidden <= completion:
+        visible = completion - hidden
+    elif reply.reasoning_chars:
+        visible = None
+    metrics = _CLASSIFY_METRICS.get()
+    if metrics is not None:
+        metrics["_visible_tokens"] = visible
+        return _check_classify_output(reply.text, reply.finish)
     if _truncated(reply.finish):
         raise ProviderFailure("truncated", "Provider stopped before finishing the reply")
     if reply.cap is not None and completion is not None and completion >= reply.cap:
         raise ProviderFailure("output_limit", "Provider reached the request output cap")
-    if _runaway(reply.text, prompt, completion, prompt_chars):
+    if _runaway(reply.text, prompt, visible, prompt_chars):
         raise ProviderFailure("runaway_output", "Disproportionate provider reply")
 
 
@@ -518,7 +554,7 @@ def _check_classify_output(content, finish_reason):
     prompt, completion = metrics["prompt_tokens"], metrics["completion_tokens"]
     truncated = _truncated(finish_reason)
     over_cap = completion is not None and completion >= cap
-    disproportionate = _runaway(content, prompt, completion, metrics["prompt_chars"])
+    disproportionate = _runaway(content, prompt, metrics.get("_visible_tokens", completion), metrics["prompt_chars"])
     # A cap or length stop can land in prose following a complete map.
     # Defer the decision to the role parser, preserving the over-cap guard.
     if metrics.get("_role_map") and (completion == cap or (truncated and not over_cap)):
@@ -667,12 +703,14 @@ class AbstractAgent(abc.ABC):
         """Exactly the messages a request with `user_message` would send (system + retained history + the new message)."""
         return self._truncate_history(self.memory + [{"role": "user", "content": user_message}])
 
-    def input_room_bytes(self) -> int:
+    def input_room_bytes(self, *, structured=False) -> int:
         """UTF-8 bytes still available for the NEXT user message, given the budget and what else is sent with it."""
         if self.budget is None:
             return 1 << 62
         sent = self._messages_for_request("")[:-1]
         tokens = self.budget.input_limit_tokens - self.budget.message_tokens(sent) - self.budget.per_message_tokens
+        if structured:
+            tokens -= max(0, STRUCTURED_FLOOR - self.budget.output_reserve_tokens)
         return self.budget.bytes_for_tokens(tokens)
 
     def _enforce_budget(self, user_message: str) -> None:
@@ -682,11 +720,14 @@ class AbstractAgent(abc.ABC):
             return
         messages = self._messages_for_request(user_message)
         needed = self.budget.message_tokens(messages)
-        limit = self.budget.input_limit_tokens
+        reserve = self.budget.output_reserve_tokens
+        if _STRUCTURED.get():
+            reserve = max(reserve, STRUCTURED_FLOOR)
+        limit = self.budget.context_tokens - reserve - self.budget.margin_tokens
         if needed > limit:
             raise InputLimitExceeded(
                 f"the request needs about {needed:,} estimated tokens across {len(messages)} messages, over this model's input budget of "
-                f"{limit:,} ({self.budget.context_tokens:,} context - {self.budget.output_reserve_tokens:,} reserved output - "
+                f"{limit:,} ({self.budget.context_tokens:,} context - {reserve:,} reserved output - "
                 f"{self.budget.margin_tokens:,} margin); it was not sent",
                 detail={"needed_tokens": needed, "input_limit_tokens": limit, "budget": self.budget.describe()})
 
@@ -696,7 +737,9 @@ class AbstractAgent(abc.ABC):
         if self.budget is None:
             return "".join(p.text for p in parts), []
         try:
-            fitted = fit_parts(parts, self.input_room_bytes())
+            parts = list(parts)
+            structured = any(p.text.startswith((OBJECT_FIRST, ARRAY_FIRST, ADEQUACY_FIRST)) for p in parts)
+            fitted = fit_parts(parts, self.input_room_bytes(structured=structured))
         except BudgetExceeded as exc:
             d = exc.detail
             raise InputLimitExceeded(
@@ -779,6 +822,9 @@ class AbstractAgent(abc.ABC):
                     content = bounded_call(call, seconds)
                 if isinstance(content, _ChatReply):
                     _report_usage(content.response, getattr(self, "_usage_label", "") or "")
+                    if (content.finish == "length" and content.reasoning_chars
+                            and (content.text is None or isinstance(content.text, str) and not content.text.strip())):
+                        raise ReasoningExhausted(content.reasoning_chars)
                     prefix = _answer_at_cutoff(content, user_message)
                     if prefix is None:
                         _check_output(content, len(user_message))
@@ -861,8 +907,11 @@ class AbstractAgent(abc.ABC):
     def query_text(self, user_message: str, temperature = 0) -> str:
         """STRICT text contract: non-empty text, or ProviderFailure. Use it wherever the reply is read as text (it is
         searched, concatenated or stored); legacy query(format='str') can hand back the error sentinel instead."""
+        if user_message.startswith((OBJECT_FIRST, ARRAY_FIRST, ADEQUACY_FIRST)):
+            with _structured_request():
+                return self._send_message_strict(user_message, temperature)
         return self._send_message_strict(user_message, temperature)
-    
+
     @staticmethod
     def _literal(text: str):
         """json, then a Python literal. Never executes anything; raises ValueError when `text` is neither."""
@@ -981,6 +1030,7 @@ class AbstractAgent(abc.ABC):
             self._usage_label = previous_label
 
     @logical_call()
+    @_structured_request()
     def query_json(self, user_message: str, temperature=0, expect=(dict, list)):
         """STRICT JSON contract: returns a parsed value whose type is in `expect`, or raises ModelResponseError.
 
@@ -1035,6 +1085,7 @@ class AbstractAgent(abc.ABC):
         ) from None
 
     @logical_call()
+    @_structured_request()
     def query_json_once(self, user_message: str, temperature=0, expect=(dict, list)):
         """Perform exactly one provider request and strictly parse its structured reply.
 
@@ -1054,9 +1105,10 @@ class AbstractAgent(abc.ABC):
         """Legacy, lenient: with format='json' the reply may come back as raw text or a list of lines when it cannot be
         parsed. Use query_json() wherever the result is consumed as a structure; keep this only for callers that
         check the type themselves."""
-        result = self._send_message(user_message, temperature)
         if format == 'str':
-            return result
+            return self._send_message(user_message, temperature)
+        with _structured_request():
+            result = self._send_message(user_message, temperature)
         try:
             return self._process_response(result, format)
         except Exception:
@@ -1088,14 +1140,16 @@ class OllmaAgent(AbstractAgent):
             metrics = _CLASSIFY_METRICS.get()
             if metrics is not None:
                 options["num_predict"] = metrics["output_cap"]
-            elif _SPENDING.get():
+            elif _SPENDING.get() or _STRUCTURED.get():
                 options["num_predict"] = _output_allowance(self)
             extra = {"format": "json"} if metrics and metrics.get("_role_map") else {}
             response = send(model=self.model, messages=messages, options=options, **extra)
-            content = response['message']['content']
+            content = response['message'].get('content')
+            thinking = response['message'].get('thinking') or ""
             usage = SimpleNamespace(prompt_tokens=response.get("prompt_eval_count"),
                                     completion_tokens=response.get("eval_count"))
-            return _ChatReply(SimpleNamespace(usage=usage), content, response.get("done_reason"), options.get("num_predict"))
+            return _ChatReply(SimpleNamespace(usage=usage), content, response.get("done_reason"),
+                              options.get("num_predict"), len(thinking) if isinstance(thinking, str) and thinking.strip() else 0)
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message: str, temperature = 0.3) -> str:
@@ -1137,6 +1191,8 @@ class GPTAgent(AbstractAgent):
 
     def _request_params(self, temperature):
         params = dict(self.resolved.extra_params)
+        if _STRUCTURED.get() and "reasoning_effort" in params:
+            params["reasoning_effort"] = "low"
         for key, value in (getattr(self, '_param_overrides', {}) or {}).items():
             if key in params:                      # never send a parameter the model does not declare
                 params[key] = value
@@ -1146,8 +1202,12 @@ class GPTAgent(AbstractAgent):
                     and self.resolved.provider.id in ("nvidia", "google", "openai", "deepseek")):
                 params.setdefault("response_format", {"type": "json_object"})
             key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
-            metrics["output_cap"] = min(metrics["output_cap"], params.get(key, metrics["output_cap"]))
             params[key] = metrics["output_cap"]
+            if key == "max_completion_tokens":
+                params.pop("max_tokens", None)
+        elif _STRUCTURED.get():
+            key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
+            params[key] = max(STRUCTURED_FLOOR, params.get(key, _output_allowance(self)))
             if key == "max_completion_tokens":
                 params.pop("max_tokens", None)
         elif _SPENDING.get() and not ("max_completion_tokens" in params or "max_tokens" in params):
@@ -1179,11 +1239,14 @@ class GPTAgent(AbstractAgent):
             )
             choices = getattr(completion, 'choices', None)
             choice = choices[0] if choices else None
-            content = choice.message.content if choice else None
+            message = choice.message if choice else None
+            content = getattr(message, "content", None)
+            reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
             cap = params.get("max_completion_tokens", params.get("max_tokens"))
             if cap is None and self.budget and self.budget.sources.get("output_reserve_tokens") == "registry limits.max_output_tokens":
                 cap = self.budget.output_reserve_tokens
-            return _ChatReply(completion, content, getattr(choice, "finish_reason", None), cap)
+            return _ChatReply(completion, content, getattr(choice, "finish_reason", None), cap,
+                              len(reasoning) if isinstance(reasoning, str) and reasoning.strip() else 0)
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message, temperature=0):

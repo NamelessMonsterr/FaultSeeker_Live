@@ -478,7 +478,7 @@ class RunManager:
                 stage = payload.get("stage")
                 latency = payload.get("latency_ms")
                 if (stage in ("classify", "analyze", "rank") and
-                        payload.get("outcome") in ("ok", "failed", "timeout", "output_limit") and
+                        payload.get("outcome") in ("ok", "failed", "timeout", "output_limit", "reasoning_exhausted") and
                         isinstance(latency, (int, float)) and 0 <= latency < float("inf") and
                         all(isinstance(payload.get(k), str) for k in ("model", "operation"))):
                     run.stage_attempts.setdefault(stage, []).append({
@@ -486,6 +486,11 @@ class RunManager:
                         "outcome": payload["outcome"], "latency_ms": latency,
                     })
                     attempt = run.stage_attempts[stage][-1]
+                    if attempt["outcome"] == "reasoning_exhausted":
+                        attempt["reason"] = "reasoning_exhausted"
+                        chars = payload.get("reasoning_chars")
+                        if type(chars) is int and chars > 0:
+                            attempt["reasoning_chars"] = chars
                     if stage == "analyze":
                         for key in ("attempt", "timeout_seconds", "request_timeout_seconds"):
                             value = payload.get(key)

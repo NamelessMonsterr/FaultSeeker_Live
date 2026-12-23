@@ -1,10 +1,4 @@
-"""Ranking gets its own reasoning effort, and a ranking that names nothing analysed is retried once.
-
-Low effort on a reasoning model answered a real ranking call with a selector that matched no
-analysed function; the report then showed candidates unranked. Ranking is one small call, so it can
-afford a higher effort than the per-candidate analysis, and an unusable reply is retried once before
-falling back to unranked rather than inventing an order.
-"""
+"""Ranking uses low reasoning effort by default with independent deployment overrides."""
 import os
 from types import SimpleNamespace
 
@@ -21,8 +15,8 @@ def _agent(extra_params):
 
 
 def test_ranking_effort_is_a_step_setting_not_the_run_setting():
-    assert RANKING_REASONING_EFFORT == os.environ.get("FAULTSEEKER_RANKING_REASONING_EFFORT", "high")
-    assert RANKING_RETRY_REASONING_EFFORT == os.environ.get("FAULTSEEKER_RANKING_RETRY_REASONING_EFFORT", "max")
+    assert RANKING_REASONING_EFFORT == os.environ.get("FAULTSEEKER_RANKING_REASONING_EFFORT", "low")
+    assert RANKING_RETRY_REASONING_EFFORT == os.environ.get("FAULTSEEKER_RANKING_RETRY_REASONING_EFFORT", "low")
 
 
 def test_override_applies_inside_the_block_and_is_undone_after():

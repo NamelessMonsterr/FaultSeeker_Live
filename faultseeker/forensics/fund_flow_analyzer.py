@@ -5,7 +5,7 @@ from time import time
 from faultseeker.prompts.answer_first import ARRAY_FIRST
 from faultseeker.forensics.classify_lanes import classify_call
 from faultseeker.forensics.contracts import ForensicsModelError, parse_victims
-from faultseeker.utils.agent import ModelResponseError, ProviderFailure
+from faultseeker.utils.agent import STRUCTURED_FLOOR, ModelResponseError, ProviderFailure
 from faultseeker.prompts.forensics.fund_flow_prompts import FundFlowPrompts
 from faultseeker.utils.utils import build_agent
 
@@ -91,7 +91,7 @@ class FundFlowAnalyzer:
         # Reserve reasoning room plus up to 48 tokens per full address and its JSON delimiters.
         terse = ARRAY_FIRST + ("Return ONLY a JSON array of victim addresses from the balance changes below. "
                  "Use [] for none. No prose.\n" + json.dumps(self.balance_change, separators=(',', ':')))
-        cap = min(4096, max(1536, 1024 + 48 * len(self.balance_change)))
+        cap = max(STRUCTURED_FLOOR, 1024 + 48 * len(self.balance_change))
         self.potential_victim = classify_call(self.agent, "victims", prompt, cap, identify, retry_prompt=terse)
 
     def _identify_attackers(self):

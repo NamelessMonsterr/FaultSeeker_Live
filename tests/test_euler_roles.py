@@ -45,17 +45,17 @@ def test_short_invalid_reply_never_scores_ok(setup, monkeypatch, bad):
     assert all(result.inspected_address[addr(i)]["role"] == ["lending"] for i in range(1, 5))
 
 
-def verbose(tokens=768, prompt=494, *, complete=False):
+def verbose(tokens=4096, prompt=494, *, complete=False):
     result = role_reply(tokens, prompt=prompt)
     choice = result.choices[0]
     body = choice.message.content if complete else '{"a1":["lending"],"a2":['
     choice.message.content = '  Reasoning {not JSON}\n```json\n' + body + '\n```\nOther words.'
-    if tokens == 768:
+    if tokens == 4096:
         choice.finish_reason = "length"
     return result
 
 
-@pytest.mark.parametrize("tokens", [58, 768])
+@pytest.mark.parametrize("tokens", [58, 4096])
 def test_extract_complete_object_before_rejecting_cap(setup, monkeypatch, tokens):
     four_roles(setup)
     setup.primary = lambda: verbose(tokens, complete=True)
@@ -63,7 +63,7 @@ def test_extract_complete_object_before_rejecting_cap(setup, monkeypatch, tokens
     assert len(result.inspected_address) == 4
     row, = setup.record()["stage_attempts"]["classify"]
     assert (row["model"], row["outcome"], row["completion_tokens"]) == (PRIMARY, "ok", tokens)
-    assert setup.limits == [768]
+    assert setup.limits == [4096]
     assert setup.requests[0]["response_format"] == {"type": "json_object"}
 
 
@@ -74,7 +74,7 @@ def test_truncated_reasks_same_ids_same_cap_with_strict_instruction(setup, monke
     assert len(result.inspected_address) == 4
     rows = setup.record()["stage_attempts"]["classify"]
     assert [(r["model"], r["reason"]) for r in rows] == [(PRIMARY, "verbosity"), (PRIMARY, None)]
-    assert setup.limits == [768, 768]
+    assert setup.limits == [4096, 4096]
     first, retry = [req["messages"][-1]["content"] for req in setup.requests]
     assert len(retry) < len(first)
     assert "only the JSON object, no other words" in retry
@@ -100,7 +100,7 @@ def test_503_after_verbose_batch_can_still_use_responsive_primary(setup, monkeyp
     assert [(r["model"], r["reason"]) for r in rows] == [
         (PRIMARY, "verbosity"), (PRIMARY, "verbosity"), (BACKUP, None),
         (BACKUP, "http_503"), (PRIMARY, None)]
-    assert setup.limits == [768] * 5
+    assert setup.limits == [4096] * 5
     assert all(req["response_format"] == {"type": "json_object"} for req in setup.requests)
 
 
@@ -116,7 +116,7 @@ def test_503_immediately_moves_whole_batch_to_backup(setup, monkeypatch):
     assert len(result.inspected_address) == 4
     rows = setup.record()["stage_attempts"]["classify"]
     assert [(r["model"], r["reason"]) for r in rows] == [(PRIMARY, "http_503"), (BACKUP, None)]
-    assert setup.limits == [768, 768]
+    assert setup.limits == [4096, 4096]
     assert setup.requests[0]["messages"] == setup.requests[1]["messages"]
 
 
@@ -133,13 +133,13 @@ def test_explicit_format_rejection_retries_as_text_once(setup, monkeypatch):
     assert len(result.inspected_address) == 4
     rows = setup.record()["stage_attempts"]["classify"]
     assert [(r["model"], r["reason"]) for r in rows] == [(PRIMARY, "http_400"), (PRIMARY, None)]
-    assert setup.limits == [768, 768]
+    assert setup.limits == [4096, 4096]
     assert setup.requests[0]["messages"] == setup.requests[1]["messages"]
 
 
 def test_first_complete_object_controls_shape_even_at_cap(setup, monkeypatch):
     four_roles(setup)
-    partial = role_reply(768)
+    partial = role_reply(4096)
     partial.choices[0].message.content = 'Prose {"a1":["lending"]} then ' + partial.choices[0].message.content
     setup.primary = lambda: partial
     setup.backup = lambda: role_reply(58)
@@ -147,4 +147,4 @@ def test_first_complete_object_controls_shape_even_at_cap(setup, monkeypatch):
     assert len(result.inspected_address) == 4
     rows = setup.record()["stage_attempts"]["classify"]
     assert [(r["model"], r["reason"]) for r in rows] == [(PRIMARY, "invalid_response"), (BACKUP, None)]
-    assert setup.limits == [768, 768]
+    assert setup.limits == [4096, 4096]

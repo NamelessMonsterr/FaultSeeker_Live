@@ -62,12 +62,9 @@ _CANDIDATE_ATTEMPT_STATE_FIELDS = (
 )
 
 
-# Ranking is one small call per chain and its reply decides the report's order, so it gets its own
-# effort instead of inheriting the cheaper per-candidate setting. Low effort on a reasoning model can
-# answer with a nearby selector that matches no analysed function; one retry at the higher effort
-# usually fixes it, and the report falls back to unranked rather than inventing an order.
-RANKING_REASONING_EFFORT = os.environ.get("FAULTSEEKER_RANKING_REASONING_EFFORT", "high").strip() or "high"
-RANKING_RETRY_REASONING_EFFORT = os.environ.get("FAULTSEEKER_RANKING_RETRY_REASONING_EFFORT", "max").strip() or "max"
+# Keep both structured ranking requests low effort unless explicitly configured.
+RANKING_REASONING_EFFORT = os.environ.get("FAULTSEEKER_RANKING_REASONING_EFFORT", "low").strip() or "low"
+RANKING_RETRY_REASONING_EFFORT = os.environ.get("FAULTSEEKER_RANKING_RETRY_REASONING_EFFORT", "low").strip() or "low"
 
 
 class _SegmentExpired(BaseException):

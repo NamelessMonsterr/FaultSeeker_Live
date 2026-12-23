@@ -118,11 +118,11 @@ def test_run_limit_includes_prior_stage_and_stops_before_transport(monkeypatch):
 
 def test_stage_two_structured_call_reasks_at_same_cap(monkeypatch):
     from tests.test_reply_contracts import transport, completion
-    client, sent = transport(monkeypatch, completion('{"cut":', "length", 256),
+    client, sent = transport(monkeypatch, completion('{"cut":', "length", 4096),
                              completion('Result {"ok":1}'))
     with agent.provider_stage("analyze"):
         assert client.query_json("question", expect=dict) == {"ok": 1}
-    assert [r["max_tokens"] for r in sent] == [256, 256]
+    assert [r["max_tokens"] for r in sent] == [4096, 4096]
     assert "only" in sent[1]["messages"][-1]["content"].lower()
 
 

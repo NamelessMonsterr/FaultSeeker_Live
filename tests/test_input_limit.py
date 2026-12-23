@@ -375,7 +375,7 @@ def verdict_agent(monkeypatch, budget_ctx, reserve):
 
 
 def test_oversized_verdict_evidence_keeps_required_text_discloses_reductions_and_is_never_clean(monkeypatch):
-    agent = verdict_agent(monkeypatch, 9000, 600)
+    agent = verdict_agent(monkeypatch, 9000 - 600 + 4096, 4096)  # preserve the original input allowance
     a = analyzer(agent, understanding="U-HEAD " + "u" * 9000 + " U-TAIL", processing="P-HEAD " + "p" * 9000 + " " + TAIL)
     a._update_potentially_vulnerable_function()
     prompt = sent(agent)
@@ -534,7 +534,7 @@ def test_the_report_sanitizes_per_function_records():
 
 
 def test_an_input_budget_refusal_at_the_adequacy_check_is_named_as_such_not_as_a_provider_failure(monkeypatch):
-    agent = verdict_agent(monkeypatch, 2048, 256)
+    agent = verdict_agent(monkeypatch, 2048 - 256 + 4096, 4096)  # preserve the original input allowance
     agent._client.script = ['{"task_tree":"1. Check evidence"}']
     a = object.__new__(FunctionAnalyzer)
     a.function_prompts = SimpleNamespace(function_analysis_init_prompt="init", check_analysis_adequacy="A" * 6000)    # required text over the budget
