@@ -338,6 +338,7 @@ async def create_run(request: Request):
         return _error(503, "environment_not_ready", "The analysis environment is not ready.", issues=report["issues"])
     if resume_from:
         expected = summary.get("analyzed", 0) + summary.get("failed_count", 0)
+        expected = max(expected + len(summary.get("limit_stops") or {}), summary.get("checkpoint_identities", 0))
         try:
             ready = await offload(lambda: manager.prepare_resume(resume_from, txn_hash, chain, expected), 25)
         except OSError:
@@ -355,13 +356,15 @@ async def create_run(request: Request):
 
 @app.get("/api/runs")
 async def list_runs():
-    return {"runs": manager.history()}
+    return {"runs": manager.history(), "recovering": manager.recovering}
 
 
 @app.get("/api/runs/{run_id}")
 async def get_run(run_id: str, e: int = 0, l: int = 0):
     run = manager.get(run_id)
     if not run:
+        if manager.recovering:
+            return _error(503, "history_loading", "Checking saved run history.")
         return _error(404, "not_found", "This run does not exist or has been removed.")
     return manager.view(run, e, l)
 
@@ -370,6 +373,8 @@ async def get_run(run_id: str, e: int = 0, l: int = 0):
 async def cancel_run(run_id: str):
     run = manager.get(run_id)
     if not run:
+        if manager.recovering:
+            return _error(503, "history_loading", "Checking saved run history.")
         return _error(404, "not_found", "This run does not exist or has been removed.")
     cancelled = await manager.cancel(run)
     if not cancelled:
@@ -381,6 +386,8 @@ async def cancel_run(run_id: str):
 async def get_result(run_id: str, download: str = ""):
     run = manager.get(run_id)
     if not run:
+        if manager.recovering:
+            return _error(503, "history_loading", "Checking saved run history.")
         return _error(404, "not_found", "This run does not exist or has been removed.")
     data = manager.result(run_id, raw=(download == "raw"))
     if data is None:
@@ -389,7 +396,9 @@ async def get_result(run_id: str, download: str = ""):
         return JSONResponse(data, headers={"Content-Disposition": f'attachment; filename="faultseeker-{run.txn_hash[:10]}.json"'})
     meta = run.meta()
     data["run"] = {"id": run.id, "model": run.model, "provider": run.provider, "chain": run.chain,
-                   "created_at": meta["created_at"], "finished_at": meta["finished_at"], "rpc_mode": run.rpc_mode}
+                   "created_at": meta["created_at"], "finished_at": meta["finished_at"], "rpc_mode": run.rpc_mode,
+                   "tokens_total": run.tokens_total, "token_basis": run.token_basis,
+                   "raw_available": (settings.RUNS_DIR / run.id / "result.raw.json").is_file()}
     return data
 
 
