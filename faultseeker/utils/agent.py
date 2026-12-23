@@ -65,7 +65,7 @@ _SPENDING = ContextVar("token_limits", default=())
 
 
 class TokenLedger:
-    """Reserve before sending. A missing usage receipt never frees a reservation."""
+    """Reserve before sending. Settle every answered request against measured or estimated usage."""
 
     def __init__(self, scope, limit):
         self.scope = scope
@@ -73,13 +73,18 @@ class TokenLedger:
         self.start = tokens_spent()
         self.reserved = 0
         self.blocked = False
+        self.bases = set()
+
+    @property
+    def basis(self):
+        return "mixed" if len(self.bases) > 1 else next(iter(self.bases), "none")
 
     def check(self, cost=0):
         used = tokens_spent() - self.start + self.reserved
         if self.blocked or used >= self.limit or used + cost > self.limit:
             self.blocked = True
             reason = self.scope + "_token_budget"
-            raise ProviderFailure(reason, f"{reason}: {used} charged or reserved, "
+            raise ApplicationLimit(reason, f"{reason}: {used} charged or reserved, "
                                   f"{cost} requested, limit {self.limit}")
 
 
@@ -128,13 +133,16 @@ class _CallBudget:
         self.max_tokens = _positive_limit("FAULTSEEKER_CALL_MAX_TOKENS", 524288)
         self.attempts = self.tokens = self.reserved = 0
         self.last_reserved = self.last_tokens = 0
+        self.unconfirmed = 0
         self.statuses = []
 
     def reserve(self, client):
         # Count UTF-8 bytes plus framing rather than relying on a typical
-        # chars/token ratio. Keep the reservation if the provider omits usage.
+        # chars/token ratio. Estimate actual input separately from the output ceiling.
         messages = client._truncate_history(client.memory) if client.budget else client.memory
         prompt = sum(len(m["content"].encode("utf-8")) + 16 for m in messages)
+        sent = client._drop_empty_system(client._truncate_history(client.memory)) if isinstance(client, GPTAgent) else messages
+        self.prompt_estimate = sum(math.ceil(len(m["content"].encode("utf-8")) / 4) + 4 for m in sent)
         output = (_output_allowance(client) if _SPENDING.get() or _STRUCTURED.get() else
                   getattr(client.budget, "output_reserve_tokens", 32768))
         metrics = _CLASSIFY_METRICS.get()
@@ -146,19 +154,21 @@ class _CallBudget:
         check_token_limits(cost)
         for ledger in _SPENDING.get():
             ledger.reserved += cost
+        # Some adapters report a receipt just before dispatch within a candidate attempt.
+        self.prepaid = _RECEIPT_REPORTED.get()
+        _RECEIPT_REPORTED.set(False)
         self.attempts += 1
         self.last_tokens = 0
         self.last_reserved = cost
         self.reserved += cost
 
-    def settle(self, total, complete):
+    def settle(self, total):
         self.tokens += total
         self.last_tokens = total
-        if complete:
-            for ledger in _SPENDING.get():
-                ledger.reserved -= self.last_reserved
-            self.reserved -= self.last_reserved
-            self.last_reserved = 0
+        for ledger in _SPENDING.get():
+            ledger.reserved -= self.last_reserved
+        self.reserved -= self.last_reserved
+        self.last_reserved = 0
 
     def report(self, reason):
         failed = self.attempts - int(reason is None)
@@ -166,7 +176,7 @@ class _CallBudget:
             from faultseeker.server.worker import emit
             emit(dict(event="call_spend", stage=_ATTEMPT_STAGE.get(), attempts=self.attempts,
                       failed_attempts=failed, failed_tokens=self.tokens - (0 if reason else self.last_tokens),
-                      unconfirmed_reserve=self.reserved - (0 if reason else self.last_reserved),
+                      unconfirmed_reserve=self.unconfirmed,
                       http_statuses=self.statuses, reason=reason))
 
 
@@ -194,33 +204,46 @@ class _ChatReply(NamedTuple):
     finish: object
     cap: object
     reasoning_chars: int = 0
+    reasoning_bytes: int = 0
 
 
-def _report_usage(completion, label=""):
-    """One line per provider call with the tokens the provider says it charged.
+_RECEIPT_REPORTED = ContextVar("candidate_receipt_reported", default=False)
 
-    The console had no way to answer "what did this run cost in tokens" after the fact:
-    the provider reports usage on every response and it was being dropped. Printed rather
-    than logged at debug so it reaches the run's log like the [memory] lines do.
-    """
+
+def _report_usage(completion, label="", reply=None):
+    """Prefer receipts. Estimate only real replies without a receipt."""
     usage = getattr(completion, "usage", None)
-    if usage is None:
-        return
     prompt = getattr(usage, "prompt_tokens", None)
-    completion_tokens = getattr(usage, "completion_tokens", None)
+    output = getattr(usage, "completion_tokens", None)
     total = getattr(usage, "total_tokens", None)
     metrics = _CLASSIFY_METRICS.get()
     if metrics is not None:
-        metrics.update(prompt_tokens=prompt, completion_tokens=completion_tokens)
-    if total is None and prompt is None and completion_tokens is None:
+        metrics.update(prompt_tokens=prompt, completion_tokens=output)
+    call = _CALL.get()
+    basis = "provider"
+    if usage is None:
+        if reply is None or call is None or call.prepaid:
+            return
+        basis = "estimated_utf8_4"
+        prompt = call.prompt_estimate
+        visible = reply.text if isinstance(reply.text, str) else ""
+        output = math.ceil((len(visible.encode("utf-8")) + (reply.reasoning_bytes or reply.reasoning_chars)) / 4)
+    elif total is None and prompt is None and output is None:
         return
+    elif call is None and _CANDIDATE_SLOW_LIMIT.get() is not None:
+        _RECEIPT_REPORTED.set(True)
+    if total is None:
+        total = (prompt or 0) + (output or 0)
     global _TOKENS_SPENT
-    charged = int(total if total is not None else (prompt or 0) + (completion_tokens or 0))
+    charged = int(total)
     _TOKENS_SPENT += charged
-    if _CALL.get() is not None:
-        _CALL.get().settle(charged, total is not None or (prompt is not None and completion_tokens is not None))
+    for ledger in _SPENDING.get():
+        ledger.bases.add(basis)
+    if call is not None:
+        call.settle(charged)
     step = f"{label} " if label else ""
-    print(f"      [tokens] {step}prompt {prompt or 0}, completion {completion_tokens or 0}, total {total or ((prompt or 0) + (completion_tokens or 0))}", flush=True)
+    suffix = "" if basis == "provider" else f", basis {basis}"
+    print(f"      [tokens] {step}prompt {prompt or 0}, completion {output or 0}, total {charged}{suffix}", flush=True)
 
 
 # --- per-candidate transcript -------------------------------------------------------------------------------------
@@ -275,6 +298,10 @@ class ProviderFailure(ModelResponseError):
         self.status = status
         self.retry_after = retry_after
         self.content_failure = content_failure
+
+
+class ApplicationLimit(ProviderFailure):
+    """Distinct local outcome, compatible with callers catching the historical base type."""
 
 
 class ReasoningExhausted(ProviderFailure):
@@ -362,11 +389,13 @@ def analysis_request_seconds():
 @contextmanager
 def candidate_requests(ceiling=None):
     """Candidate calls use their own timeout instead of the registry probe default."""
+    receipt = _RECEIPT_REPORTED.set(False)
     token = _CANDIDATE_SLOW_LIMIT.set(analysis_request_seconds() if ceiling is None else ceiling)
     try:
         yield
     finally:
         _CANDIDATE_SLOW_LIMIT.reset(token)
+        _RECEIPT_REPORTED.reset(receipt)
 
 
 def _attempt_seconds(provider):
@@ -421,6 +450,10 @@ def stage_attempt(stage, model, operation, **metrics):
         yield metrics
         outcome = "ok"
     except ProviderFailure as exc:
+        if isinstance(exc, ApplicationLimit):
+            metrics["reason"] = exc.kind
+            outcome = "limit"
+            raise
         if exc.kind == "deadline":
             outcome = "timeout"
         if stage == "classify":
@@ -838,15 +871,25 @@ class AbstractAgent(abc.ABC):
                     pace(self)
                 if out_of_time():
                     raise ProviderFailure("pacing_deadline", "Enclosing deadline reached while pacing")
-                _CALL.get().reserve(self)
-                seconds = _attempt_seconds(provider)
-                if candidate:
-                    with deadline(seconds):
+                budget = _CALL.get()
+                budget.reserve(self)
+                try:
+                    seconds = _attempt_seconds(provider)
+                    if candidate:
+                        with deadline(seconds):
+                            content = bounded_call(call, seconds)
+                    else:
                         content = bounded_call(call, seconds)
-                else:
-                    content = bounded_call(call, seconds)
+                    if isinstance(content, _ChatReply):
+                        _report_usage(content.response, getattr(self, "_usage_label", "") or "", content)
+                except BaseException:
+                    # No observed answer. Keep uncertainty separate from active reservations.
+                    budget.unconfirmed += budget.last_reserved
+                    raise
+                finally:
+                    if budget.last_reserved:
+                        budget.settle(0)
                 if isinstance(content, _ChatReply):
-                    _report_usage(content.response, getattr(self, "_usage_label", "") or "")
                     if (content.finish == "length" and content.reasoning_chars
                             and (content.text is None or isinstance(content.text, str) and not content.text.strip())):
                         raise ReasoningExhausted(content.reasoning_chars)
@@ -1173,8 +1216,11 @@ class OllmaAgent(AbstractAgent):
             thinking = response['message'].get('thinking') or ""
             usage = SimpleNamespace(prompt_tokens=response.get("prompt_eval_count"),
                                     completion_tokens=response.get("eval_count"))
+            if usage.prompt_tokens is None and usage.completion_tokens is None:
+                usage = None
             return _ChatReply(SimpleNamespace(usage=usage), content, response.get("done_reason"),
-                              options.get("num_predict"), len(thinking) if isinstance(thinking, str) and thinking.strip() else 0)
+                              options.get("num_predict"), len(thinking) if isinstance(thinking, str) and thinking.strip() else 0,
+                              len(thinking.encode("utf-8")) if isinstance(thinking, str) else 0)
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message: str, temperature = 0.3) -> str:
@@ -1291,7 +1337,8 @@ class GPTAgent(AbstractAgent):
             if cap is None and self.budget and self.budget.sources.get("output_reserve_tokens") == "registry limits.max_output_tokens":
                 cap = self.budget.output_reserve_tokens
             return _ChatReply(completion, content, getattr(choice, "finish_reason", None), cap,
-                              len(reasoning) if isinstance(reasoning, str) and reasoning.strip() else 0)
+                              len(reasoning) if isinstance(reasoning, str) and reasoning.strip() else 0,
+                              len(reasoning.encode("utf-8")) if isinstance(reasoning, str) else 0)
         return self._chat_strict(user_message, call)
 
     def _send_message(self, user_message, temperature=0):

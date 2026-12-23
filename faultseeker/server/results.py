@@ -98,6 +98,9 @@ def _count(value) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+LIMITS = ("candidate_token_budget", "run_token_budget", "candidate_time_budget")
+
+
 def _coverage(raw_cov) -> Any:
     """The coverage block the UI shows, or None when absent/malformed. Lists are reduced to counts."""
     if not isinstance(raw_cov, dict) or raw_cov.get("status") not in _COVERAGE_STATUS:
@@ -108,9 +111,13 @@ def _coverage(raw_cov) -> Any:
     failed = raw_cov.get("failed")
     resume_at = raw_cov.get("resume_at")
     stop = {}
-    if raw_cov.get("stop_reason") in ("provider_outage", "run_token_budget"):
+    if raw_cov.get("stop_reason") in ("provider_outage", *LIMITS):
         stop = dict(stop_reason=raw_cov["stop_reason"], stopped_at=_shown(raw_cov.get("stopped_at", ""), 256),
                       remaining_candidates=_count(raw_cov.get("remaining_candidates")))
+    limits = raw_cov.get("limit_stops")
+    if isinstance(limits, dict):
+        stop["limit_stops"] = {_shown(i, 256): kind for i, kind in limits.items()
+                               if isinstance(i, str) and kind in LIMITS}
     return {**stop, **({"resume_at": _shown(resume_at, 256), "pending_count": len(raw_cov.get("pending") or [])}
                if isinstance(resume_at, str) and resume_at else {}),
             "status": raw_cov["status"], "limited": raw_cov.get("limited") is True, "candidates": _count(raw_cov.get("candidates")),
@@ -157,6 +164,8 @@ def _functions(raw_list) -> List[Dict[str, Any]]:
                                              "original_bytes": _count(r.get("original_bytes")), "kept_bytes": _count(r.get("kept_bytes"))})
         if item["execution"] == "failed" and isinstance(item.get("failure"), str):
             record["failure"] = _shown(item["failure"], 240)
+            if item.get("stop_reason") in LIMITS:
+                record["stop_reason"] = item["stop_reason"]
         out.append(record)
     return out
 
@@ -177,7 +186,9 @@ def _accounting(function_results, coverage):
             reason = item["failure"]
         if disposition == "completed" and isinstance(item.get("evidence"), str) and item["evidence"] != "complete":
             reason = f"analyzed; evidence {item['evidence']}"
+        stop = (coverage or {}).get("limit_stops", {}).get(_shown(identity, 256))
         items.append({"identity": _short_identity(identity), "disposition": disposition,
+                      **({"stop_reason": stop} if stop else {}),
                       "reason": _shown(reason, 160) if reason else ("analyzed" if disposition == "completed" else "not analyzed")})
     if not coverage:
         return None
@@ -314,6 +325,8 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
                             "function(s)); this is not a clean result.")
         else:
             warnings.append("No potentially vulnerable functions were identified for this transaction.")
+    if coverage and coverage.get("stop_reason") in LIMITS:
+        warnings.append(f"Stopped at {coverage['stop_reason']}. Unanalysed candidate: {coverage['stopped_at']}.")
     if coverage and coverage.get("resume_at"):
         cause = coverage.get("stop_reason", "run budget reached").replace("_", " ").capitalize()
         warnings.append(f"{cause}. {coverage['pending_count']} candidate(s) await resume.")

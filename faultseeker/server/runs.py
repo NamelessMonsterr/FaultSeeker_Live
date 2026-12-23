@@ -37,6 +37,8 @@ from .worker import MARKER
 
 log = logging.getLogger(__name__)
 SHUTDOWN_WAIT_SECONDS = 15
+HEARTBEAT_SECONDS = 45
+LEASE_SECONDS = max(180, settings.HISTORY_FLUSH_SECONDS + 3 * HEARTBEAT_SECONDS)
 FINAL_STATES = {"completed", "failed", "cancelled", "interrupted"}
 
 
@@ -82,6 +84,15 @@ class Run:
         self.candidates_pushed = 0       # how many of them the history repository already has
         self.candidates_push_task = None  # the push in flight, if any: one at a time, or an older snapshot can land last
         self.candidates_push_pending = False
+        self.only_candidates = []
+        self.owner = ""
+        self.lease_until = 0
+        self.continue_after_restart = False
+        self.stop_reason = None
+        self.last_history_push_at = 0.0
+        self.claim_failed = False
+        self.require_checkpoint = False
+        self.publish_lock = asyncio.Lock()
         self.connection_errors = 0
         self.state = "running"
         self.created_at = time.time()
@@ -113,19 +124,21 @@ class Run:
         self.stage_attempts = {}
         self.call_spend = []
         self.tokens_total = 0
+        self.token_basis = "none"
         self.last_persist_at = 0.0
-        self.last_history_push_at = 0.0
 
     # -- serialisation -----------------------------------------------------------------------------
     def meta(self) -> dict:
         return {
+            "owner": self.owner, "lease_until": self.lease_until, "only_candidates": self.only_candidates,
+            "continue_after_restart": self.continue_after_restart, "stop_reason": self.stop_reason,
             "id": self.id, "txn_hash": self.txn_hash, "chain": self.chain, "model": self.model,
             "provider": self.provider, "key_check": self.key_check,
             "rpc_mode": self.rpc_mode, "key_source": self.key_source, "state": self.state,
             "created_at": self.created_at, "finished_at": self.finished_at,
             "last_activity_at": self.last_activity_at, "error": self.error,
             "stages": self.stages, "current": self.current, "summary": self.summary,
-            "memory": self.memory, "tokens_total": self.tokens_total, "stage_attempts": self.stage_attempts,
+            "memory": self.memory, "token_basis": self.token_basis, "tokens_total": self.tokens_total, "stage_attempts": self.stage_attempts,
             "candidates": self.candidates, "log_offset": self.log_offset,
             "connection_errors": self.connection_errors, "model_errors": self.model_errors,
             "call_spend": self.call_spend, "resume_from": self.resume_from,
@@ -143,7 +156,201 @@ class RunManager:
         self._tasks: set = set()          # supervisor tasks, retained so shutdown() can await them
         self._history_tasks: set = set()  # in-flight off-box record pushes
         settings.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        self._remote = {}
+        self.recovering = history.enabled()
+        self._recovery = None
+        self._closing = False
         self._mark_interrupted()
+        self._ensure_recovery()
+
+    def _ensure_recovery(self):
+        if self._closing or not history.enabled() or self._recovery is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # module-level manager, retry on the first API call
+        self._recovery = loop.create_task(self._recover())
+
+    async def _recover(self):
+        while not self._closing:
+            try:
+                await self._reconcile()
+                self.recovering = False
+            except Exception:
+                log.exception("Could not reconcile history")
+            await asyncio.sleep(min(HEARTBEAT_SECONDS, max(1, settings.HISTORY_FLUSH_SECONDS)))
+
+    @staticmethod
+    def _interrupt(doc, reason):
+        doc.update(state="interrupted", lease_until=0, finished_at=time.time(), stop_reason=reason,
+                   summary=dict(doc.get("summary") or {}, stop_reason=reason),
+                   error={"code": "interrupted", "message": "Run ownership ended: " + reason,
+                          "hint": "Check the archive for a continuation."},
+                   current={"title": "Run interrupted", "description": reason})
+        for stage in doc.get("stages") or []:
+            if stage.get("status") == "active":
+                stage["status"] = "interrupted"
+
+    def _restore(self, doc):
+        rid = doc["id"]
+        folder = self._dir(rid)
+        folder.mkdir(parents=True, exist_ok=True)
+        run = Run(doc["txn_hash"], doc["chain"], doc["model"], "server", "none")
+        for key in run.meta():
+            if key in doc and doc[key] is not None:
+                setattr(run, key, doc[key])
+        run.events = doc.get("events") or []
+        self.runs[rid] = run
+        self._persist(run)
+        if isinstance(doc.get("report"), dict):
+            self._write_result(run, doc["report"])
+        return run
+
+    async def _reconcile(self):
+        files = await asyncio.to_thread(history.inventory)
+        pending = []
+        for path, sha in files.items():
+            rid = Path(path).stem
+            if (not RUN_ID_RE.fullmatch(rid) or path != history.record_path(rid)
+                    or rid in self.active or rid in self._history_tasks):
+                continue
+            try:
+                cached, doc = self._remote.get(rid, (None, None))
+                if cached != sha:
+                    doc = await asyncio.to_thread(history.fetch_record, rid)
+                    if not doc or doc.get("id") != rid or rid in self.active:
+                        continue
+                    for key in ("chain", "txn_hash", "model"):
+                        if not isinstance(doc.get(key), str):
+                            raise ValueError("Invalid run metadata")
+                expiry = doc.get("lease_until")
+                if doc["state"] == "running" and not (
+                        doc.get("owner") and type(expiry) in (int, float) and time.time() < expiry <= time.time() + LEASE_SECONDS + 30):
+                    doc = json.loads(json.dumps(doc))
+                    reason = "owner_lease_expired" if doc.get("owner") else "legacy_owner_unknown"
+                    self._interrupt(doc, reason)
+                    if history.candidates_path(rid) in files:
+                        text = await asyncio.to_thread(history.fetch_candidates, rid)
+                        try:
+                            rows = self._verified_rows(doc, text)
+                        except (ValueError, TypeError, AttributeError):
+                            rows = []
+                        if rows:
+                            doc["candidates"] = self._compact(rows)
+                            own = [row for row in rows if row.get("run_id") == rid]
+                            # The JSONL can land before the next heartbeat. Its spend is a lower bound.
+                            spent = sum(row.get("tokens", 0) for row in own if type(row.get("tokens")) is int)
+                            doc["tokens_total"] = max(doc.get("tokens_total") or 0, spent)
+                            bases = {row.get("token_basis") for row in own} | {doc.get("token_basis")}
+                            bases -= {None, "none"}
+                            doc["token_basis"] = "mixed" if len(bases) > 1 else next(iter(bases), "none")
+                            outcomes = {i: row for row in rows for i in row["identities"]}
+                            doc["summary"].update(analyzed=sum(row["ok"] for row in outcomes.values()),
+                                                  checkpoint_identities=len(outcomes))
+                    # Old records have no proof that server credentials and selection are reproducible.
+                    doc["continue_after_restart"] = (bool(doc.get("owner")) and not doc.get("cancel_requested")
+                                                      and self._recoverable(doc))
+                    if not await asyncio.to_thread(history.push, doc, rid, expected_sha=sha):
+                        continue  # a renewal or terminal write won
+                    cached = None
+                if cached != sha:
+                    local = self.runs.get(rid)
+                    if not (local and local.state in FINAL_STATES and local.state == doc["state"]
+                            and local.owner == doc.get("owner") and local.finished_at == doc.get("finished_at")):
+                        self._restore(doc)
+                    self._remote[rid] = (sha, doc)
+                if doc["state"] == "interrupted" and doc.get("continue_after_restart") and self._recoverable(doc):
+                    pending.append(doc)
+            except Exception:
+                log.exception("Invalid history record %s", rid)
+        for doc in pending:
+            if self._closing or len(self.active) >= settings.MAX_CONCURRENT_RUNS:
+                break
+            rid = doc["id"]
+            child = uuid.uuid5(uuid.NAMESPACE_URL, "faultseeker/resume/" + rid).hex[:16]
+            if (child in self.active or child in self._history_tasks or history.record_path(child) in files
+                    or (child in self.runs and self.runs[child].owner)):
+                continue
+            try:
+                await self._continue(doc, child, await asyncio.to_thread(history.inventory))
+            except Exception:
+                log.exception("Could not continue %s", rid)
+
+    @staticmethod
+    def _recoverable(doc):
+        return (doc.get("key_source") in ("server", "none") and doc.get("rpc_mode") == "server"
+                and isinstance(doc.get("only_candidates"), list)
+                and all(isinstance(i, str) for i in doc["only_candidates"]))
+
+    @staticmethod
+    def _verified_rows(doc, text):
+        rows = []
+        for line in (text or "").splitlines():
+            row = json.loads(line)
+            ids = row.get("identities")
+            if (row.get("chain") != doc["chain"] or str(row.get("txn_hash")).lower() != doc["txn_hash"].lower()
+                    or type(row.get("ok")) is not bool or not isinstance(ids, list) or not ids
+                    or any(not isinstance(row.get(k, {}), dict) for k in
+                           ("findings", "evidence_gaps", "reduction_log", "verdict_rejections"))
+                    or not all(isinstance(i, str) and i for i in ids)):
+                return []
+            rows.append(row)
+        seen = {i: row["ok"] for row in rows for i in row["identities"]}
+        summary = doc.get("summary") or {}
+        expected = max(summary.get("checkpoint_identities", 0),
+                       summary.get("analyzed", 0) + summary.get("failed_count", 0) + len(summary.get("limit_stops") or {}))
+        if len(seen) < expected:
+            return []
+        for previous in doc.get("candidates") or []:
+            for identity in previous["identities"]:
+                if identity not in seen or (previous["ok"] and not seen[identity]):
+                    return []
+        return rows
+
+    async def _continue(self, doc, child, files):
+        rid = doc["id"]
+        # A resumed worker can die before copying the inherited checkpoint forward.
+        source = rid
+        visited = set()
+        ancestor = doc
+        while history.candidates_path(source) not in files and ancestor.get("resume_from"):
+            visited.add(source)
+            source = ancestor["resume_from"]
+            if not RUN_ID_RE.fullmatch(source) or source in visited:
+                return
+            ancestor = await asyncio.to_thread(history.fetch_record, source)
+            if not ancestor or ancestor.get("txn_hash") != doc["txn_hash"] or ancestor.get("chain") != doc["chain"]:
+                return
+        if history.candidates_path(source) in files:
+            text = await asyncio.to_thread(history.fetch_candidates, source)
+            rows = self._verified_rows(doc, text)
+            if not rows or (ancestor is not doc and not self._verified_rows(ancestor, text)):
+                return
+            seen = {i for row in rows for i in row["identities"]}
+            path = self._dir(rid) / "candidates.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".resume")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+            if not self.prepare_resume(rid, doc["txn_hash"], doc["chain"], len(seen)):
+                return
+        elif any(d.get("candidates") or (d.get("summary") or {}).get("analyzed")
+                 or (d.get("summary") or {}).get("checkpoint_identities") for d in (doc, ancestor)):
+            return
+        if (doc["chain"] not in settings.CHAIN_IDS or not re.fullmatch(r"0x[0-9a-fA-F]{64}", doc["txn_hash"])
+                or doc["model"] not in {m["id"] for m in settings.models()}):
+            return
+        resolved = settings.registry().resolve(doc["model"])
+        if resolved.provider.id != doc.get("provider") or resolved.id != doc["model"]:
+            return
+        if resolved.provider.api_key_env and not settings.server_has_key(resolved.provider):
+            return
+        if not self._closing and history.record_path(child) not in files:
+            self.start(txn_hash=doc["txn_hash"], chain=doc["chain"], model=doc["model"],
+                       model_key="", rpc_url="", resume_from=rid, only_candidates=doc["only_candidates"],
+                       _continuation_id=child)
+
 
     # -- storage helpers ---------------------------------------------------------------------------
     def _dir(self, run_id: str) -> Path:
@@ -189,10 +396,11 @@ class RunManager:
             except (OSError, ValueError):
                 continue
             if meta.get("state") == "running":
-                meta["state"] = "interrupted"
-                meta["finished_at"] = meta.get("finished_at") or time.time()
-                meta["error"] = {"code": "interrupted", "message": "The server restarted while this run was in progress.",
-                                 "hint": "Start the analysis again. Cached replays and contracts are reused."}
+                expiry = meta.get("lease_until")
+                if (history.enabled() and meta.get("owner") and type(expiry) in (int, float)
+                        and time.time() < expiry <= time.time() + LEASE_SECONDS + 30):
+                    continue
+                self._interrupt(meta, "server_restart")
                 d.write_text(json.dumps(meta), encoding="utf-8")
 
     def _prune(self):
@@ -211,7 +419,8 @@ class RunManager:
 
     # -- public API --------------------------------------------------------------------------------
     def start(self, *, txn_hash: str, chain: str, model: str, model_key: str, rpc_url: str,
-              key_check: str = "", resume_from: str = "", only_candidates=None) -> Run:
+              key_check: str = "", resume_from: str = "", only_candidates=None, _continuation_id=None) -> Run:
+        self._ensure_recovery()
         if len(self.active) >= settings.MAX_CONCURRENT_RUNS:
             current = next(iter(self.active.values()))
             raise BusyError(current.id, current.created_at)
@@ -223,9 +432,15 @@ class RunManager:
         effective_key = model_key or server_key
         run = Run(txn_hash, chain, resolved.id, "custom" if rpc_url else "server",
                   "user" if model_key else ("server" if server_key else "none"))
+        if _continuation_id:
+            run.id = _continuation_id
+        run.only_candidates = list(only_candidates or [])
+        run.owner = uuid.uuid4().hex
         run.provider = provider.id
         run.key_check = key_check
         run.resume_from = resume_from or ""
+        if run.resume_from:
+            run.require_checkpoint = (self._dir(run.resume_from) / "candidates.jsonl").is_file()
         run.redactor = Redactor(*self._secrets(reg, model_key, effective_key, rpc_url, resolved))
         self.runs[run.id] = run
         self.active[run.id] = run               # admission is taken here ...
@@ -274,7 +489,9 @@ class RunManager:
     def _worker_env(reg, provider, effective_key, rpc_url):
         """The worker gets only what this run needs: one provider key, no access code, no other providers' keys."""
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONPATH=str(settings.ROOT), FAULTSEEKER_ISOLATED_RUN="1")
-        for name in reg.all_key_envs() + ["FAULTSEEKER_ACCESS_CODE", "FAULTSEEKER_SESSION_SECRET"]:
+        for name in reg.all_key_envs() + ["FAULTSEEKER_ACCESS_CODE", "FAULTSEEKER_SESSION_SECRET",
+                                         "FAULTSEEKER_HISTORY_TOKEN", "FAULTSEKER_HISTORY_TOKEN",
+                                         "FAULTSEEKER_CHECKPOINT_ACK", "FAULTSEEKER_REQUIRE_CARRY"]:
             env.pop(name, None)
         if provider.api_key_env and effective_key:
             env[provider.api_key_env] = effective_key
@@ -291,10 +508,13 @@ class RunManager:
         return env
 
     def get(self, run_id: str) -> Optional[Run]:
+        self._ensure_recovery()
         if not RUN_ID_RE.match(run_id or ""):
             return None
         if run_id in self.runs:
             return self.runs[run_id]
+        if run_id in self._remote:
+            return self._restore(self._remote[run_id][1])
         return self._load(run_id)
 
     def _load(self, run_id: str) -> Optional[Run]:
@@ -324,6 +544,7 @@ class RunManager:
         return run
 
     def result(self, run_id: str, raw: bool = False) -> Optional[dict]:
+        self._ensure_recovery()
         if not RUN_ID_RE.match(run_id or ""):
             return None
         path = self._dir(run_id) / ("result.raw.json" if raw else "result.json")
@@ -333,7 +554,10 @@ class RunManager:
             return None
 
     def history(self, limit: int = 50) -> List[dict]:
+        self._ensure_recovery()
         items = []
+        fields = ("id", "txn_hash", "chain", "model", "state", "created_at", "finished_at", "summary",
+                  "error", "resume_from", "stop_reason")
         for d in settings.RUNS_DIR.glob("*/meta.json"):
             try:
                 meta = json.loads(d.read_text(encoding="utf-8"))
@@ -342,8 +566,11 @@ class RunManager:
             live = self.runs.get(meta.get("id"))
             if live:
                 meta = live.meta()
-            items.append({k: meta.get(k) for k in ("id", "txn_hash", "chain", "model", "state", "created_at",
-                                                    "finished_at", "summary", "error")})
+            items.append({k: meta.get(k) for k in fields})
+        local = {m["id"] for m in items}
+        for rid, (_, doc) in self._remote.items():
+            if rid not in local:
+                items.append({k: doc.get(k) for k in fields})
         items.sort(key=lambda m: m.get("created_at") or 0, reverse=True)
         return items[:limit]
 
@@ -364,16 +591,24 @@ class RunManager:
 
     async def cancel(self, run: Run) -> bool:
         """Accept a cancellation. True while the run is still running (repeat calls are no-ops), False once finished."""
-        if run.state != "running":
+        if run.state != "running" or run.id not in self.active:
             return False
         if run.cancel_requested:
             return True                                      # idempotent: no second event, no second kill
         run.cancel_requested = True
         self._event(run, "Cancellation requested", "warn")
+        if history.enabled() and run.lease_until:
+            task = asyncio.create_task(self._publish(run))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
         await self._kill(run)                                # no process yet? _supervise checks the flag around spawn
         return True
 
     async def shutdown(self):
+        self._closing = True
+        if self._recovery:
+            self._recovery.cancel()
+            await asyncio.gather(self._recovery, return_exceptions=True)
         runs = list(self.active.values())
         for run in runs:
             run.shutting_down = True
@@ -478,7 +713,7 @@ class RunManager:
                 stage = payload.get("stage")
                 latency = payload.get("latency_ms")
                 if (stage in ("classify", "analyze", "rank") and
-                        payload.get("outcome") in ("ok", "failed", "timeout", "output_limit", "reasoning_exhausted") and
+                        payload.get("outcome") in ("ok", "limit", "failed", "timeout", "output_limit", "reasoning_exhausted") and
                         isinstance(latency, (int, float)) and 0 <= latency < float("inf") and
                         all(isinstance(payload.get(k), str) for k in ("model", "operation"))):
                     run.stage_attempts.setdefault(stage, []).append({
@@ -486,6 +721,8 @@ class RunManager:
                         "outcome": payload["outcome"], "latency_ms": latency,
                     })
                     attempt = run.stage_attempts[stage][-1]
+                    if attempt["outcome"] == "limit" and payload.get("reason") in results.LIMITS:
+                        attempt["reason"] = payload["reason"]
                     if attempt["outcome"] == "reasoning_exhausted":
                         attempt["reason"] = "reasoning_exhausted"
                         chars = payload.get("reasoning_chars")
@@ -530,6 +767,8 @@ class RunManager:
         tokens = progress.TOKENS_LINE.search(stripped)
         if tokens:
             run.tokens_total += int(tokens.group(1))
+            basis = "estimated_utf8_4" if stripped.endswith("basis estimated_utf8_4") else "provider"
+            run.token_basis = basis if run.token_basis in ("none", basis) else "mixed"
             # A [tokens] line means a provider call ANSWERED. The unreachable-provider kill below counts CONSECUTIVE failures,
             # so a timeout that our own retry ladder then recovered from, or one that only ended one candidate, must not add
             # up across a healthy run: three such lines used to end a 79-minute scroll run at function 3 of 70.
@@ -566,12 +805,7 @@ class RunManager:
             if run.model_errors == 1:
                 self._event(run, "A model request failed", "warn")
         now = time.time()
-        if (history.enabled() and now - run.last_history_push_at >= settings.HISTORY_FLUSH_SECONDS
-                and run.id not in self._history_tasks):
-            # A long run flushes its record off the box now and then: a container restart must not
-            # lose the last hour. Never per line, and never awaited.
-            run.last_history_push_at = now
-            self._spawn_history_push(run)
+        self._flush_history_if_due(run, now)
         if now - run.last_persist_at >= settings.RUN_PERSIST_SECONDS:
             # Cheap and atomic, every few seconds: an out-of-memory kill leaves the stage it died in on disk.
             run.last_persist_at = now
@@ -594,18 +828,47 @@ class RunManager:
                "--chain", run.chain, "--model", run.model, "--out", str(out_path),
                "--carry-out", str(self._dir(run.id) / "candidates.jsonl")]
         timed_out = False
+        heartbeat = None
         try:
+            if history.enabled():
+                if not await self._publish(run, initial=True):
+                    run.fatal = {"code": "history_unavailable", "message": "Could not claim this run in history.",
+                                 "hint": "Check the history repository and try again."}
+                    run.claim_failed = True
+                    run.owner = ""
+                    return
+                run.last_history_push_at = time.time()
+                heartbeat = asyncio.create_task(self._heartbeat(run))
+                env["FAULTSEEKER_CHECKPOINT_ACK"] = "1"
             if run.resume_from:
                 source = self._dir(run.resume_from) / "candidates.jsonl"
-                cmd += ["--carry-in", str(source), "--carry-in-label", run.resume_from]
+                if run.require_checkpoint and not source.is_file():
+                    run.fatal = {"code": "checkpoint_unavailable", "message": "The verified checkpoint is missing.",
+                                 "hint": "Restore the checkpoint before resuming."}
+                    return
+                if source.is_file():
+                    cmd += ["--carry-in", str(source), "--carry-in-label", run.resume_from]
+                    if heartbeat:
+                        env["FAULTSEEKER_REQUIRE_CARRY"] = "1"
             if not self._stop_requested(run):               # cancelled / shutting down before spawn: never launch
                 run.proc = await asyncio.create_subprocess_exec(
                     *cmd, cwd=str(settings.ROOT), env=env, stdout=asyncio.subprocess.PIPE,
+                    stdin=asyncio.subprocess.PIPE if heartbeat else None,
                     stderr=asyncio.subprocess.STDOUT, start_new_session=True, limit=settings.MAX_LINE_BYTES)
 
                 async def pump():
                     async for raw in run.proc.stdout:
-                        self._handle_line(run, raw.decode("utf-8", errors="replace"))
+                        line = raw.decode("utf-8", errors="replace")
+                        self._handle_line(run, line)
+                        if heartbeat and progress.CANDIDATES_LINE.match(line.strip()):
+                            await self._flush_candidates(run)
+                            if not run.candidates or run.candidates_pushed < len(run.candidates):
+                                run.fatal = {"code": "checkpoint_failed", "message": "Candidate checkpoint failed.",
+                                             "hint": "Check history access before resuming."}
+                                await self._kill(run)
+                                return
+                            run.proc.stdin.write(b"ok\n")
+                            await run.proc.stdin.drain()
                     await run.proc.wait()
 
                 if self._stop_requested(run):               # the request arrived while the process was being spawned
@@ -637,6 +900,9 @@ class RunManager:
                 await self._drain(run)
             except BaseException:    # noqa: BLE001 - even a cancellation here must not skip finalization
                 pass
+            if heartbeat:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
             await self._finish(run, timed_out)
 
     @staticmethod
@@ -657,15 +923,17 @@ class RunManager:
         text, records = self._candidate_record_text(run)
         if not records:
             return
-        run.candidates = [{"identities": r.get("identities"), "ok": r.get("ok"), "reason": r.get("reason"),
+        run.candidates = self._compact(records)
+        if len(records) > run.candidates_pushed and history.enabled():
+            self._spawn_candidates_push(run)
+
+    @staticmethod
+    def _compact(records):
+        return [{"identities": r.get("identities"), "ok": r.get("ok"), "reason": r.get("reason"),
                            **{k: r[k] for k in ("failed_attempts", "failed_tokens", "model", "run_id",
-                                               "token_limit", "wall_limit_seconds", "elapsed_seconds",
+                                               "token_basis", "stop_reason", "token_limit", "wall_limit_seconds", "elapsed_seconds",
                                                "unconfirmed_reserve", "empty_verdict", "evidence_gaps") if k in r},
                            "tokens": r.get("tokens"), "finished_at": r.get("finished_at")} for r in records]
-        if len(records) > run.candidates_pushed and history.enabled():
-            # Only a successful push advances the counter: a failed one used to be skipped for good, so the off-box
-            # record could lag a candidate behind - and that record is what a resume after a restart reads.
-            self._spawn_candidates_push(run)
 
     def _candidate_record_text(self, run: Run):
         """The record file as it stands now: (text to push, parsed records)."""
@@ -730,7 +998,8 @@ class RunManager:
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=20)
             except Exception:                            # noqa: BLE001 - a slow push must not hold the run open
-                pass
+                if not task.done():
+                    return
         text, records = self._candidate_record_text(run)
         if not text or len(records) <= run.candidates_pushed:
             return
@@ -745,47 +1014,113 @@ class RunManager:
             self._event(run, f"The candidate record did not reach the history repository ({len(records)} candidates); "
                              f"a resume will read the copy that did.", "warn")
 
+    def _flush_history_if_due(self, run, now):
+        # Reserve the interval before scheduling. A burst of stdout and the timer can coincide.
+        if (run.state == "running" and history.enabled() and not run.claim_failed
+                and now - run.last_history_push_at >= settings.HISTORY_FLUSH_SECONDS
+                and run.id not in self._history_tasks):
+            run.last_history_push_at = now
+            self._spawn_history_push(run)
+
     def _spawn_history_push(self, run: Run):
-        """Push the run's record to the private history repository, without blocking the run."""
+        """Queue a snapshot. Only the terminal caller may publish after the state changes."""
         if not history.enabled():
+            return
+        final = run.state in FINAL_STATES
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
             return
 
         async def push():
-            self._history_tasks.add(run.id)
             try:
-                await asyncio.to_thread(history.push, history.document(run), run.id)
-            except Exception as exc:                      # noqa: BLE001 - best effort only
-                log.warning("history push failed for run %s: %s", run.id, exc)
+                for delay in ((0, 1, 3) if final and run.owner else (0,)):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    if await self._publish(run, final=final):
+                        break
             finally:
-                self._history_tasks.discard(run.id)
+                if final or run.state == "running":
+                    self._history_tasks.discard(run.id)
 
-        try:
-            asyncio.get_running_loop().create_task(push())
-        except RuntimeError:
-            self._history_tasks.discard(run.id)
+        self._history_tasks.add(run.id)
+        task = loop.create_task(push())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _publish(self, run, initial=False, final=False):
+        async with run.publish_lock:
+            if not final and run.state != "running":
+                return False
+            doc = json.loads(json.dumps(history.document(run)))
+            until = time.time() + LEASE_SECONDS if run.state == "running" else 0
+            doc["lease_until"] = until
+            doc["cancel_requested"] = run.cancel_requested
+            if run.state == "completed":
+                doc["report"] = self.result(run.id)
+            try:
+                if not run.owner:
+                    # Directly supervised runs predate the claim protocol.
+                    return await asyncio.to_thread(history.push, doc, run.id)
+                if await asyncio.to_thread(history.push, doc, run.id, expected_sha="" if initial else None, owned=True):
+                    run.lease_until = until
+                    return True
+            except Exception:
+                log.exception("History write failed for %s", run.id)
+            return False
+
+    async def _heartbeat(self, run):
+        while True:
+            await asyncio.sleep(min(HEARTBEAT_SECONDS, max(1, settings.HISTORY_FLUSH_SECONDS)))
+            now = time.time()
+            if now + HEARTBEAT_SECONDS >= run.lease_until:
+                run.shutting_down = True
+                await self._kill(run)
+                return
+            self._flush_history_if_due(run, now)
 
     async def _finish(self, run: Run, timed_out: bool):
         """Always ends with a terminal state and releases admission, whatever goes wrong while finalizing."""
         run.finished_at = time.time()
         try:
+            if run.resume_from and not run.candidates:
+                # Inherited rows produce no stdout marker if there is no new work.
+                _, records = self._candidate_record_text(run)
+                if records:
+                    run.candidates = self._compact(records)
             self._decide(run, timed_out)
         except Exception as exc:  # noqa: BLE001
             self._finalization_failed(run, exc)
         finally:
+            if run.state == "interrupted":
+                run.stop_reason = "server_restart"
+                run.summary = dict(run.summary or {}, stop_reason=run.stop_reason)
+                run.continue_after_restart = not run.cancel_requested and self._recoverable(run.meta())
+            elif run.summary:
+                run.stop_reason = run.summary.get("stop_reason")
+            run.lease_until = 0
+            self._history_tasks.add(run.id)
             self.active.pop(run.id, None)
             self._persist(run)
             try:
                 await self._flush_candidates(run)   # the candidate record must be complete before this container can go
             except Exception as exc:  # noqa: BLE001 - finalization never fails on the record
                 log.warning("final candidate record flush failed for run %s: %s", run.id, exc)
-            self._spawn_history_push(run)          # the record that outlives this container
+            try:
+                if history.enabled() and not run.claim_failed:
+                    final = self._spawn_history_push(run)
+                    if final is not None:
+                        await final
+            finally:
+                self._history_tasks.discard(run.id)
 
     def _decide(self, run: Run, timed_out: bool):
         rc = run.proc.returncode if run.proc else None
         if run.shutting_down:
             run.state = "interrupted"
             run.error = {"code": "interrupted", "message": "The server restarted while this run was in progress.",
-                         "hint": "Start the analysis again. Cached replays and contracts are reused."}
+                         "hint": "Check the archive for a continuation."}
         elif run.cancel_requested:
             run.state = "cancelled"
         elif timed_out:
@@ -820,11 +1155,18 @@ class RunManager:
                         summary.update(analyzed=accounting["analyzed"], failed_count=accounting["failed"],
                                        failures=failures)
                     coverage = normalized.get("coverage") or {}
+                    limits = coverage.get("limit_stops") or {}
+                    if limits and accounting:
+                        failures = [i for i in failures if not i.get("stop_reason")]
+                        summary.update(limit_stops=limits, failed_count=len(failures), failures=failures)
                     resume_at = coverage.get("resume_at")
                     if coverage.get("stop_reason"):
                         summary.update({k: coverage[k] for k in ("stop_reason", "stopped_at", "remaining_candidates")})
                     if resume_at:
                         summary.update(paused=True, resume_at=resume_at, resume_from=run.id)
+                    if summary.get("stop_reason") == "run_token_budget" and summary.get("stopped_at") == "rank":
+                        normalized["warnings"].append("Ranking stopped at run_token_budget.")
+                        summary["warnings"] = len(normalized["warnings"])
                     self._write_result(run, normalized)
                 except Exception as exc:  # noqa: BLE001
                     raise ResultProcessingError(f"{type(exc).__name__}: {exc}") from exc
@@ -833,12 +1175,18 @@ class RunManager:
                 for stage in run.stages:
                     stage["status"] = "done"
                 run.summary = summary
-                run.current = {"title": "Report ready", "description": "The analysis finished."}
-                if resume_at:
+                if summary.get("stop_reason") in results.LIMITS:
+                    at = summary["stopped_at"]
+                    run.current = {"title": f"Stopped at {summary['stop_reason']}",
+                                   "description": "Ranking stopped." if at == "rank" else f"Unanalysed: {at}"}
+                    self._set_stage(run, "rank" if at == "rank" else "analyze", "failed")
+                    self._event(run, run.current["title"] + " · " + at, "warn")
+                elif resume_at:
                     cause = summary.get("stop_reason", "run budget reached").replace("_", " ").capitalize()
                     run.current = {"title": "Analysis paused", "description": f"{cause}. Partial report ready."}
                     self._event(run, f"Resume from run {run.id} at {resume_at}", "warn")
                 else:
+                    run.current = {"title": "Report ready", "description": "The analysis finished."}
                     self._event(run, "Report ready", "success")
         else:
             run.state, run.error = "failed", self._classify_failure(run, rc)
@@ -849,10 +1197,17 @@ class RunManager:
             outcomes = {identity: row for row in run.candidates for identity in row["identities"]}
             if outcomes:
                 failures = [{"identity": identity, "reason": run.redactor.clean(row["reason"] or "")}
-                            for identity, row in outcomes.items() if not row["ok"]]
-                run.summary = {"failed_count": len(failures), "failures": failures,
-                               "analyzed": len(outcomes) - len(failures)}
+                            for identity, row in outcomes.items() if not row["ok"] and row.get("stop_reason") not in results.LIMITS]
+                limits = {i: row["stop_reason"] for i, row in outcomes.items() if row.get("stop_reason") in results.LIMITS}
+                run.summary = {"failed_count": len(failures), "failures": failures, "limit_stops": limits,
+                               "analyzed": sum(bool(row["ok"]) for row in outcomes.values())}
+            reason = (run.error or {}).get("code")
+            if reason in results.LIMITS:
+                stage = next((s["id"] for s in run.stages if s["status"] == "active"), "analysis")
+                run.summary = dict(run.summary or {}, stop_reason=reason, stopped_at=stage)
             self._settle(run)
+            if reason in results.LIMITS:
+                run.current["title"] = f"Stopped at {reason}"
         # A single attempt may cover several identities. Charge it only once, in its original run.
         costs = [{"identities": row["identities"], "tokens": row["failed_tokens"]}
                  for row in run.candidates if row.get("run_id", run.id) == run.id and "failed_tokens" in row
@@ -933,7 +1288,7 @@ class RunManager:
         message = err.get("message", "")
         if err.get("type") == "PartialRanking":
             return self._partial_ranking_error()
-        if err.get("type") == "ProviderFailure" and message.startswith("run_token_budget:"):
+        if err.get("type") in ("ApplicationLimit", "ProviderFailure") and message.startswith("run_token_budget:"):
             return {"code": "run_token_budget", "message": run.redactor.clean(message),
                     "hint": "Review token usage before starting another run."}
         if err.get("type") == "ClassifyProvidersDegraded":

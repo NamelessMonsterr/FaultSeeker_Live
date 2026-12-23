@@ -500,6 +500,7 @@
     }
   }
 
+  const limitStop = (run) => ['candidate_token_budget', 'candidate_time_budget', 'run_token_budget'].includes(run?.summary?.stop_reason || run?.stop_reason);
   const BADGE = { running: 'IN PROGRESS', completed: 'COMPLETE', failed: 'FAILED', cancelled: 'CANCELLED', interrupted: 'INTERRUPTED' };
 
   function applyRun(data) {
@@ -513,7 +514,7 @@
     $('run-title').textContent = `Analyzing ${shortHash(run.txn_hash)}`;
     document.title = `${run.state === 'running' ? 'Analyzing' : 'Run'} ${shortHash(run.txn_hash)} | FaultSeeker`;
     $('running').dataset.state = run.state;
-    document.querySelector('.running-badge').textContent = BADGE[run.state] || run.state.toUpperCase();
+    document.querySelector('.running-badge').textContent = limitStop(run) ? 'STOPPED' : BADGE[run.state] || run.state.toUpperCase();
     $('active-task').textContent = run.current.title;
     $('active-description').textContent = run.current.description;
     renderStepper(run.stages);
@@ -638,6 +639,10 @@
     try {
       const r = await api(`/api/runs/${id}/result`);
       if (r.ok) { renderReport(r.data, { runId: id }); return; }
+      if (r.status === 503 && r.data?.error?.code === 'history_loading') {
+        setTimeout(() => { if (location.hash === `#result/${id}`) showResult(id); }, 2000);
+        return;
+      }
       const meta = await api(`/api/runs/${id}`);
       if (meta.ok && meta.data.run.state !== 'completed') { location.replace(`#run/${id}`); return; }
       notify((r.data && r.data.error && r.data.error.message) || 'This report is not available.', { kind: 'error' });
@@ -708,6 +713,7 @@
   // Two axes: execution (was every candidate analyzed) and evidence (did what the model saw suffice). Never conflated.
   function evidenceFact(c) {
     if (!c || c.status === 'no_candidates' || !isCount(c.analyzed) || typeof c.evidence_limited !== 'boolean') return null;   // unknown is not "adequate"
+    if (c.stop_reason && !c.analyzed) return null;
     if (c.evidence_limited !== true) return ['Evidence', 'Adequate'];
     const parts = [];
     if (isCount(c.reduced_count) && c.reduced_count) parts.push(`${c.reduced_count} reduced to fit the input budget`);
@@ -727,18 +733,19 @@
       h('ul', { class: 'function-rows' }, rows.map((f) => {
         const li = h('li', { class: 'function-row', dataset: { execution: f.execution, evidence: f.evidence } },
           h('span', { class: 'mono', text: `${f.function}${f.address ? ' ' + f.address.slice(0, 8) + '…' + f.address.slice(-4) : ''}` }),
-          h('span', { class: 'tag', text: EXEC_LABEL[f.execution] }),
+          h('span', { class: 'tag', text: f.stop_reason ? 'Unanalysed' : EXEC_LABEL[f.execution] }),
           h('span', { class: 'tag', text: EVID_LABEL[f.evidence] }));
         (Array.isArray(f.reductions) ? f.reductions : []).forEach((r) => {
           li.append(h('p', { class: 'muted reduction', text: `${r.action === 'omitted' ? 'Omitted' : 'Shortened'} in ${r.step}: ${r.section} (${r.tier}), ${r.original_bytes} → ${r.kept_bytes} bytes` }));
         });
-        if (f.failure) li.append(h('p', { class: 'muted reduction', text: `Failure: ${f.failure}` }));
+        if (f.failure) li.append(h('p', { class: 'muted reduction', text: f.stop_reason ? `Stopped at ${f.stop_reason}` : `Failure: ${f.failure}` }));
         return li;
       })));
     if (limited) node.open = true;
     return node;
   }
   function emptyRankingText(c) {
+    if (limitStop(c)) return `Stopped at ${c.stop_reason}. Unanalysed candidate: ${c.stopped_at}.`;
     if (c && c.status === 'no_candidates') return 'No candidate functions were found in this transaction, so nothing was analyzed.';
     if (c && c.limited === true && isCount(c.analyzed) && isCount(c.omitted_count)) {
       return `No function was flagged among the ${c.analyzed} analyzed. ${c.omitted_count} candidate${c.omitted_count === 1 ? ' was' : 's were'} not analyzed, so this is not a clean result.`;
@@ -754,11 +761,13 @@
     clear(box);
     const capture = data.kind === 'capture' || opts.capture;
     const chain = data.chain;
-    const title = `${shortHash(data.transaction_hash)} on ${chainLabel(chain)}`;
+    const stop = limitStop(data.run) ? data.run : data.coverage;
+    const title = limitStop(stop) ? `Stopped at ${stop.stop_reason} · ${stop.stopped_at}`
+      : `${shortHash(data.transaction_hash)} on ${chainLabel(chain)}`;
     document.title = `Report ${shortHash(data.transaction_hash)} | FaultSeeker`;
 
     const actions = h('div', { class: 'actions' });
-    if (opts.runId) {
+    if (opts.runId && data.run?.raw_available !== false) {
       actions.append(h('a', { class: 'secondary', href: `/api/runs/${opts.runId}/result?download=raw`, download: '', text: 'Download JSON' }));
     } else if (capture) {
       actions.append(h('button', { type: 'button', class: 'secondary', text: 'Download JSON', onclick: () => {
@@ -786,6 +795,7 @@
       ['Transaction', explorerLink('tx', chain, data.transaction_hash)],
       ['Network', chainLabel(chain)],
       !capture && run.model ? ['Model', (modelInfo(run.model) || { label: run.model }).label] : null,
+      run.token_basis && run.token_basis !== 'none' ? ['Tokens', `${run.tokens_total} (${run.token_basis})`] : null,
       ['Completed', data.timestamp ? fmtDate(data.timestamp) : (run.finished_at ? fmtDate(run.finished_at) : '—')],
       !capture ? ['Duration', fmtDuration(data.duration)] : null,
       stats.functions_to_inspect != null ? ['Functions inspected', String(stats.functions_to_inspect)] : null,
@@ -835,18 +845,26 @@
   }
 
   /* ---------- history ---------- */
-  async function showHistory() {
-    showView('history');
+  async function showHistory(refresh = false) {
+    const token = state.pollToken;
+    if (!refresh) showView('history');
     const list = $('history-list');
-    clear(list);
-    list.append(h('p', { class: 'hint', text: 'Loading recent runs…' }));
+    if (!refresh) {
+      clear(list);
+      list.append(h('p', { class: 'hint', text: 'Loading recent runs…' }));
+    }
     try {
       const r = await api('/api/runs');
       if (!r.ok) throw new Error('history');
+      if (currentView !== 'history' || token !== state.pollToken) return;
       renderHistory(r.data.runs);
+      if (r.data.recovering || r.data.runs.some((run) => run.state === 'running')) {
+        if (!r.data.runs.length) list.textContent = 'Checking saved run history…';
+        setTimeout(() => { if (currentView === 'history' && token === state.pollToken) showHistory(true); }, r.data.recovering ? 2000 : 10000);
+      }
     } catch (_) {
       clear(list);
-      notify('Could not load recent runs.', { kind: 'error', actions: [{ label: 'Retry', onClick: showHistory }] });
+      notify('Could not load recent runs.', { kind: 'error', actions: [{ label: 'Retry', onClick: () => showHistory() }] });
     }
   }
 
@@ -861,14 +879,16 @@
     const now = Date.now() / 1000;
     for (const run of runs) {
       let sub;
-      if (run.state === 'completed' && run.summary) {
+      if (limitStop(run)) sub = `Stopped at ${run.summary.stop_reason} · ${run.summary.stopped_at}`;
+      else if (run.state === 'completed' && run.summary) {
         sub = `${run.summary.findings} ranked ${run.summary.findings === 1 ? 'function' : 'functions'}` + (run.summary.top_function ? ` · top: ${run.summary.top_function}` : '');
       } else if (run.state === 'running') sub = 'In progress';
       else sub = (run.error && run.error.message) || (run.state === 'cancelled' ? 'Cancelled before it finished' : '');
+      if (run.resume_from) sub += ` · Continued from ${run.resume_from}`;
       list.append(h('button', { type: 'button', class: 'history-row', onclick: () => { location.hash = run.state === 'completed' ? `#result/${run.id}` : `#run/${run.id}`; } },
         h('span', { class: 'hash', text: run.txn_hash }),
         h('span', { class: 'meta' }, h('span', { class: 'pill', text: (chainInfo(run.chain) || { short: run.chain }).short }),
-          h('span', { class: 'pill', dataset: { tone: tone[run.state] || '' }, text: (BADGE[run.state] || run.state).toUpperCase() })),
+          h('span', { class: 'pill', dataset: { tone: limitStop(run) ? 'warn' : tone[run.state] || '' }, text: limitStop(run) ? 'STOPPED' : (BADGE[run.state] || run.state).toUpperCase() })),
         h('span', { class: 'sub', text: [timeAgo(now - run.created_at), (modelInfo(run.model) || { label: run.model }).label, sub].filter(Boolean).join(' · ') })));
     }
   }

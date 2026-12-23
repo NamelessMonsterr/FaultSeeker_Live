@@ -1,13 +1,13 @@
 """Off-box run records: one JSON file per run in a private GitHub repository.
 
 The instance has no persistent disk, so a container restart takes data/runs with it. A record
-that matters has to leave the box. This module is deliberately small and best-effort: a failed
-push is logged and never touches the run.
+that matters has to leave the box. Run ownership changes use the observed file revision.
+A worker with history enabled must publish its claim before doing paid work.
 
 Environment:
   FAULTSEEKER_HISTORY_TOKEN  a token with contents:write on the repository (required to push)
-  FAULTSEKER..._REPO         "owner/name"; defaults to the private run-history repository
-  FAULTSEEKER_HISTORY_FLUSH_SECONDS  how often a long run flushes (default 300)
+  FAULTSEEKER_HISTORY_REPO   "owner/name"; defaults to the private run-history repository
+  FAULTSEEKER_HISTORY_FLUSH_SECONDS  minimum interval between periodic run updates
 """
 import base64
 import json
@@ -53,7 +53,23 @@ def _current_sha(path: str, token: str) -> str:
         raise
 
 
-def push(document: dict, run_id: str) -> bool:
+def inventory():
+    """List both records and snapshots without the Contents directory's 1,000-entry limit."""
+    tree = _request(f"{API}/repos/{repo()}/git/trees/HEAD?recursive=1", _token(), "GET")
+    if tree.get("truncated"):
+        raise ValueError("Incomplete history tree")
+    return {entry["path"]: entry["sha"] for entry in tree["tree"]
+            if entry.get("type") == "blob" and entry["path"].startswith("runs/")}
+
+
+def _content(body, token):
+    # Contents omits inline data above 1 MiB. Resolve the exact blob, never a new HEAD.
+    if body.get("encoding") == "none":
+        body = _request(f"{API}/repos/{repo()}/git/blobs/{body['sha']}", token, "GET")
+    return base64.b64decode(body["content"]).decode("utf-8")
+
+
+def push(document: dict, run_id: str, *, expected_sha=None, owned=False) -> bool:
     """Write one run record to the repository, replacing the previous version of that run."""
     token = os.environ.get("FAULTSEEKER_HISTORY_TOKEN", "").strip()
     if not token:
@@ -63,7 +79,16 @@ def push(document: dict, run_id: str) -> bool:
         "message": f"run {run_id}: {document.get('state', 'unknown')} at {document.get('current_stage', '')}".strip(),
         "content": base64.b64encode(json.dumps(document, indent=1).encode("utf-8")).decode("ascii"),
     }
-    sha = _current_sha(path, token)
+    if expected_sha is not None:
+        sha = expected_sha  # empty means create only, including deterministic continuations
+    elif owned:
+        current = _request(f"{API}/repos/{repo()}/contents/{path}", token, "GET")
+        previous = json.loads(_content(current, token))
+        if previous.get("owner") != document["owner"] or previous.get("state") != "running":
+            return False
+        sha = current["sha"]
+    else:
+        sha = _current_sha(path, token)
     if sha:
         body["sha"] = sha
     try:
@@ -115,7 +140,7 @@ def fetch_record(run_id: str):
         return None
     try:
         body = _request(f"{API}/repos/{repo()}/contents/{record_path(run_id)}", token, "GET")
-        return json.loads(base64.b64decode(body.get("content", "")).decode("utf-8", "replace"))
+        return json.loads(_content(body, token))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
@@ -133,7 +158,7 @@ def fetch_candidates(run_id: str):
         return None
     try:
         body = _request(f"{API}/repos/{repo()}/contents/{candidates_path(run_id)}", token, "GET")
-        return base64.b64decode(body.get("content", "")).decode("utf-8", "replace")
+        return _content(body, token)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
@@ -150,6 +175,8 @@ def document(run) -> dict:
     stages = meta.get("stages") or []
     reached = [s for s in stages if s.get("status") != "pending"]
     return {
+        **{k: meta.get(k) for k in ("key_source", "rpc_mode", "only_candidates", "token_basis",
+                                     "owner", "lease_until", "continue_after_restart", "stop_reason")},
         "id": meta.get("id"), "txn_hash": meta.get("txn_hash"), "chain": meta.get("chain"),
         "model": meta.get("model"), "provider": meta.get("provider"), "state": meta.get("state"),
         "created_at": meta.get("created_at"), "finished_at": meta.get("finished_at"),

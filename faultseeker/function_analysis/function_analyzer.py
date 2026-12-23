@@ -6,6 +6,7 @@ import math
 import os
 import re
 import signal
+import sys
 import threading
 import networkx as nx
 from copy import deepcopy
@@ -1681,6 +1682,12 @@ hat node's children, which is exactly
         awaiting_retry = set(getattr(self, 'retry_records', {})) - set(self.attempted_function_memo)
         failed = sorted(selected.intersection(self.unresolved_failures) - awaiting_retry)
         pending = sorted(selected - set(self.examined_function_memo) - set(failed))
+        recorded = getattr(self, '_limit_stops', {})
+        limits = {i: recorded[i] for i in failed if i in recorded}
+        stop = getattr(self, 'review_stop', None)
+        if limits and not stop:
+            first = next(iter(limits))
+            stop = dict(stop_reason=limits[first], stopped_at=first, remaining_candidates=len(pending))
         omitted = sorted(universe - selected)
         analyzed = [i for i in selected if i in self.examined_function_memo]
         limited = bool(omitted or failed or pending)
@@ -1698,7 +1705,7 @@ hat node's children, which is exactly
             'status': 'no_candidates' if not universe else ('limited' if limited else 'complete'),
             'limited': limited, 'candidates': len(universe), 'selected': len(selected), 'analyzed': len(analyzed),
             'resume_at': getattr(self, 'resume_at', None), 'pending': pending,
-            **(self.review_stop if getattr(self, 'review_stop', None) else {}),
+            **(stop or {}), 'limit_stops': limits,
             'omitted': omitted, 'failed': failed, 'selection_rejected': self.selection_rejected,
             'narrowing_disabled': os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on'),
             'selection_replies_ignored': self.selection_replies_ignored,
@@ -1740,6 +1747,8 @@ hat node's children, which is exactly
                 record['reason'] = stop.replace('_', ' ') + ', awaiting resume'
             if execution == 'failed':
                 record['failure'] = str(self.unresolved_failures[identity])[:300]
+                if identity in getattr(self, '_limit_stops', {}):
+                    record['stop_reason'] = self._limit_stops[identity]
             if execution == 'omitted':
                 key = next((k for k in self.narrowed_out if self._identity(*self._split_function_key(k)) == identity), None)
                 record['reason'] = self.narrowed_out.get(key, 'not selected for analysis') if key else 'not selected for analysis'
@@ -1865,6 +1874,7 @@ hat node's children, which is exactly
         self._provider_streak = 0
         self._verdict_scores = {}
         self._terminal_gaps = set()
+        self._limit_stops = {}
         self._retry_at = {}
         self.local_failures = set()
         self.selection_plan = None
@@ -1880,6 +1890,9 @@ hat node's children, which is exactly
         self.unresolved_failures = {}
         self.narrowed_out = {}                      # candidate key -> why it was not analysed (never silent)
         self._carry_load()
+        if os.getenv("FAULTSEEKER_REQUIRE_CARRY") == "1" and (
+                not self.resumed_from or self.resumed_from["skipped_lines"]):
+            raise RuntimeError("Verified candidate checkpoint could not be loaded")
         analyze_all = os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on')
         selected_functions = list(self.functions_to_be_inspected)
         plan = self.selection_plan
@@ -2276,7 +2289,8 @@ time.time(),
             with open(carry_out, 'a', encoding='utf-8') as fh:
                 fh.write(str(line).rstrip('\n') + '\n')
         except OSError:
-            pass
+            if os.getenv("FAULTSEEKER_CHECKPOINT_ACK") == "1":
+                raise SystemExit("Could not preserve inherited checkpoint")
 
     def _carry_append(self, record):
         """Append one finished candidate to this run's record file, so a restart costs that candidate at most."""
@@ -2292,7 +2306,11 @@ time.time(),
             self.candidates_done = getattr(self, 'candidates_done', 0) + 1
             print(f"         [candidates] {self.candidates_done} recorded "
                   f"({'analysed' if record['ok'] else 'failed'}, {record['tokens']} tokens)", flush=True)
+            if os.getenv("FAULTSEEKER_CHECKPOINT_ACK") == "1" and sys.stdin.readline() != "ok\n":
+                raise SystemExit("Candidate checkpoint was not acknowledged")
         except Exception as exc:                       # noqa: BLE001 - losing the record costs time, never the run
+            if os.getenv("FAULTSEEKER_CHECKPOINT_ACK") == "1":
+                raise SystemExit("Candidate checkpoint failed") from exc
             print(f"         ! could not write the candidate record ({type(exc).__name__}): a restart would lose this run",
                   flush=True)
 
@@ -2300,12 +2318,14 @@ time.time(),
     def _is_budget_reason(reason):
         """True when a recorded failure was the candidate's own wall-clock budget ending."""
         text = str(reason or '').lower()
-        return 'wall-clock budget' in text or 'wall-clock' in text and 'budget' in text
+        return 'candidate_time_budget' in text or 'wall-clock budget' in text or 'wall-clock' in text and 'budget' in text
 
     @staticmethod
     def _is_provider_reason(reason):
         """True when a recorded failure was the provider failing, not the analysis concluding."""
         text = str(reason or '').lower()
+        if any(k in text for k in FunctionAnalyzer._LIMITS):
+            return False
         return ('providerfailure' in text or 'provider failure' in text
                 or 'provider call failed' in text or 'providertimeout' in text)
 
@@ -2351,6 +2371,17 @@ time.time(),
                     or record.get('chain') != getattr(self, 'chain', '')):
                 skipped += 1
                 continue
+            limit = record.get('stop_reason')
+            if limit not in self._LIMITS:
+                # Older snapshots stored the exception class as a prefix.
+                detail = str(record.get('reason')).removeprefix('ProviderFailure: ')
+                limit = detail.split(':', 1)[0]
+            if limit in self._LIMITS:
+                record['reason'] = str(record['reason']).removeprefix('ProviderFailure: ')
+                record['stop_reason'] = limit
+                line = json.dumps(record)
+                self.__dict__.setdefault('_terminal_gaps', set()).update(identities)
+                self.__dict__.setdefault('_limit_stops', {}).update(dict.fromkeys(identities, limit))
             if record.get('local_error'):
                 self.__dict__.setdefault('local_failures', set()).update(identities)
             if record.get('plan'):
@@ -2514,6 +2545,8 @@ time.time(),
         for identity in identities:
             if identity not in self.attempted_function_memo:
                 self.attempted_function_memo.append(identity)
+        for identity in identities:
+            getattr(self, '_limit_stops', {}).pop(identity, None)
         self._current_identities = list(identities)
         self.empty_verdict = self.last_assessment = None
         self.__dict__.setdefault('reduction_log', {})
@@ -2534,7 +2567,9 @@ time.time(),
 
         def persist(ok, reason):
             record = self._candidate_record(identities, ok, reason, tokens_spent() - tokens_at_start)
-            record.update(token_limit=ledger.limit, wall_limit_seconds=wall_limit,
+            if terminal in self._LIMITS:
+                record['stop_reason'] = terminal
+            record.update(token_basis=ledger.basis, token_limit=ledger.limit, wall_limit_seconds=wall_limit,
                           elapsed_seconds=round(_agent_module.monotonic() - started, 3),
                           unconfirmed_reserve=ledger.reserved)
             record['failed_attempts'] = failed_attempts
@@ -2619,7 +2654,7 @@ time.time(),
                     self._function_analysis_init()
                     check_token_limits()
                     if _agent_module.monotonic() - started >= wall_limit:
-                        raise ProviderFailure('candidate_time_budget', 'candidate_time_budget')
+                        raise _agent_module.ApplicationLimit('candidate_time_budget', 'candidate_time_budget')
                     self._record_evidence_gaps()
                     if remaining_seconds() <= 0:
                         raise ProviderFailure("deadline", "candidate wall-clock budget ended")
@@ -2627,15 +2662,20 @@ time.time(),
                 self.resume_at = identities[0]
                 break
             except Exception as exc:  # noqa: BLE001 - model/tool failures are per-candidate
-                last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
+                kind = exc.kind if isinstance(exc, ProviderFailure) else getattr(exc, 'provider_kind', None)
+                if kind in self._LIMITS:
+                    last_detail = scrub_error(str(exc)) if isinstance(exc, _agent_module.ApplicationLimit) else kind
+                elif _agent_module.monotonic() - started >= wall_limit:
+                    last_detail = f'candidate_time_budget: {wall_limit}s ceiling'
+                else:
+                    last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
                 failed_attempts.append({"model": model, "attempt": counts[model], "timeout_seconds": timeout,
                                         "reason": last_detail, "tokens": tokens_spent() - before})
                 left = remaining_seconds()
                 if self._segment_expired() or (left is not None and left <= 1):
                     self.resume_at = identities[0]
                     break
-                kind = exc.kind if isinstance(exc, ProviderFailure) else getattr(exc, 'provider_kind', None)
-                if kind in ('candidate_token_budget', 'run_token_budget', 'candidate_time_budget'):
+                if kind in self._LIMITS:
                     terminal = kind
                     break
                 if _agent_module.monotonic() - started >= wall_limit:
@@ -2703,6 +2743,8 @@ time.time(),
                 if identity in getattr(self, 'retry_records', {}):
                     self.attempted_function_memo.remove(identity)
             return 'run budget reached'
+        if terminal in self._LIMITS:
+            self.__dict__.setdefault('_limit_stops', {}).update(dict.fromkeys(identities, terminal))
         if terminal:
             self.__dict__.setdefault('_terminal_gaps', set()).update(identities)
             if terminal == 'candidate_time_budget':
@@ -2736,11 +2778,12 @@ time.time(),
         return last_detail
 
     # Preserve classification of provider failures carried from earlier runs.
+    _LIMITS = ('candidate_token_budget', 'candidate_time_budget', 'run_token_budget')
     _PROVIDER_FAILURE_MARKERS = ('Provider failure on every lane', 'ProviderFailure', 'provider returned null content', 'provider returned an empty')
 
     def _provider_caused(self, detail) -> bool:
         text = str(detail or '')
-        return any(marker in text for marker in self._PROVIDER_FAILURE_MARKERS)
+        return not any(k in text for k in self._LIMITS) and any(marker in text for marker in self._PROVIDER_FAILURE_MARKERS)
 
     def _raise_if_unresolved_failures(self):
         """Name every candidate that could not be analyzed, and let the run finish.
