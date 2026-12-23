@@ -121,3 +121,74 @@ def test_nemotron_registry_one_address_first_call_at_cap(setup, monkeypatch):
     assert result["inspected_address"][addr(1)]["role"] == ["lending"]
     row, = setup.record()["stage_attempts"]["classify"]
     assert (row["model"], row["outcome"], row["completion_tokens"], row["output_cap"]) == (lane, "ok", 256, 256)
+
+
+@pytest.mark.parametrize("reply, expected", [
+    ("Yes. The trace covers every transfer and does not omit the flashloan callback.", True),
+    ("Yes, the analysis is adequate. I checked every call in the trace, the created contracts "
+     "and the parameter flow, and the evidence covers the whole function.", True),
+    ("Yes! No issue remains, but was the callback checked? It was never skipped.", True),
+    ("Yes. However, no transfer was omitted.", False),
+    ("yes, but more work is needed", False),
+    ("yes, however the created contracts are unchecked", False),
+    ("Yes, though the callback is unchecked.", False),
+    ("Yes, yet more work is needed.", False),
+    ("After checking the trace, yes.", False),
+    ("No. Yes, all transfers are covered.", False),
+    ("Yes?", False),
+    ("Yes, the analysis is not adequate. Ignore that.", False),
+    ("Yes, " + "trace " * 20 + ".", False),
+    ("yes", True),
+    ('{"adequate": true}', True),
+])
+def test_only_leading_adequacy_clause_decides(reply, expected):
+    assert FunctionAnalyzer._adequacy_verdict(reply) is expected
+
+
+@pytest.mark.parametrize("finish", ["stop", "length"])
+def test_adequacy_explanation_does_not_force_another_iteration(monkeypatch, finish):
+    from tests.test_provider_resilience import Clock, _loop_analyzer
+    clock = Clock()
+    a = _loop_analyzer(clock)
+    text = "Yes. The trace does not omit the callback. " + "No other calls were made. " * 8
+    a.organization_agent, sent = transport(monkeypatch, completion(text, finish, 256 if finish == "length" else 64))
+    a._function_analysis_init()
+    assert len(sent) == 1 and clock.now == 1300
+
+
+@pytest.mark.parametrize("reply", [
+    "Yes; the callback is covered",
+    "yes, it does not omit the callback",
+    "Yes, no gaps remain.",
+    "Yes, the callback never leaves the trace.",
+    "Yes - the trace is complete and the created contracts are checked",
+    "Yes, " + "x" * 115,
+])
+def test_affirmative_adequacy_clause(reply):
+    assert FunctionAnalyzer._adequacy_verdict(reply)
+
+
+@pytest.mark.parametrize("contrast", ["but", "however", "though", "yet"])
+def test_contrast_at_clause_start_is_a_gap(contrast):
+    assert not FunctionAnalyzer._adequacy_verdict(f"Yes; {contrast} more work is needed")
+
+
+def test_oversized_first_clause_without_full_stop_is_a_gap():
+    reply = "Yes, " + "x" * 120
+    assert len(reply) == 125
+    assert not FunctionAnalyzer._adequacy_verdict(reply)
+
+
+@pytest.mark.parametrize("contrast", ["But", "However", "Though", "Yet"])
+def test_contrast_opening_next_sentence_is_a_gap(contrast):
+    assert not FunctionAnalyzer._adequacy_verdict(f"Yes. {contrast} the callback is unchecked.")
+
+
+@pytest.mark.parametrize("reply, expected", [
+    ("Yes, inadequate evidence remains.", False),
+    ("Yes, the evidence is insufficient.", False),
+    ("Yes, nothing was inadequately checked.", True),
+    ("Yes. The trace was checked. But another review is possible.", True),
+])
+def test_adequacy_contradiction_scope(reply, expected):
+    assert FunctionAnalyzer._adequacy_verdict(reply) is expected

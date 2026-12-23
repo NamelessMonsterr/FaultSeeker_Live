@@ -902,17 +902,27 @@ class FunctionAnalyzer:
 
     @staticmethod
     def _adequacy_verdict(reply):
-        """A bare answer or a single, short, unqualified confirmation."""
+        """Check the leading answer and the opening of the next sentence."""
         if not isinstance(reply, str):
             return False
         text = reply.strip()
-        if len(text) > 96:
-            return False
-        if re.match(r"yes(?:$|[,.!:\s-])", text, re.I):
-            return not re.search(r"\b(?:yes|no|not|never|but|however|incomplete|inadequate|"
-                                 r"insufficient|uncertain|maybe|unsure|cannot|unless)\b|\?",
-                                 text[3:], re.I)
-        if re.match(r"no\b", text, re.I):
+        if re.match(r"yes(?:$|[,.!;:\s-])", text, re.I):
+            end = re.search(r"[.!?\r\n]", text)
+            if end and end.group() == "?":
+                return False
+            clause = (text[:end.start()] if end else text).rstrip()
+            if len(clause) > 120:
+                return False
+            # A second bare answer is ambiguous. "No gaps remain" is explanatory.
+            if re.fullmatch(r"yes[,;:\s-]+(?:yes|no)", clause, re.I):
+                return False
+            if re.search(r"\b(?:not\s+adequate|inadequate|insufficient)\b", clause, re.I):
+                return False
+            contrast = r"\s*(?:but|however|though|yet)\b"
+            if end and re.match(contrast, text[end.end():], re.I):
+                return False
+            return not re.search(r"(?:^|[,;:-])" + contrast, clause[3:], re.I)
+        if not text.startswith(("{", "```")):
             return False
         try:
             value = json.loads(AbstractAgent._unfence(text))
