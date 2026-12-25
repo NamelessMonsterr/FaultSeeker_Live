@@ -270,9 +270,21 @@ class ContractDownloader:
             # The cache is versioned: a parse that predates modifiers and state variables would silently answer
             # 'source not found' for the exact guard the analysis asks about.
             path = os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}_{self.PARSE_VERSION}.json')
+            cached = None
             if os.path.exists(path):
-                with open(path, 'r', encoding='utf-8') as f:
-                    output[address.lower()] = json.load(f)
+                try:
+                    with open(path, 'r', encoding='utf-8') as f:
+                        cached = json.load(f)
+                except (OSError, ValueError):
+                    cached = None
+                if not cached:
+                    # An empty parse on disk is a failed lookup frozen into the cache: every later run reads it back as
+                    # 'no source' without asking either service again, so one bad fetch silences that contract for the
+                    # life of the container. Treat it as no cache at all and look again.
+                    print(f'cached source for {address}[{self.chain}] is empty: looking it up again', flush=True)
+                    cached = None
+            if cached:
+                output[address.lower()] = cached
             else:
                 self.get_source_code(self.chain, address, self.output_dir)
                 # self.process_log(self.chain, address, self.output_dir)

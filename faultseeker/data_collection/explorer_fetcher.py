@@ -8,12 +8,18 @@ Returns the number of .sol files written.
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Optional
 
 TIMEOUT = 30
+# See source_fetcher: a rate limit or a server error is not an answer about the contract, so it is retried briefly
+# instead of being frozen into "no source" for the address.
+RETRY_STATUS = (429, 500, 502, 503, 504)
+ATTEMPTS = 3
+BACKOFF = (1.0, 3.0)
 DEFAULT_URL = "https://api.etherscan.io/v2/api"
 
 
@@ -32,13 +38,21 @@ def _base() -> str:
 def _get(params: dict):
     url = _base() + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "faultseeker/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return json.loads(resp.read())
-    except urllib.error.HTTPError as exc:
-        raise ExplorerUnavailable(f"Etherscan V2 answered HTTP {exc.code}")
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
-        raise ExplorerUnavailable(f"Etherscan V2 could not be reached ({type(getattr(exc, 'reason', exc)).__name__})")
+    for attempt in range(ATTEMPTS):
+        last = attempt + 1 == ATTEMPTS
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRY_STATUS and not last:
+                time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                continue
+            raise ExplorerUnavailable(f"Etherscan V2 answered HTTP {exc.code}")
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            if not last:
+                time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                continue
+            raise ExplorerUnavailable(f"Etherscan V2 could not be reached ({type(getattr(exc, 'reason', exc)).__name__})")
 
 
 def _safe_join(root: str, rel: str) -> Optional[str]:

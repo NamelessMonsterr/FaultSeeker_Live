@@ -5,11 +5,17 @@ the implementation's files too. Only the standard library is used. Returns the n
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from typing import Optional
 
 TIMEOUT = 30
+# A rate limit or a server error is the service asking us to come back, not an answer about the contract. Retrying a
+# couple of times keeps one refusal from freezing "no source" for that address for the rest of the run.
+RETRY_STATUS = (429, 500, 502, 503, 504)
+ATTEMPTS = 3
+BACKOFF = (1.0, 3.0)
 
 
 class SourceUnavailable(Exception):
@@ -18,15 +24,23 @@ class SourceUnavailable(Exception):
 
 def _get(url: str):
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "faultseeker/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return json.loads(resp.read())
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return None
-        raise SourceUnavailable(f"Sourcify answered HTTP {exc.code}")
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
-        raise SourceUnavailable(f"Sourcify could not be reached ({type(getattr(exc, 'reason', exc)).__name__})")
+    for attempt in range(ATTEMPTS):
+        last = attempt + 1 == ATTEMPTS
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            if exc.code in RETRY_STATUS and not last:
+                time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                continue
+            raise SourceUnavailable(f"Sourcify answered HTTP {exc.code}")
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            if not last:
+                time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                continue
+            raise SourceUnavailable(f"Sourcify could not be reached ({type(getattr(exc, 'reason', exc)).__name__})")
 
 
 def _safe_join(root: str, rel: str) -> Optional[str]:
@@ -62,12 +76,24 @@ def _etherscan_sources(chain_id: int, address: str):
     base = os.environ.get("FAULTSEEKER_ETHERSCAN_URL", "https://api.etherscan.io/v2/api").rstrip("/")
     url = (f"{base}?chainid={int(chain_id)}&module=contract&action=getsourcecode"
            f"&address={address}&apikey={key}")
-    try:
-        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "faultseeker/1.0"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            payload = json.loads(resp.read())
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
-        raise SourceUnavailable(f"Etherscan could not be reached ({type(getattr(exc, 'reason', exc)).__name__})")
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "faultseeker/1.0"})
+    payload = None
+    for attempt in range(ATTEMPTS):
+        last = attempt + 1 == ATTEMPTS
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                payload = json.loads(resp.read())
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRY_STATUS and not last:
+                time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                continue
+            raise SourceUnavailable(f"Etherscan answered HTTP {exc.code}")
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            if not last:
+                time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                continue
+            raise SourceUnavailable(f"Etherscan could not be reached ({type(getattr(exc, 'reason', exc)).__name__})")
     rows = payload.get("result") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         return None, None
