@@ -1,0 +1,99 @@
+"""The candidate's own source must be in its context whether or not the model asks for it.
+
+Source used to reach a candidate only when the model asked for it in a step. On the live service that meant a
+candidate whose model never asked was analysed without source and then stopped by the adequacy check as
+"source_unavailable" - run e0b857f14fb44840 lost transfer@0x6b175474 exactly that way, with no lookup ever recorded.
+
+Pinned here: the prefetch runs before the analysis, puts the source into the initial prompt, keeps it available to
+later steps, and reports a genuine absence honestly instead of pretending the source is present.
+"""
+import networkx as nx
+import pytest
+
+from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer
+
+ADDRESS = "0x6b175474e89094c44da98b954eedeac495271d0f"
+IDENTITY = f"transfer@{ADDRESS}"
+SOURCE = "function transfer(address dst, uint wad) external returns (bool) { return transferFrom(msg.sender, dst, wad); }"
+
+
+def _bare():
+    a = object.__new__(FunctionAnalyzer)
+    a.fundflow_analysis = {'balance_change': {}}
+    a.txn_seq = {'address_calls': {}}
+    a.address_relation = nx.Graph()
+    a._retrieved_sources = set()
+    return a
+
+
+def test_the_source_is_fetched_before_the_analysis_and_reaches_the_prompt(monkeypatch):
+    a = _bare()
+    monkeypatch.setattr(a, '_retrieve_source_code',
+                        lambda address, function: [{'path': './Dai.sol', 'source_code': SOURCE}])
+
+    section = a._prefetch_candidate_source([IDENTITY])
+
+    assert IDENTITY in section, "the candidate's source should be held for its analysis"
+    assert IDENTITY in a._retrieved_sources, "a fetched source must count as retrieved evidence"
+    parts = a._prefetched_source_parts([IDENTITY])
+    assert parts and SOURCE in parts[0].text, "the source text must be in the initial prompt"
+
+
+def test_the_downloader_is_asked_when_the_store_has_nothing(monkeypatch):
+    """The store only answers for addresses the ranking queued; a candidate outside it must still be looked up."""
+    a = _bare()
+    monkeypatch.setattr(a, '_retrieve_source_code', lambda address, function: [])
+    monkeypatch.setattr(a, '_source_from_downloader',
+                        lambda address, function: [{'path': './Dai.sol', 'source_code': SOURCE}])
+
+    section = a._prefetch_candidate_source([IDENTITY])
+
+    assert IDENTITY in section
+    assert a._prefetched_source_parts([IDENTITY])[0].text == SOURCE
+
+
+def test_no_source_is_reported_missing_not_invented(monkeypatch):
+    a = _bare()
+    monkeypatch.setattr(a, '_retrieve_source_code', lambda address, function: [])
+    monkeypatch.setattr(a, '_source_from_downloader', lambda address, function: [])
+
+    section = a._prefetch_candidate_source([IDENTITY])
+
+    assert section == {}, "nothing was found, so nothing is claimed"
+    assert IDENTITY not in a._retrieved_sources
+    assert a._prefetched_source_parts([IDENTITY]) == []
+
+
+def test_a_lookup_that_raises_is_a_gap_not_a_crash(monkeypatch):
+    a = _bare()
+
+    def boom(address, function):
+        raise RuntimeError("downloader exploded")
+
+    monkeypatch.setattr(a, '_retrieve_source_code', boom)
+    monkeypatch.setattr(a, '_source_from_downloader', boom)
+
+    assert a._prefetch_candidate_source([IDENTITY]) == {}
+
+
+def test_later_steps_see_the_prefetched_source(monkeypatch):
+    a = _bare()
+    monkeypatch.setattr(a, '_retrieve_source_code', lambda address, function: [])
+    a._prefetched_source = {IDENTITY: [{'path': './Dai.sol', 'source_code': SOURCE}]}
+
+    related = a._retrieve_related_info(ADDRESS, 'transfer')
+
+    assert related.get('function_source_code'), "the related-info view must carry the prefetched source"
+    assert related['function_source_code'][0]['source_code'] == SOURCE
+
+
+def test_the_source_is_released_after_the_candidate(monkeypatch):
+    a = _bare()
+    a._prefetched_source = {IDENTITY: [{'path': './Dai.sol', 'source_code': SOURCE}]}
+    a._candidate_index = 0
+    a._memory_line = lambda label: None
+    monkeypatch.setattr(a, '_run_candidate_impl', lambda identities, label, budget_raised=False: 'done')
+
+    a._run_candidate([IDENTITY], 'transfer')
+
+    assert a._prefetched_source == {}, "512 MiB box: one candidate's source must not outlive its verdict"
