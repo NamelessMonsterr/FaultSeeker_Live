@@ -1256,12 +1256,13 @@ hat node's children, which is exactly
    1.2 Summary of the relation with other addresses - (completed)
    1.3 Retrieve the source code of the function call - (completed)
 '''
-        parts = self._template_parts(prompt, {
+        prompt = self._fit_prompt(
+            self.reasoning_agent,
+            self._template_parts(prompt, {
                 'task_tree': (initial_task_tree, 'history'),
                 'current_understanding': (str(self.understanding_result), 'history'),
-                'function_call_info_summary': self._dict_parts(self.function_call_info_summary, 'candidate evidence')})
-        parts.extend(self._prefetched_source_parts(getattr(self, '_current_identities', None)))
-        prompt = self._fit_prompt(self.reasoning_agent, parts, 'analysis init')
+                'function_call_info_summary': self._dict_parts(self.function_call_info_summary, 'candidate evidence')}),
+            'analysis init')
         self.task_tree = self._read_task_tree(prompt)
         logging.info(f"Function call info summary: {json.dumps(self.function_call_info_summary)}")
         logging.info(f"Current understanding: {self.understanding_result}")
@@ -1434,72 +1435,6 @@ hat node's children, which is exactly
                 return self._retrieve_source_code(implementation, function_name)
         return output
 
-    def _prefetch_candidate_source(self, identities):
-        """The candidate's own function source, fetched before its analysis starts.
-
-        Source used to reach a candidate only when the model asked for it in a step, so a candidate whose model never
-        asked was analysed without source and then stopped by the adequacy check as source_unavailable. Fetch it here,
-        one candidate at a time, and keep only that candidate's entries: the box is 512 MiB and a chain's worth of
-        contracts does not fit in it.
-        """
-        section = {}
-        for identity in identities or []:
-            identity = str(identity)
-            function, _, address = identity.rpartition('@')
-            if not function or not self._is_address(address):
-                continue
-            entries = []
-            try:
-                entries = self._retrieve_source_code(address, function) or []
-            except Exception:                                  # noqa: BLE001 - a source lookup never fails a candidate
-                entries = []
-            if not self._has_source_text(entries):
-                try:
-                    entries = self._source_from_downloader(address, function) or []
-                except Exception:                              # noqa: BLE001 - a failed lookup is reported, never raised
-                    entries = []
-            usable = [entry for entry in entries if self._has_source_text([entry])]
-            if usable:
-                section[identity] = usable
-                self.__dict__.setdefault('_retrieved_sources', set()).add(identity)
-        self._prefetched_source = section
-        if section:
-            print(f"         source fetched before analysis: {len(section)} of {len(list(identities or []))} candidate(s)", flush=True)
-        return section
-
-    @staticmethod
-    def _has_source_text(entries):
-        return any(isinstance(entry, dict) and str(entry.get('source_code') or '').strip() for entry in entries or [])
-
-    def _source_from_downloader(self, address, function_name):
-        """One address's function source straight from the downloader.
-
-        The store answers only for addresses the ranking queued, so a candidate outside that list would otherwise never
-        be looked up at all; this is the same lookup, made for this one address.
-        """
-        address = str(address).strip().lower()
-        parsed = ContractDownloader(self.analysis_result.chain, [address]).run() or {}
-        by_name = parsed.get(address) or {}
-        out = []
-        for info in (by_name.get(function_name) or []):
-            if isinstance(info, dict) and str(info.get('content') or '').strip():
-                out.append({'path': info.get('path'), 'source_code': info['content']})
-        return out
-
-    def _release_prefetched_source(self):
-        """Drop the candidate's source once its verdict is recorded: the box must not accumulate contracts."""
-        self._prefetched_source = {}
-
-    def _prefetched_source_parts(self, identities):
-        """The prefetched source as prompt parts, so it is in the model's context from the first step."""
-        parts = []
-        section = getattr(self, '_prefetched_source', None) or {}
-        for identity in identities or []:
-            for entry in section.get(str(identity)) or []:
-                parts.append(Part(f"source code of {identity} ({entry.get('path') or 'downloaded'})",
-                                  entry.get('source_code') or '', 'source'))
-        return parts
-
     def _retrieve_related_info(self, address, function_name):
         output = {}
         related_balance_change = {}
@@ -1523,11 +1458,6 @@ hat node's children, which is exactly
         if relations_with_other_addresses:
             output['relations_with_other_addresses(i.e., sender, receiver, function)'] = relations_with_other_addresses
         function_source_code = self._retrieve_source_code(address, function_name)
-        if not function_source_code:
-            # Fetched before the analysis started (see _prefetch_candidate_source): the candidate's own source is
-            # evidence whether or not the model thought to ask for it in a step.
-            function_source_code = (getattr(self, '_prefetched_source', None) or {}).get(
-                self._identity(function_name, address)) or []
         if function_source_code:
             output['function_source_code'] = function_source_code
         return output
@@ -2603,7 +2533,6 @@ time.time(),
         try:
             return self._run_candidate_impl(identities, label, budget_raised)
         finally:
-            self._release_prefetched_source()
             self._memory_line(f"after ({label})")
 
     @token_budget('candidate')
@@ -2619,7 +2548,6 @@ time.time(),
         for identity in identities:
             getattr(self, '_limit_stops', {}).pop(identity, None)
         self._current_identities = list(identities)
-        self._prefetch_candidate_source(identities)
         self.empty_verdict = self.last_assessment = None
         self.__dict__.setdefault('reduction_log', {})
 
