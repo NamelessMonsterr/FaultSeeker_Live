@@ -348,8 +348,13 @@ class ContractInfoStore(Mapping):
         """One address: from the cache when it is there, otherwise a download that writes the cache."""
         path = self._cache_path(address)
         data = self._read(path)
-        if data is not None:
+        if data:
             return data
+        if data is not None:
+            # An empty parse on disk is a failed lookup frozen into the cache. Returning it here is what kept a
+            # contract source-less for the life of the container: the downloader below never ran, no lookup was
+            # recorded, and every later run read the same empty entry back. Treat it as no cache and look again.
+            print(f'cached source for {address}[{self.chain}] is empty: looking it up again', flush=True)
         result = self.downloader(self.chain, [address], output_dir=self.output_dir, cache_dir=self.cache_dir).run()
         data = self._read(path)
         if data is None:

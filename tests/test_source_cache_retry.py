@@ -141,3 +141,59 @@ def test_etherscan_retries_a_server_error_then_succeeds(monkeypatch):
 
     assert len(seen) == 2
     assert payload["result"][0]["ContractName"] == "A"
+
+
+def test_the_store_refetches_when_its_cache_holds_an_empty_parse(tmp_path, monkeypatch):
+    """The store's own cache read is the layer that actually starved the run.
+
+    ContractInfoStore._load returned a cached {} without ever calling the downloader, so a contract whose first
+    lookup failed stayed source-less for the life of the container: no download, no lookup recorded, no log line.
+    """
+    from faultseeker.data_collection.contract_downloader import ContractInfoStore
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / f"{ADDRESS}_eth_{ContractDownloader.PARSE_VERSION}.json").write_text("{}", encoding="utf-8")
+    calls = []
+
+    class FakeDownloader:
+        PARSE_VERSION = ContractDownloader.PARSE_VERSION
+
+        def __init__(self, chain, addresses, output_dir=None, cache_dir=None):
+            self.chain, self.addresses, self.cache_dir = chain, addresses, cache_dir
+
+        def run(self):
+            calls.append(self.addresses[0])
+            data = {"transfer": [{"path": "./A.sol", "start_line": 1, "end_line": 2, "content": "function transfer() {}"}]}
+            with open(os.path.join(self.cache_dir, f"{self.addresses[0]}_{self.chain}_{self.PARSE_VERSION}.json"),
+                      "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            return {self.addresses[0]: data}
+
+    store = ContractInfoStore("eth", [ADDRESS], cache_dir=str(cache), downloader=FakeDownloader)
+    assert store[ADDRESS], "an empty cached parse must not answer for the contract"
+    assert calls == [ADDRESS], "the downloader has to run when the cache is empty"
+
+
+def test_the_store_still_uses_a_populated_cache(tmp_path):
+    from faultseeker.data_collection.contract_downloader import ContractInfoStore
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    cached = {"transfer": [{"path": "./A.sol", "start_line": 1, "end_line": 2, "content": "function transfer() {}"}]}
+    (cache / f"{ADDRESS}_eth_{ContractDownloader.PARSE_VERSION}.json").write_text(json.dumps(cached), encoding="utf-8")
+    calls = []
+
+    class FakeDownloader:
+        PARSE_VERSION = ContractDownloader.PARSE_VERSION
+
+        def __init__(self, *a, **k):
+            pass
+
+        def run(self):
+            calls.append(1)
+            return {}
+
+    store = ContractInfoStore("eth", [ADDRESS], cache_dir=str(cache), downloader=FakeDownloader)
+    assert store[ADDRESS] == cached
+    assert calls == [], "a populated cache must not cost a download"
