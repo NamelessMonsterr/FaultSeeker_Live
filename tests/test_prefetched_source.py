@@ -97,3 +97,38 @@ def test_the_source_is_released_after_the_candidate(monkeypatch):
     a._run_candidate([IDENTITY], 'transfer')
 
     assert a._prefetched_source == {}, "512 MiB box: one candidate's source must not outlive its verdict"
+
+
+def test_a_failed_lookup_is_recorded_with_its_reason(monkeypatch, capsys):
+    """A prefetch that finds nothing must say why on the run's own log: a silent empty section is undiagnosable."""
+    a = _bare()
+
+    def _boom(address, function):
+        raise RuntimeError("Sourcify answered HTTP 429")
+
+    monkeypatch.setattr(a, '_retrieve_source_code', _boom)
+    monkeypatch.setattr(a, '_source_from_downloader', _boom)
+
+    section = a._prefetch_candidate_source([IDENTITY])
+
+    assert section == {}
+    assert 'RuntimeError: Sourcify answered HTTP 429' in a._prefetch_failures[IDENTITY]
+    printed = capsys.readouterr().out
+    assert 'prefetch' in printed and 'RuntimeError: Sourcify answered HTTP 429' in printed
+    assert '0 of 1 candidate(s)' in printed
+
+
+def test_an_unparseable_identity_is_reported_not_silently_dropped(capsys):
+    a = _bare()
+
+    assert a._prefetch_candidate_source(["transfer@not-an-address"]) == {}
+    assert 'not a parseable function@address' in capsys.readouterr().out
+
+
+def test_a_fetched_source_counts_in_the_provenance_report():
+    """sources_used used to count only the store's own mapping, which a prefetched source never enters."""
+    a = _bare()
+    a.contract_info = {}
+    a._retrieved_sources = {IDENTITY, "approve@0x0000000000000000000000000000000000000001"}
+
+    assert a.source_provenance_report()['sources_used'] == 2

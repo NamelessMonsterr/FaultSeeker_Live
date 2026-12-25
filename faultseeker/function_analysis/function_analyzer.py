@@ -1447,16 +1447,20 @@ hat node's children, which is exactly
             identity = str(identity)
             function, _, address = identity.rpartition('@')
             if not function or not self._is_address(address):
+                print(f"         prefetch {identity}: not a parseable function@address, skipped", flush=True)
                 continue
             entries = []
             try:
                 entries = self._retrieve_source_code(address, function) or []
-            except Exception:                                  # noqa: BLE001 - a source lookup never fails a candidate
+                print(f"         prefetch {identity}: store path returned {len(entries)} entr{'y' if len(entries) == 1 else 'ies'}", flush=True)
+            except Exception as exc:                           # noqa: BLE001 - a source lookup never fails a candidate
+                self._note_prefetch_failure(identity, 'store', exc)
                 entries = []
             if not self._has_source_text(entries):
                 try:
                     entries = self._source_from_downloader(address, function) or []
-                except Exception:                              # noqa: BLE001 - a failed lookup is reported, never raised
+                except Exception as exc:                       # noqa: BLE001 - a failed lookup is reported, never raised
+                    self._note_prefetch_failure(identity, 'downloader', exc)
                     entries = []
             usable = [entry for entry in entries if self._has_source_text([entry])]
             if usable:
@@ -1465,7 +1469,20 @@ hat node's children, which is exactly
         self._prefetched_source = section
         if section:
             print(f"         source fetched before analysis: {len(section)} of {len(list(identities or []))} candidate(s)", flush=True)
+        else:
+            # No source for this candidate. Say why on the run's own log: the failure of a lookup is the one thing that
+            # cannot be recovered from the report afterwards, and a silent empty section is what made the last two
+            # canaries undiagnosable.
+            reasons = getattr(self, '_prefetch_failures', {}) or {}
+            detail = '; '.join(f"{k}: {v}" for k, v in reasons.items()) or 'no source returned'
+            print(f"         source fetched before analysis: 0 of {len(list(identities or []))} candidate(s) ({detail})", flush=True)
         return section
+
+    def _note_prefetch_failure(self, identity, stage, exc):
+        """Record why a prefetch did not produce source, on the run's own log."""
+        reason = f"{stage} lookup failed: {type(exc).__name__}: {str(exc)[:200]}"
+        self.__dict__.setdefault('_prefetch_failures', {})[str(identity)] = reason
+        print(f"         prefetch {identity} {reason}", flush=True)
 
     @staticmethod
     def _has_source_text(entries):
@@ -1832,8 +1849,17 @@ hat node's children, which is exactly
         """How many contracts' source the analysis actually used. Every source comes from a CURRENT-state lookup (Sourcify or the
         explorer API), never one pinned to the transaction's block, so the report states that as evidence uncertainty."""
         info = getattr(self, 'contract_info', None) or {}
-        used = sum(1 for value in info.values() if value) if isinstance(info, dict) else 0
-        return {'sources_used': used, 'pinned_to_transaction_block': False}
+        addresses = set()
+        if isinstance(info, dict):
+            # A plain dict is already in memory, so reading it costs nothing. The run's store is a lazy mapping that
+            # downloads an address on first read, so it is never iterated here.
+            addresses.update(str(a).lower() for a, value in info.items() if value)
+        # A prefetched or step-fetched source is a source the analysis used, even when the store never held that address.
+        for identity in getattr(self, '_retrieved_sources', ()) or ():
+            address = str(identity).rpartition('@')[2].strip().lower()
+            if address:
+                addresses.add(address)
+        return {'sources_used': len(addresses), 'pinned_to_transaction_block': False}
 
     def source_lookup_report(self, limit=50):
         """What the contract-source lookups reported for the candidate addresses (cause or uncertainty; never a credential)."""
