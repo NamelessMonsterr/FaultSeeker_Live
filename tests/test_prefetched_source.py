@@ -144,3 +144,53 @@ def test_a_prefetched_source_still_counts_after_the_attempt_clears_its_own_set(m
     a._retrieved_sources = set()          # what _run_candidate_impl does before each attempt
 
     assert a.source_provenance_report()['sources_used'] == 1
+
+
+SENECA_ADDRESS = "0x65c210c59b43eb68112b7a4f75c8393c36491f06"
+SENECA_IDENTITY = f"performOperations@{SENECA_ADDRESS}"
+
+
+def _with_candidate(a, function, address, has_source_in_summary=False):
+    a.function_call_info_summary = {
+        'pattern': [{'function': function, 'address': address}],
+        'function_call_related_info': {
+            f"{function}::{address}": {'function_source_code': SOURCE if has_source_in_summary else ''}},
+    }
+    return a
+
+
+def test_a_camel_case_candidate_sees_its_prefetched_source():
+    """Seneca run 544a16ae stopped performOperations@0x65c210... as source_unavailable with the source in hand:
+    the retrieved set had been lower-cased whole, so `performOperations@...` was compared against `performoperations@...`.
+    """
+    a = _with_candidate(_bare(), 'performOperations', SENECA_ADDRESS)
+    a._prefetched_source = {SENECA_IDENTITY: [{'path': './Chamber.sol', 'source_code': SOURCE}]}
+
+    context = a._candidate_context()
+
+    assert context == [(f"performOperations_{SENECA_ADDRESS}", True)], \
+        "a camelCase function's source must match its own candidate"
+
+
+def test_a_camel_case_candidate_sees_its_step_fetched_source():
+    a = _with_candidate(_bare(), 'transferFrom', SENECA_ADDRESS)
+    a._retrieved_sources = {f"transferFrom@{SENECA_ADDRESS}"}
+
+    assert a._candidate_context() == [(f"transferFrom_{SENECA_ADDRESS}", True)]
+
+
+def test_the_address_case_does_not_matter_but_the_function_case_does():
+    """Addresses arrive in more than one case from the explorer, trace and source APIs; function names do not."""
+    a = _with_candidate(_bare(), 'performOperations', SENECA_ADDRESS)
+    a._prefetched_source = {f"performOperations@{SENECA_ADDRESS.upper().replace('0X', '0x')}": [{'source_code': SOURCE}]}
+
+    assert a._candidate_context() == [(f"performOperations_{SENECA_ADDRESS}", True)]
+    assert FunctionAnalyzer._source_key('Foo@0xAbC') == 'Foo@0xabc'
+    assert FunctionAnalyzer._source_key('foo@0xAbC') != FunctionAnalyzer._source_key('Foo@0xAbC')
+
+
+def test_a_differently_cased_function_is_not_credited():
+    a = _with_candidate(_bare(), 'foo', SENECA_ADDRESS)
+    a._prefetched_source = {f"Foo@{SENECA_ADDRESS}": [{'source_code': SOURCE}]}
+
+    assert a._candidate_context() == [(f"foo_{SENECA_ADDRESS}", False)]
