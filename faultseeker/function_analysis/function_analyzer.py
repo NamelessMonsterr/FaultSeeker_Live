@@ -2706,6 +2706,11 @@ time.time(),
         retry_at = self.__dict__.setdefault('_retry_at', {})
         queue = list(lanes or [])
         format_retries = 0 if budget_raised else self.MAX_CANDIDATE_ATTEMPTS - 1
+        # A candidate that has actually spent tokens gets at most ONE further attempt. Two lanes and their in-place
+        # retries used to add up to four, so a candidate that could not converge in fifteen minutes got a second full
+        # run and stopped on the token budget having produced nothing. Instant provider refusals (429, no tokens) still
+        # fall through to the next lane, because they cost nothing.
+        real_attempts = 0
         while True:
             left = remaining_seconds()
             if self._segment_expired() or (left is not None and left <= 1):
@@ -2788,6 +2793,12 @@ time.time(),
                     last_detail = scrub_error(f"{type(exc).__name__}: {exc}")
                 failed_attempts.append({"model": model, "attempt": counts[model], "timeout_seconds": timeout,
                                         "reason": last_detail, "tokens": tokens_spent() - before})
+                if tokens_spent() - before >= 1000:      # an attempt that really ran, not a refused call
+                    real_attempts += 1
+                if real_attempts >= 2:
+                    # The cap: a candidate gets one retry after an attempt that spent tokens, and no more.
+                    terminal = terminal or 'candidate_attempt_cap'
+                    break
                 left = remaining_seconds()
                 if self._segment_expired() or (left is not None and left <= 1):
                     self.resume_at = identities[0]
