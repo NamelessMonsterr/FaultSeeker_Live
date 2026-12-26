@@ -659,16 +659,29 @@ class FunctionAnalyzer:
             for address, info in (s.get('address_related_info') or {}).items():
                 out.append((f"{s['function']}_{address}", bool(isinstance(info, dict) and info.get('function_source_code'))))
         seen, unique = set(), []
-        retrieved = {str(i).strip().lower() for i in (getattr(self, '_retrieved_sources', ()) or ())}
-        retrieved.update(str(k).strip().lower() for k in (getattr(self, '_prefetched_source', None) or {}))
-        cited = {str(i).strip().lower() for i in (getattr(self, '_cited_sources', ()) or ())}
+        retrieved = {self._source_key(i) for i in (getattr(self, '_retrieved_sources', ()) or ())}
+        retrieved.update(self._source_key(k) for k in (getattr(self, '_prefetched_source', None) or {}))
+        cited = {self._source_key(i) for i in (getattr(self, '_cited_sources', ()) or ())}
         for identifier, has_source in out:
             if identifier not in seen:
                 seen.add(identifier)
                 name, _, address = identifier.rpartition('_')
-                key = f"{name}@{str(address).strip().lower()}"
+                key = self._source_key(f"{name}@{address}")
                 unique.append((identifier, has_source or key in retrieved or key in cited))
         return unique
+
+    @staticmethod
+    def _source_key(identity):
+        """`function@address` with only the address normalised, for matching a source to the candidate that needs it.
+
+        The whole identity used to be lower-cased here, which erased the case of the function name. Solidity names are
+        case-sensitive, so every camelCase candidate read as source-less: Seneca run 544a16ae stopped
+        performOperations@0x65c210... and transferFrom@0xb05cab... as source_unavailable while both sources were in the
+        retrieved set - `performOperations@...` against `performoperations@...` never matched. Addresses are lower-cased
+        because the same address is written in more than one case by the explorer, trace and source APIs.
+        """
+        name, _, address = str(identity).strip().rpartition('@')
+        return f"{name}@{address.strip().lower()}"
 
     def _record_evidence_gaps(self):
         for identity in (getattr(self, '_current_identities', None) or []):
