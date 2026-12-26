@@ -412,8 +412,7 @@ class FunctionAnalyzer:
             retrieved_source_code = self._retrieve_source_code(address, function_name)
             if any(isinstance(item, dict) and str(item.get('source_code') or '').strip()
                    for item in retrieved_source_code or []):
-                self.__dict__.setdefault('_retrieved_sources', set()).add(
-                    self._identity(function_name, address))
+                self._mark_source_used(self._identity(function_name, address))
             fallback = ('no source code found, proceed to other analysis for other functions'
                         if isinstance(raw_source, dict) else 'no source code found, proceed to other analysis')
             source_code[f'{function_name}_{address}'] = retrieved_source_code if retrieved_source_code else fallback
@@ -1471,7 +1470,7 @@ hat node's children, which is exactly
             usable = [entry for entry in entries if self._has_source_text([entry])]
             if usable:
                 section[identity] = usable
-                self.__dict__.setdefault('_retrieved_sources', set()).add(identity)
+                self._mark_source_used(identity)
         self._prefetched_source = section
         if section:
             print(f"         source fetched before analysis: {len(section)} of {len(list(identities or []))} candidate(s)", flush=True)
@@ -1489,6 +1488,16 @@ hat node's children, which is exactly
         reason = f"{stage} lookup failed: {type(exc).__name__}: {str(exc)[:200]}"
         self.__dict__.setdefault('_prefetch_failures', {})[str(identity)] = reason
         print(f"         prefetch {identity} {reason}", flush=True)
+
+    def _mark_source_used(self, identity):
+        """Record that this candidate's source reached the analysis.
+
+        _retrieved_sources is per attempt and is cleared before every attempt, so a prefetched source lost its mark
+        the moment the attempt started. The ever-set survives the whole run, which is what the provenance report counts.
+        """
+        identity = str(identity)
+        self.__dict__.setdefault('_retrieved_sources', set()).add(identity)
+        self.__dict__.setdefault('_sources_used_ever', set()).add(identity)
 
     @staticmethod
     def _has_source_text(entries):
@@ -1861,6 +1870,10 @@ hat node's children, which is exactly
             # downloads an address on first read, so it is never iterated here.
             addresses.update(str(a).lower() for a, value in info.items() if value)
         # A prefetched or step-fetched source is a source the analysis used, even when the store never held that address.
+        for identity in (getattr(self, '_sources_used_ever', ()) or ()):
+            address = str(identity).rpartition('@')[2].strip().lower()
+            if address:
+                addresses.add(address)
         for identity in getattr(self, '_retrieved_sources', ()) or ():
             address = str(identity).rpartition('@')[2].strip().lower()
             if address:

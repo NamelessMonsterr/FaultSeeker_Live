@@ -132,3 +132,15 @@ def test_a_fetched_source_counts_in_the_provenance_report():
     a._retrieved_sources = {IDENTITY, "approve@0x0000000000000000000000000000000000000001"}
 
     assert a.source_provenance_report()['sources_used'] == 2
+
+
+def test_a_prefetched_source_still_counts_after_the_attempt_clears_its_own_set(monkeypatch):
+    """_retrieved_sources is cleared at the start of every attempt, so the report needs the run-long mark."""
+    a = _bare()
+    a.contract_info = {}
+    monkeypatch.setattr(a, '_retrieve_source_code',
+                        lambda address, function: [{'path': './Dai.sol', 'source_code': SOURCE}])
+    a._prefetch_candidate_source([IDENTITY])
+    a._retrieved_sources = set()          # what _run_candidate_impl does before each attempt
+
+    assert a.source_provenance_report()['sources_used'] == 1
