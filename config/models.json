@@ -19,7 +19,8 @@
       "type": "openai_compatible",
       "base_url_env": "CODEX_PROXY_BASE_URL",
       "api_key_env": "CODEX_PROXY_API_KEY",
-      "key_validation": "models_list"
+      "key_validation": "models_list",
+      "requests_per_minute": 8
     },
     "mercury": {
       "label": "Inception Mercury",
