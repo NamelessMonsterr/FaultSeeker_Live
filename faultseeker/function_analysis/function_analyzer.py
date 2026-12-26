@@ -660,14 +660,15 @@ class FunctionAnalyzer:
             for address, info in (s.get('address_related_info') or {}).items():
                 out.append((f"{s['function']}_{address}", bool(isinstance(info, dict) and info.get('function_source_code'))))
         seen, unique = set(), []
+        retrieved = {str(i).strip().lower() for i in (getattr(self, '_retrieved_sources', ()) or ())}
+        retrieved.update(str(k).strip().lower() for k in (getattr(self, '_prefetched_source', None) or {}))
+        cited = {str(i).strip().lower() for i in (getattr(self, '_cited_sources', ()) or ())}
         for identifier, has_source in out:
             if identifier not in seen:
                 seen.add(identifier)
                 name, _, address = identifier.rpartition('_')
-                identity = self._identity(name, address)
-                fetched = identity in getattr(self, '_retrieved_sources', ())
-                cited = identity in getattr(self, '_cited_sources', ())
-                unique.append((identifier, has_source or fetched or cited))
+                key = f"{name}@{str(address).strip().lower()}"
+                unique.append((identifier, has_source or key in retrieved or key in cited))
         return unique
 
     def _record_evidence_gaps(self):
@@ -1313,6 +1314,11 @@ hat node's children, which is exactly
                         break
                     context = self._candidate_context()
                     if context and not any(has_source for _, has_source in context):
+                        # Name both sides on the run's own log: a candidate whose source was fetched and still reads as
+                        # missing is an identifier mismatch, and the two sets are what show it.
+                        print(f"         [source] no source matched for {[i for i, _ in context]}; "
+                              f"retrieved={sorted(str(i) for i in (getattr(self, '_retrieved_sources', ()) or ()))[:4]} "
+                              f"prefetched={sorted((getattr(self, '_prefetched_source', None) or {}))[:4]}", flush=True)
                         stopped = 'source_unavailable'
                         break
 
