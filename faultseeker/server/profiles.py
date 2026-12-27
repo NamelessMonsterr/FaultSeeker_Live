@@ -28,6 +28,11 @@ PROFILES = {
         # candidates stops during ranking and the report reads "Stopped at run_token_budget" with unranked findings;
         # with it the candidate phase ends early, the ranking completes, and the coverage line names what it cost.
         "FAULTSEEKER_RUN_RESERVE_TOKENS": "50000",
+        # One lane only. The fallback lane (gemini-3.8-flash) answered 503 "high demand" on every attempt in runs
+        # 44390043a1 and c664b521, and those retries cost 151k and 168k tokens out of a candidate's own budget, which
+        # starved the candidates that came after. A candidate that times out here stops and reports instead of paying
+        # for a lane that is already failing.
+        "FAULTSEEKER_ANALYSIS_FALLBACK_MODELS": "",
     },
     # Named explicitly so a caller can say it out loud; it sets nothing, so the defaults stand.
     "evidence": {},
