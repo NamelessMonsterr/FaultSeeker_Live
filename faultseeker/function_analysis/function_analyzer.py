@@ -1989,6 +1989,56 @@ hat node's children, which is exactly
             self.unresolved_failures[identity] = reason
         self._carry_append(self._candidate_record(identities, False, reason, 0))
 
+    # -- candidate order ---------------------------------------------------------------------------------------
+    def _candidate_order(self, selected_functions, implementation_candidates):
+        """Order the three candidate groups so a named candidate is attempted FIRST, and record the order used.
+
+        FAULTSEEKER_FIRST_CANDIDATES names candidates (`function@address`, comma separated). It reorders and nothing
+        else: every candidate is still attempted, in the same three groups, and coverage still says what the budget
+        cut. A group holding a named candidate runs before the other groups, and inside each group the named ones come
+        first; everything else keeps its order.
+
+        Why: run 9d5071bca9f744a7 reached the candidate that carries the verdict (performOperations@0x45e1...) with 4.5
+        seconds of run budget left, after two other candidates had spent the cap. Order is a budget decision, so the
+        candidate whose verdict matters should meet the budget first.
+        """
+        first = set()
+        for raw in (os.environ.get('FAULTSEEKER_FIRST_CANDIDATES') or '').split(','):
+            raw = raw.strip()
+            if not raw:
+                continue
+            # Only the address is case-insensitive: Solidity names are not (`Foo` and `foo` are different functions).
+            name, _, address = raw.partition('@')
+            first.add(self._identity(name, address) if address else raw)
+        self.first_candidates = first
+        patterns = list(self.repeated_patterns)
+        selected = list(selected_functions)
+        implementation = list(implementation_candidates)
+
+        def pattern_identities(pattern):
+            return [self._identity(c['function'], c.get('address'))
+                    for c in (pattern.get('pattern') or []) if c.get('function')]
+
+        def selected_identity(key):
+            return self._identity(*self._split_function_key(key))
+
+        if first:
+            # Stable sorts: without a named candidate every list keeps exactly the order it had before this existed, so
+            # nothing about an ordinary run changes.
+            patterns.sort(key=lambda p: 0 if first.intersection(pattern_identities(p)) else 1)
+            selected.sort(key=lambda f: 0 if selected_identity(f) in first else 1)
+            implementation.sort(key=lambda i: 0 if i in first else 1)
+        groups = [
+            ('pattern', patterns, lambda items: bool(items) and bool(first.intersection(pattern_identities(items[0])))),
+            ('implementation', implementation, lambda items: bool(items) and items[0] in first),
+            ('selected', selected, lambda items: bool(items) and selected_identity(items[0]) in first),
+        ]
+        groups.sort(key=lambda group: 0 if group[2](group[1]) else 1)
+        self._group_order = [group[0] for group in groups]
+        if first:
+            print('candidate groups in order:', self._group_order, '| first:', sorted(first))
+        return patterns, selected, implementation, self._group_order
+
     @token_budget()
     def _review_function_calls(self):
         # The CLI may reuse the same analyzer for another transaction.
@@ -2123,169 +2173,175 @@ hat node's children, which is exactly
         self._candidate_total = total_functions
         self._candidate_index = 0
         print('repeated patterns to be analyzed:', self.repeated_patterns)
-        for repeated_pattern in self.repeated_patterns:
-            if self.resume_at:
-                break
-            group = [self._identity(f['function'], f.get('address')) for f in repeated_pattern['pattern'] if f.get('function')]
-            group = [i for i in group if self._candidate_inline_pending(i) and (not only or i in only)]
-            with self._review_item(group) as identities:
-                if not identities:
-                    continue
-                current += 1
-                print(f"         [{current}/{total_functions}] Analyzing repeated pattern...")
-                self.task_tree = ''
-                self.function_call_info_summary = {}
-                self.current_task = ''
-                self.processing_result = ''
-                self.children_call_memo_single = {}
-                if 'start_index' in repeated_pattern:
-                    del repeated_pattern['start_index']
-                if 'end_index' in repeated_pattern:
-                    del repeated_pattern['end_index']
-                self.function_call_info_summary = dict(repeated_pattern)
-                self.function_call_info_summary['pattern'] = [
-                    f for f in repeated_pattern['pattern'] if f.get('function')
-                    and self._identity(f['function'], f.get('address')) in identities]
-                function_call_related_info = {}
-                for f in self.function_call_info_summary['pattern']:
-                    if f['function']:
-                        related_info = self._retrieve_related_info(f['address'], f['function'])
-                        if related_info:
-                            self._update_children_call_memo(self._trace_children_at(f['depth']), f['function'])
-                            function_call_related_info[f"{f['function']}::{f['address']}"] = related_info
-                self.function_call_info_summary['function_call_related_info'] = function_call_related_info
-                self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-                if self._run_candidate(identities, 'repeated pattern'):
-                    continue
-                repeated_pattern['analysis_result'] = {
-                    'task_tree': self.task_tree,
-                    'function_call_info_summary': self.function_call_info_summary,
-                    'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
-                    'current_understanding': self.understanding_result
-                }
-        print('implementation functions to be analyzed (proxy -> code that runs):', implementation_candidates)
-        for identity in implementation_candidates:
-            if self.resume_at:
-                break
-            with self._review_item([identity]) as pending:
-                if not pending:
-                    continue
-                function, address = identity.rsplit('@', 1)
-                current += 1
-                print(f"         [{current}/{total_functions}] Analyzing {function} (proxy implementation)...")
-                self.task_tree = ''
-                self.function_call_info_summary = {}
-                self.current_task = ''
-                self.processing_result = ''
-                self.children_call_memo_single = {}
-                related = self._retrieve_related_info(address, function)
-                # The same shape the ranked pass builds. A summary with 'function' but no 'calls' makes the child-call
-                # readers raise KeyError('calls') and the candidate dies before its first step.
-                key = f"{function}::{address}".lower()
-                self.function_call_info_summary = {
-                    'function': function,
-                    'address': address,
-                    'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
-                    'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
-                    'function_call_related_info': {f"{function}::{address}": related} if related else {},
-                }
-                self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-                if self._run_candidate([identity], 'proxy implementation'):
-                    continue
-        print('functions with created contract in params to be analyzed:', selected_functions_with_created_contract_in_params)
-        for function in selected_functions_with_created_contract_in_params:
-            # Keys of this mapping are bare function names; an underscore is part of the name, never a separator.
-            if function not in self.address_calls_with_created_contract_in_params:
-                bare = self._split_function_key(function)[0]
-                if bare not in self.address_calls_with_created_contract_in_params:
-                    continue
-                function = bare
-            addresses = [a for a in self.address_calls_with_created_contract_in_params[function]['address']
-                         if self._candidate_inline_pending(self._identity(function, a))
-                         and (not only or self._identity(function, a) in only)]
-            if not addresses:
-                continue
-            if self.resume_at:
-                break
-            with self._review_item([self._identity(function, a) for a in addresses]) as pending:
-                if not pending:
-                    continue
-                current += 1
-                print(f"         [{current}/{total_functions}] Analyzing {function} (created contract param)...")
-                self.task_tree = ''
-                self.function_call_info_summary = {}
-                self.current_task = ''
-                self.processing_result = ''
-                # self.understanding_result = ''
-                self.children_call_memo_single = {}
-                function_name = function
-                appreance_count = self.address_calls_with_created_contract_in_params[function]['count']
-                function_calls = self.address_calls_with_created_contract_in_params[function]['calls']
-                # self._retrieve_children_calls(function_calls,function_name)
-                self.function_call_info_summary = {
-                    'function': function_name,
-                    'appreance_count': appreance_count,
-                    'calls': function_calls,
-                    'note': 'this function contains a created contract in its params'
-                }
-                address_related_info = {}
-                self.children_call_memo_single = {}
-                for address in addresses:
-                    related_info = self._retrieve_related_info(address, function_name)
-                    if related_info:
-                        self._update_children_call_memo(self._trace_children_at(function_calls[0]['depth']), function_name)
-                        address_related_info[address] = related_info
-                if address_related_info:
-                    self.function_call_info_summary['address_related_info'] = address_related_info
-                self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-                if self._run_candidate([self._identity(function, a) for a in addresses], function_name):
-                    continue
-                self.address_calls_with_created_contract_in_params[function]['analysis_result'] = {
-                    'task_tree': self.task_tree,
-                    'function_call_info_summary': self.function_call_info_summary,
-                    'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
-                    'current_understanding': self.understanding_result
-                }
-        print('functions to be analyzed:', selected_functions)
-        for function in selected_functions:
-            if function in self.functions_to_be_inspected:
-                self.task_tree = ''
-                self.function_call_info_summary = {}
-                self.current_task = ''
-                self.processing_result = ''
-                # self.understanding_result = ''
-                function_name, address = self._split_function_key(function)
-                if not self._candidate_inline_pending(self._identity(function_name, address)):
-                    continue
-                if self.resume_at:
-                    break
-                with self._review_item([self._identity(function_name, address)]) as pending:
-                    if not pending:
+        self._ordered_patterns, self._ordered_selected, self._ordered_implementation, self._group_order = (
+            self._candidate_order(selected_functions, implementation_candidates))
+        for kind in self._group_order:
+            if kind == 'pattern':
+                for repeated_pattern in self._ordered_patterns:
+                    if self.resume_at:
+                        break
+                    group = [self._identity(f['function'], f.get('address')) for f in repeated_pattern['pattern'] if f.get('function')]
+                    group = [i for i in group if self._candidate_inline_pending(i) and (not only or i in only)]
+                    with self._review_item(group) as identities:
+                        if not identities:
+                            continue
+                        current += 1
+                        print(f"         [{current}/{total_functions}] Analyzing repeated pattern...")
+                        self.task_tree = ''
+                        self.function_call_info_summary = {}
+                        self.current_task = ''
+                        self.processing_result = ''
+                        self.children_call_memo_single = {}
+                        if 'start_index' in repeated_pattern:
+                            del repeated_pattern['start_index']
+                        if 'end_index' in repeated_pattern:
+                            del repeated_pattern['end_index']
+                        self.function_call_info_summary = dict(repeated_pattern)
+                        self.function_call_info_summary['pattern'] = [
+                            f for f in repeated_pattern['pattern'] if f.get('function')
+                            and self._identity(f['function'], f.get('address')) in identities]
+                        function_call_related_info = {}
+                        for f in self.function_call_info_summary['pattern']:
+                            if f['function']:
+                                related_info = self._retrieve_related_info(f['address'], f['function'])
+                                if related_info:
+                                    self._update_children_call_memo(self._trace_children_at(f['depth']), f['function'])
+                                    function_call_related_info[f"{f['function']}::{f['address']}"] = related_info
+                        self.function_call_info_summary['function_call_related_info'] = function_call_related_info
+                        self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+                        if self._run_candidate(identities, 'repeated pattern'):
+                            continue
+                        repeated_pattern['analysis_result'] = {
+                            'task_tree': self.task_tree,
+                            'function_call_info_summary': self.function_call_info_summary,
+                            'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
+                            'current_understanding': self.understanding_result
+                        }
+            elif kind == 'implementation':
+                print('implementation functions to be analyzed (proxy -> code that runs):', self._ordered_implementation)
+                for identity in self._ordered_implementation:
+                    if self.resume_at:
+                        break
+                    with self._review_item([identity]) as pending:
+                        if not pending:
+                            continue
+                        function, address = identity.rsplit('@', 1)
+                        current += 1
+                        print(f"         [{current}/{total_functions}] Analyzing {function} (proxy implementation)...")
+                        self.task_tree = ''
+                        self.function_call_info_summary = {}
+                        self.current_task = ''
+                        self.processing_result = ''
+                        self.children_call_memo_single = {}
+                        related = self._retrieve_related_info(address, function)
+                        # The same shape the ranked pass builds. A summary with 'function' but no 'calls' makes the child-call
+                        # readers raise KeyError('calls') and the candidate dies before its first step.
+                        key = f"{function}::{address}".lower()
+                        self.function_call_info_summary = {
+                            'function': function,
+                            'address': address,
+                            'appreance_count': len((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                            'calls': list((self.tx_analysis or {}).get('function_call_loc_memo', {}).get(key) or []),
+                            'function_call_related_info': {f"{function}::{address}": related} if related else {},
+                        }
+                        self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+                        if self._run_candidate([identity], 'proxy implementation'):
+                            continue
+                print('functions with created contract in params to be analyzed:', selected_functions_with_created_contract_in_params)
+                for function in selected_functions_with_created_contract_in_params:
+                    # Keys of this mapping are bare function names; an underscore is part of the name, never a separator.
+                    if function not in self.address_calls_with_created_contract_in_params:
+                        bare = self._split_function_key(function)[0]
+                        if bare not in self.address_calls_with_created_contract_in_params:
+                            continue
+                        function = bare
+                    addresses = [a for a in self.address_calls_with_created_contract_in_params[function]['address']
+                                 if self._candidate_inline_pending(self._identity(function, a))
+                                 and (not only or self._identity(function, a) in only)]
+                    if not addresses:
                         continue
-                    current += 1
-                    print(f"         [{current}/{total_functions}] Analyzing {function_name}...")
-                    appreance_count = self.functions_to_be_inspected[function]['count']
-                    function_calls = self.functions_to_be_inspected[function]['calls']
-                    # self._retrieve_children_calls(function_calls,function_name)
-                    related_info = self._retrieve_related_info(address, function_name)
-                    self.function_call_info_summary = {
-                        'function': function_name,
-                        'address': address,
-                        'appreance_count': appreance_count,
-                        'calls': function_calls,
-                    }
-                    if related_info:
-                        self.function_call_info_summary.update(related_info)
-                    self._retrieve_chidlren_calls_memo_single(function_name,address)
-                    self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
-                    if self._run_candidate([self._identity(function_name, address)], function_name):
-                        continue
-                    self.functions_to_be_inspected[function]['analysis_result'] = {
-                        'task_tree': self.task_tree,
-                        'function_call_info_summary': self.function_call_info_summary,
-                        'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
-                        'current_understanding': self.understanding_result
-                    }
+                    if self.resume_at:
+                        break
+                    with self._review_item([self._identity(function, a) for a in addresses]) as pending:
+                        if not pending:
+                            continue
+                        current += 1
+                        print(f"         [{current}/{total_functions}] Analyzing {function} (created contract param)...")
+                        self.task_tree = ''
+                        self.function_call_info_summary = {}
+                        self.current_task = ''
+                        self.processing_result = ''
+                        # self.understanding_result = ''
+                        self.children_call_memo_single = {}
+                        function_name = function
+                        appreance_count = self.address_calls_with_created_contract_in_params[function]['count']
+                        function_calls = self.address_calls_with_created_contract_in_params[function]['calls']
+                        # self._retrieve_children_calls(function_calls,function_name)
+                        self.function_call_info_summary = {
+                            'function': function_name,
+                            'appreance_count': appreance_count,
+                            'calls': function_calls,
+                            'note': 'this function contains a created contract in its params'
+                        }
+                        address_related_info = {}
+                        self.children_call_memo_single = {}
+                        for address in addresses:
+                            related_info = self._retrieve_related_info(address, function_name)
+                            if related_info:
+                                self._update_children_call_memo(self._trace_children_at(function_calls[0]['depth']), function_name)
+                                address_related_info[address] = related_info
+                        if address_related_info:
+                            self.function_call_info_summary['address_related_info'] = address_related_info
+                        self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+                        if self._run_candidate([self._identity(function, a) for a in addresses], function_name):
+                            continue
+                        self.address_calls_with_created_contract_in_params[function]['analysis_result'] = {
+                            'task_tree': self.task_tree,
+                            'function_call_info_summary': self.function_call_info_summary,
+                            'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
+                            'current_understanding': self.understanding_result
+                        }
+            else:
+                print('functions to be analyzed:', self._ordered_selected)
+                for function in self._ordered_selected:
+                    if function in self.functions_to_be_inspected:
+                        self.task_tree = ''
+                        self.function_call_info_summary = {}
+                        self.current_task = ''
+                        self.processing_result = ''
+                        # self.understanding_result = ''
+                        function_name, address = self._split_function_key(function)
+                        if not self._candidate_inline_pending(self._identity(function_name, address)):
+                            continue
+                        if self.resume_at:
+                            break
+                        with self._review_item([self._identity(function_name, address)]) as pending:
+                            if not pending:
+                                continue
+                            current += 1
+                            print(f"         [{current}/{total_functions}] Analyzing {function_name}...")
+                            appreance_count = self.functions_to_be_inspected[function]['count']
+                            function_calls = self.functions_to_be_inspected[function]['calls']
+                            # self._retrieve_children_calls(function_calls,function_name)
+                            related_info = self._retrieve_related_info(address, function_name)
+                            self.function_call_info_summary = {
+                                'function': function_name,
+                                'address': address,
+                                'appreance_count': appreance_count,
+                                'calls': function_calls,
+                            }
+                            if related_info:
+                                self.function_call_info_summary.update(related_info)
+                            self._retrieve_chidlren_calls_memo_single(function_name,address)
+                            self.function_call_info_summary['high_appreance_count_children_calls'] = self.select_high_appreance_count_children_calls()
+                            if self._run_candidate([self._identity(function_name, address)], function_name):
+                                continue
+                            self.functions_to_be_inspected[function]['analysis_result'] = {
+                                'task_tree': self.task_tree,
+                                'function_call_info_summary': self.function_call_info_summary,
+                                'potentially_vulnerable_functions': self.potentially_vulnerable_functions,
+                                'current_understanding': self.understanding_result
+                            }
         self._run_deferred_budget_retries()
         if self.review_stop:
             next_item = self.review_stop.pop('next_candidate', self.review_stop['stopped_at'])
@@ -3124,6 +3180,10 @@ time.time(),
             "transaction_understanding": self.understanding_result,
             'functions_to_be_inspected': self.functions_to_be_inspected,
             'resumed_from': dict(self.resumed_from) if self.resumed_from else None,
+            # The order the candidates were attempted in, and who was named to go first. Ordering is a budget
+            # decision: with a cap, the candidate analysed last is the one the cap cuts.
+            'candidate_order': {'groups': getattr(self, '_group_order', None),
+                                'first': sorted(getattr(self, 'first_candidates', set()))},
         }
 
         return result
