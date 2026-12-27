@@ -123,6 +123,15 @@ def token_budget(scope="run"):
     # (27,689 in + 15,136 out) brings that to 386,077, leaving 13,923 at 400k.
     limit = _positive_limit(f"FAULTSEEKER_{scope.upper()}_TOKENS",
                             12000000 if scope == "run" else 400000)
+    if scope == "candidate":
+        # A candidate may spend only what the run has beyond the ranking reserve, so it can never dip into the share
+        # that keeps the ranking step alive. Gating the candidate's START on that number was not enough: run
+        # 44390043a1 started its third candidate with 105k left and then crossed the run cap from inside it.
+        run_ledger = current_ledger("run")
+        reserve = run_budget_reserve()
+        if run_ledger is not None and reserve:
+            spare = run_ledger.remaining() - reserve
+            limit = min(limit, max(0, spare))
     ledger = TokenLedger(scope, limit)
     token = _SPENDING.set((*_SPENDING.get(), ledger))
     try:
