@@ -8,7 +8,7 @@
   const BASE_TITLE = 'FaultSeeker | Transaction Forensics';
   const SUBMIT_HTML = 'Analyze transaction <span>→</span>';
   const FIELD_INPUT = {
-    txn_hash: 'transaction', chain: 'chain', mode: 'model',
+    txn_hash: 'transaction', chain: 'chain', mode: 'model', profile: 'profile',
     model_key: 'model-key', rpc_url: 'rpc-url', rpc_key: 'rpc-key',
   };
 
@@ -402,6 +402,7 @@
     updateKeyRequirement();             // last line of defence: a key entered for another provider is cleared, never submitted
     const payload = {
       txn_hash: $('transaction').value.trim(), chain: $('chain').value, mode: $('model').value,
+      profile: ($('profile') && $('profile').value) || 'evidence',
       model_key: $('model-key').value.trim(), rpc_url: $('rpc-url').value.trim(), rpc_key: $('rpc-key').value.trim(),
     };
     state.submitting = true;
@@ -795,6 +796,7 @@
       ['Transaction', explorerLink('tx', chain, data.transaction_hash)],
       ['Network', chainLabel(chain)],
       !capture && run.model ? ['Model', (modelInfo(run.model) || { label: run.model }).label] : null,
+      !capture && run.profile ? ['Profile', run.profile === 'demo' ? 'Demo (short limits)' : 'Evidence (full limits)'] : null,
       run.token_basis && run.token_basis !== 'none' ? ['Tokens', `${run.tokens_total} (${run.token_basis})`] : null,
       ['Completed', data.timestamp ? fmtDate(data.timestamp) : (run.finished_at ? fmtDate(run.finished_at) : '—')],
       !capture ? ['Duration', fmtDuration(data.duration)] : null,
