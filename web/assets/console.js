@@ -9,6 +9,7 @@
   const SUBMIT_HTML = 'Analyze transaction <span>→</span>';
   const FIELD_INPUT = {
     txn_hash: 'transaction', chain: 'chain', mode: 'model', profile: 'profile',
+    first_candidates: 'first-candidates',
     model_key: 'model-key', rpc_url: 'rpc-url', rpc_key: 'rpc-key',
   };
 
@@ -405,6 +406,10 @@
       profile: ($('profile') && $('profile').value) || 'evidence',
       model_key: $('model-key').value.trim(), rpc_url: $('rpc-url').value.trim(), rpc_key: $('rpc-key').value.trim(),
     };
+    // Ordering, never filtering: these candidates are attempted first and every other candidate is still attempted.
+    const firstList = ($('first-candidates') && $('first-candidates').value || '')
+      .split(',').map((v) => v.trim()).filter(Boolean);
+    if (firstList.length) payload.first_candidates = firstList;
     state.submitting = true;
     $('analyze').textContent = 'Starting…';
     validateForm();
@@ -706,6 +711,14 @@
 
   // Coverage (server-normalized): how many candidate functions were analyzed, and what an empty report can mean.
   const isCount = (n) => Number.isInteger(n) && n >= 0;
+  // A run can name candidates to be attempted first; with a run cap that is a coverage decision, so the report says it.
+  function orderFact(order) {
+    if (!order || !order.first || !order.first.length) return null;
+    const groups = (order.groups || []).join(' -> ');
+    const named = order.first.map((i) => i.replace('@', ' @ ')).join(', ');
+    return ['Analysed first', `${named}${groups ? ` (group order: ${groups})` : ''}`];
+  }
+
   function coverageFact(c) {
     if (!c || !isCount(c.candidates) || !isCount(c.analyzed)) return null;
     if (c.status === 'no_candidates') return ['Coverage', 'No candidate functions'];
@@ -801,6 +814,7 @@
       ['Completed', data.timestamp ? fmtDate(data.timestamp) : (run.finished_at ? fmtDate(run.finished_at) : '—')],
       !capture ? ['Duration', fmtDuration(data.duration)] : null,
       stats.functions_to_inspect != null ? ['Functions inspected', String(stats.functions_to_inspect)] : null,
+      orderFact(data.candidate_order),
       coverageFact(data.coverage),
       evidenceFact(data.coverage),
     ].filter(Boolean);
