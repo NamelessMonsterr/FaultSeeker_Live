@@ -28,6 +28,14 @@ def test_demo_shortens_the_request_and_the_candidate_ceiling():
     assert profiles.limits("demo")["FAULTSEEKER_CANDIDATE_TOKENS"] == int(env["FAULTSEEKER_CANDIDATE_TOKENS"])
 
 
+def test_demo_caps_the_whole_run_inside_one_proxy_window():
+    """Three candidates at 250k each would reach for 750k against a window of roughly 370-400k, so the run cap is what
+    keeps a demo from dying on a 429 mid-run. A clean partial with a coverage line is the better outcome."""
+    demo = profiles.limits("demo")
+    assert demo["FAULTSEEKER_RUN_TOKENS"] <= 350000
+    assert demo["FAULTSEEKER_RUN_TOKENS"] < 3 * demo["FAULTSEEKER_CANDIDATE_TOKENS"]
+
+
 def test_an_unknown_profile_is_refused_by_name():
     with pytest.raises(ValueError):
         profiles.normalize("turbo")
