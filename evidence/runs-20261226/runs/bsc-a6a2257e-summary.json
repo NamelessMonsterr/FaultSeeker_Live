@@ -1,0 +1,22 @@
+{
+  "run_id": "a6a2257eb3d44374",
+  "txn_hash": "0x0237855c63eb85c5f437fba5267cc869a08c58a49501e3e5ebec9990bdd97565",
+  "chain": "bsc",
+  "model": "codex-proxy-sol",
+  "profile": "demo (600s request / 1500s candidate / 250k candidate / 340k run / 50k reserve / one lane)",
+  "build": "40936aa",
+  "started": "2026-12-27T16:06 IST",
+  "duration_seconds": 1085,
+  "tokens_total": 235974,
+  "analyzed": 0,
+  "of": 1,
+  "findings": 0,
+  "report_title": "Report ready",
+  "stages": "collect done, trace done, actors done, rank done, analyze done, report done",
+  "coverage": "0 of 1 analysed; selected 1, failed 1; the absence of a finding is not evidence of safety",
+  "note": "The hash ranks a single candidate, transfer@0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82, which needs more than 235k tokens: attempt 1 used 170,951 tokens in its 750s attempt wall, attempt 2 another 64,671 before the 250k candidate ceiling stopped it. Forensics was cheap (9.6s).",
+  "candidates": [
+    {"identity": "transfer@0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82", "ok": false, "tokens": 235622, "elapsed_s": 1038, "token_limit": 250000, "wall_limit_s": 1500,
+     "attempts": [{"n": 1, "timeout_s": 750, "tokens": 170951, "reason": "candidate wall-clock budget ended"}, {"n": 2, "timeout_s": 747, "tokens": 64671, "reason": "candidate_token_budget at the 250k ceiling"}]}
+  ]
+}
