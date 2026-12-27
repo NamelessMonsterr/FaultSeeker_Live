@@ -1,0 +1,24 @@
+{
+  "run_id": "1b79ddc802fd44b9",
+  "txn_hash": "0xc310a0affe2169d1f6feec1c63dbc7f7c62a887fa48795d327d4d2da2d6b111d",
+  "chain": "eth",
+  "model": "codex-proxy-sol",
+  "profile": "demo (600s request / 1500s candidate / 250k candidate / 340k run / 50k reserve / one lane)",
+  "build": "90555b4",
+  "only_candidates": [],
+  "started": "2026-12-28T01:47 IST",
+  "duration_seconds": 1814,
+  "tokens_total": 286692,
+  "analyzed": 0,
+  "of": 52,
+  "findings": 0,
+  "report_title": "Stopped at candidate_token_budget",
+  "reproduced_26_dec_control": false,
+  "why": "The 26 Dec control 318c1a72 was a FILTERED run: only_candidates=[transfer@0x6b175474e89094c44da98b954eedeac495271d0f], 156,872 tokens, 694s, 1 of 27 selected. This run was unfiltered, so a two-candidate group (computeInterestRate@0x42ec + 03ddf252@0xe025) ran first, spent 230,774 tokens over 887s and hit the 250k candidate ceiling; everything after it got 0-6k of the remaining run budget. An unfiltered DAI run is therefore NOT a viable second demo run without a much larger run cap.",
+  "candidates_head": [
+    {"identities": ["computeInterestRate@0x42ec0eb1d2746a9f2739d7501c5d5608bde9ee89", "03ddf252@0xe025e3ca2be02316033184551d4d3aa22024d9dc"], "ok": false, "tokens": 230774, "elapsed_s": 887, "reason": "candidate_token_budget at the 250k ceiling"},
+    {"identities": ["executeOperation@0xebc29199c817dc47ba12e3f86102564d640cbf99"], "ok": false, "tokens": 38213, "elapsed_s": 153, "reason": "candidate_token_budget"},
+    {"identities": ["decimals@0x6b175474e89094c44da98b954eedeac495271d0f"], "ok": false, "tokens": 6452, "elapsed_s": 29, "reason": "candidate_token_budget"},
+    {"identities": ["transfer@0x6b175474e89094c44da98b954eedeac495271d0f"], "ok": false, "tokens": 2291, "elapsed_s": 9, "reason": "candidate_token_budget (the 26 Dec finding candidate, reached with 10,608 tokens left)"}
+  ]
+}
