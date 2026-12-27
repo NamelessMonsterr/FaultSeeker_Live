@@ -24,6 +24,10 @@ PROFILES = {
         # demo that reached for three candidates at 250k each would die on a 429 mid-run, which is worse than a clean
         # partial. 340k finishes inside one window and leaves the coverage line to say what the cap cost.
         "FAULTSEEKER_RUN_TOKENS": "340000",
+        # 50k of that cap belongs to the ranking stage and nothing else. Without it a run that spends the cap on
+        # candidates stops during ranking and the report reads "Stopped at run_token_budget" with unranked findings;
+        # with it the candidate phase ends early, the ranking completes, and the coverage line names what it cost.
+        "FAULTSEEKER_RUN_RESERVE_TOKENS": "50000",
     },
     # Named explicitly so a caller can say it out loud; it sets nothing, so the defaults stand.
     "evidence": {},
