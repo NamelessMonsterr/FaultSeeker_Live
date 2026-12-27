@@ -17,7 +17,9 @@ from faultseeker.utils.solidityParser.loc_parser import get_loc_info
         
 
 
-LOGGGING_FILE_PATH = './logs/get_source_code.log'
+from faultseeker.utils.scratch import scratch_path  # noqa: E402  (path helpers, no import cycle)
+
+LOGGGING_FILE_PATH = scratch_path('logs', 'get_source_code.log')
 os.makedirs(os.path.dirname(LOGGGING_FILE_PATH), exist_ok=True)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',filename=LOGGGING_FILE_PATH, filemode='w')
 
@@ -73,16 +75,34 @@ def _classify_lookup(outcome: dict) -> str:
     return 'unknown'
 
 
+def _contract_cache_dir() -> str:
+    """Where parsed sources are cached. Shared between runs on purpose; FAULTSEEKER_CONTRACT_CACHE moves it."""
+    return (os.environ.get('FAULTSEEKER_CONTRACT_CACHE') or './data/cache/contracts').strip() or './data/cache/contracts'
+
+
+def _write_cache(path: str, data) -> None:
+    """Write a cache entry atomically: a concurrent reader sees the whole file or no file, never half of one."""
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, 'w') as handle:
+        json.dump(data, handle, indent=4)
+    os.replace(tmp, path)
+
+
 class ContractDownloader:
     PARSE_VERSION = 2          # bump when the parsed shape changes (v2 adds modifiers, state variables, constructor)
     # address(lower) -> what each lookup reported for the contracts looked up in THIS process (never persisted, never contains a key).
     lookup_outcomes = {}
 
-    def __init__(self, chain:str, address:list, output_dir:str='./temp2', cache_dir:str='./data/cache/contracts'):
+    def __init__(self, chain:str, address:list, output_dir:str=None, cache_dir:str=None):
         self.chain = chain.lower()
         self.address = address
-        self.output_dir = output_dir
-        self.cache_dir = cache_dir
+        # Scratch is per run (two runs must never parse into the same folder); the parsed cache is shared and
+        # written atomically, because re-downloading sources spends the explorer's rate limit.
+        self.output_dir = output_dir or scratch_path('temp2')
+        self.cache_dir = cache_dir or _contract_cache_dir()
         # os.makedirs(self.output_dir, exist_ok=True)
         os.makedirs(self.cache_dir, exist_ok=True)
 
@@ -292,15 +312,15 @@ class ContractDownloader:
                 if data:
                     # Written under the SAME name run() reads, version included: an unversioned write never hit the
                     # versioned read, so every run re-downloaded and re-parsed every address from the network.
-                    with open(os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}_{self.PARSE_VERSION}.json'), 'w') as f:
-                        json.dump(data, f, indent=4)
+                    _write_cache(os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}_{self.PARSE_VERSION}.json'), data)
                 if os.path.exists(self.output_dir):
                     try:
                         shutil.rmtree(self.output_dir)
                     except Exception as e:
                         continue
-                if os.path.exists('./Implementation'):
-                    shutil.rmtree('./Implementation')
+                implementation_dir = scratch_path('Implementation')
+                if os.path.exists(implementation_dir):
+                    shutil.rmtree(implementation_dir)
                 output[address.lower()] = data
         return output
 
@@ -319,15 +339,15 @@ class ContractInfoStore(Mapping):
     whose source could not be found is remembered as empty so it is not looked up twice.
     """
 
-    def __init__(self, chain, addresses, keep=4, cache_dir='./data/cache/contracts', output_dir='./temp2',
+    def __init__(self, chain, addresses, keep=4, cache_dir=None, output_dir=None,
                  downloader=None):
         self.chain = (chain or '').lower()
         # The downloader is injected so a caller's patched class is the one used, never a second hard reference.
         self.downloader = downloader or ContractDownloader
         self.addresses = [str(a).strip().lower() for a in (addresses or []) if str(a).strip()]
         self.keep = max(1, int(keep))
-        self.cache_dir = cache_dir
-        self.output_dir = output_dir
+        self.cache_dir = cache_dir or _contract_cache_dir()
+        self.output_dir = output_dir or scratch_path('temp2')
         self._known = set(self.addresses)
         self._loaded = OrderedDict()
         self._empty = set()
