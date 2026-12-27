@@ -145,3 +145,34 @@ def test_a_candidate_is_not_started_once_the_reserve_is_all_that_is_left(monkeyp
     assert called == [], "no candidate may start with only the ranking reserve left"
     assert a._limit_stops["transfer@0x6b175474e89094c44da98b954eedeac495271d0f"] == "ranking_reserve"
     assert "reserved for ranking" in capsys.readouterr().out
+
+
+def test_a_candidate_cannot_spend_the_ranking_reserve_from_inside(monkeypatch):
+    """Gating the candidate's START was not enough: run 44390043a1 started its third candidate with 105k of the cap
+    left, above the 50k reserve, and then crossed the run cap from inside it. The candidate's own ceiling must be what
+    the run has beyond the reserve."""
+    from faultseeker.utils import agent
+
+    monkeypatch.setenv("FAULTSEEKER_RUN_RESERVE_TOKENS", "50000")
+    monkeypatch.setenv("FAULTSEEKER_CANDIDATE_TOKENS", "250000")
+    run_ledger = agent.TokenLedger("run", 200000)          # 150k above the reserve
+    token = agent._SPENDING.set((run_ledger,))
+    try:
+        with agent.token_budget("candidate") as candidate:
+            assert candidate.limit == 150000, "a candidate may not reach into the ranking reserve"
+    finally:
+        agent._SPENDING.reset(token)
+
+
+def test_without_a_reserve_the_candidate_ceiling_is_untouched(monkeypatch):
+    from faultseeker.utils import agent
+
+    monkeypatch.setenv("FAULTSEEKER_RUN_RESERVE_TOKENS", "")
+    monkeypatch.setenv("FAULTSEEKER_CANDIDATE_TOKENS", "250000")
+    run_ledger = agent.TokenLedger("run", 340000)
+    token = agent._SPENDING.set((run_ledger,))
+    try:
+        with agent.token_budget("candidate") as candidate:
+            assert candidate.limit == 250000
+    finally:
+        agent._SPENDING.reset(token)
