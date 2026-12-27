@@ -1,0 +1,24 @@
+{
+  "run_id": "3b9d6dfe29af46ef",
+  "txn_hash": "0xb61413c495fdad6114a7aa863a00b2e3c28945979a10885b12b30316ea9f072c",
+  "chain": "eth",
+  "model": "codex-proxy-sol",
+  "profile": "demo (600s request / 1500s candidate / 250k candidate / 340k run / 50k reserve / one lane)",
+  "build": "40936aa",
+  "started": "2026-12-27T15:33 IST",
+  "duration_seconds": 1360,
+  "tokens_total": 273294,
+  "analyzed": 2,
+  "of": 3,
+  "findings": 0,
+  "stop_reason": "candidate_token_budget",
+  "report_title": "Stopped at candidate_token_budget",
+  "stages": "collect done, trace done, actors done, rank done, analyze failed(1 candidate), report done",
+  "coverage": "2 of 3 analysed; unanalysed: receive{value: 401346768858404671846374}@0x47666fab8bd0ac7003bce3f5c3585383f09486e2 (candidate_token_budget)",
+  "note": "First run on the retuned demo profile after the 429 window reset. Empty verdict is the expected Bybit shape (compromised signer, contract-level nothing found), not a tool failure.",
+  "candidates": [
+    {"identity": "1163b2b0@0x1db92e2eebc8e0c075a02bea49a2935bcd2dfcf4", "ok": true, "tokens": 46711, "elapsed_s": 229},
+    {"identity": "sweepETH@0xbdd077f651ebe7f7b3ce16fe5f2b025be2969516", "ok": true, "tokens": 199540, "elapsed_s": 960},
+    {"identity": "receive{value: 401346768858404671846374}@0x47666fab8bd0ac7003bce3f5c3585383f09486e2", "ok": false, "tokens": 26162, "elapsed_s": 129, "reason": "candidate_token_budget"}
+  ]
+}
