@@ -11,12 +11,19 @@ it: each run is its own subprocess, so one run's profile can never leak into ano
 DEFAULT = "evidence"
 
 PROFILES = {
-    # 240s per request instead of the 600-900s evidence ceiling, a 150k candidate ceiling instead of 400k, and a 600s
-    # candidate wall clock instead of 1800s. Three candidates that each stall cost ~12 minutes here, not ~50.
+    # Sized from two measured runs, not from a guess. The first cut (240s / 150k / 600s) cut every candidate of run
+    # fb49ac04a1bd4905 at 150k while it was still working: 105k charged, ~50k more requested, three times over.
+    # 360s sits above the 277s a real candidate took on the evidence run; 250k sits above the ~150-160k a candidate
+    # actually needs; 900s bounds the candidate without bounding the run. One or two candidates finishing inside
+    # ~20 minutes is what a demo slot needs, and the coverage line still says what was not analysed.
     "demo": {
-        "FAULTSEEKER_ANALYSIS_SLOW_SECONDS": "240",
-        "FAULTSEEKER_CANDIDATE_TOKENS": "150000",
-        "FAULTSEEKER_CANDIDATE_SECONDS": "600",
+        "FAULTSEEKER_ANALYSIS_SLOW_SECONDS": "360",
+        "FAULTSEEKER_CANDIDATE_TOKENS": "250000",
+        "FAULTSEEKER_CANDIDATE_SECONDS": "900",
+        # The whole run, not one candidate. The proxy account allows roughly 370-400k tokens per five-hour window, so a
+        # demo that reached for three candidates at 250k each would die on a 429 mid-run, which is worse than a clean
+        # partial. 340k finishes inside one window and leaves the coverage line to say what the cap cost.
+        "FAULTSEEKER_RUN_TOKENS": "340000",
     },
     # Named explicitly so a caller can say it out loud; it sets nothing, so the defaults stand.
     "evidence": {},
