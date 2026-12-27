@@ -176,3 +176,15 @@ def test_without_a_reserve_the_candidate_ceiling_is_untouched(monkeypatch):
             assert candidate.limit == 250000
     finally:
         agent._SPENDING.reset(token)
+
+
+def test_the_demo_profile_runs_one_lane_only():
+    """The fallback lane answered 503 on every attempt in two runs and those retries cost 151k and 168k out of the
+    candidate's own budget. Demo runs use the Sol lane alone and report a timeout instead."""
+    from faultseeker.providers import load_registry
+
+    demo = profiles.env("demo")
+    assert demo["FAULTSEEKER_ANALYSIS_FALLBACK_MODELS"] == "", "an empty list means one lane, not the provider default"
+    env = {"CODEX_PROXY_BASE_URL": "https://codex.example.invalid/v1", "CODEX_PROXY_API_KEY": "k" * 20,
+           "FAULTSEEKER_ANALYSIS_FALLBACK_MODELS": ""}
+    assert load_registry().analysis_lanes("codex-proxy-sol62", env) == ["codex-proxy-sol62"]
