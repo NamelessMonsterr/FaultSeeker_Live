@@ -2656,6 +2656,16 @@ time.time(),
         The work itself is _run_candidate_impl; this wrapper exists so a run that is killed by the box still leaves
         the memory it reached in its own record.
         """
+        from faultseeker.utils import agent as _agent_module
+        reserve = _agent_module.run_budget_reserve()
+        ledger = _agent_module.current_ledger('run')
+        if reserve and ledger is not None and ledger.remaining() < reserve:
+            # Stop starting candidates while the ranking stage's share is still there, and say so for each one.
+            for identity in identities:
+                self.__dict__.setdefault('_limit_stops', {})[identity] = 'ranking_reserve'
+            print(f"         [budget] {ledger.remaining()} tokens left, {reserve} reserved for ranking: "
+                  f"{len(identities)} candidate(s) not started", flush=True)
+            return None
         self._candidate_index = getattr(self, '_candidate_index', 0) + 1
         self._memory_line(f"before ({label})")
         try:
@@ -2919,7 +2929,7 @@ time.time(),
         return last_detail
 
     # Preserve classification of provider failures carried from earlier runs.
-    _LIMITS = ('candidate_token_budget', 'candidate_time_budget', 'run_token_budget')
+    _LIMITS = ('candidate_token_budget', 'candidate_time_budget', 'run_token_budget', 'ranking_reserve')
     _PROVIDER_FAILURE_MARKERS = ('Provider failure on every lane', 'ProviderFailure', 'provider returned null content', 'provider returned an empty')
 
     def _provider_caused(self, detail) -> bool:
