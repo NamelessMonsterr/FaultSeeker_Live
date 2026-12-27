@@ -143,3 +143,11 @@ def test_the_sol_62_entry_resolves_to_the_proxys_own_6_2_id():
     from faultseeker.providers import load_registry
     resolved = load_registry().resolve("codex-proxy-sol62", CODEX_ENV)
     assert (resolved.provider.id, resolved.model_id) == ("codex_proxy", "gpt-6.2-sol-low")
+
+
+def test_the_sol_62_lane_declares_a_context_window_big_enough_to_analyse():
+    """Without a limits block the budget falls back to 8,192 and every candidate dies InputLimitExceeded (demo run
+    7f07bfa8, 27 Dec: three candidates failed in under 30s each with 504 bytes of request refused)."""
+    from faultseeker.providers import load_registry
+    spec = load_registry().find("codex-proxy-sol62")
+    assert spec is not None and spec.limits and spec.limits.get("context_tokens", 0) >= 100000
