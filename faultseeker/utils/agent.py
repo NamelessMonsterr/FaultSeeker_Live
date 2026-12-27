@@ -87,6 +87,25 @@ class TokenLedger:
             raise ApplicationLimit(reason, f"{reason}: {used} charged or reserved, "
                                   f"{cost} requested, limit {self.limit}")
 
+    def remaining(self):
+        """Tokens still spendable under this ledger, never negative."""
+        return max(0, self.limit - (tokens_spent() - self.start + self.reserved))
+
+
+def run_budget_reserve():
+    """Tokens the analysis must leave unspent so the stage after it (ranking) can still run.
+
+    A run that stops on the token budget while candidates are still going leaves nothing for the ranking step, and the
+    report then reads "Stopped at run_token_budget" with its findings unranked. The reserve makes the candidate phase end
+    early instead, cleanly, and the coverage line names each candidate it cost.
+    """
+    raw = os.getenv("FAULTSEEKER_RUN_RESERVE_TOKENS", "").strip()
+    try:
+        value = int(raw) if raw else 0
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
+
 
 def current_ledger(scope):
     return next((ledger for ledger in _SPENDING.get() if ledger.scope == scope), None)
