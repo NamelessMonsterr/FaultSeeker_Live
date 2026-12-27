@@ -199,6 +199,9 @@ class FaultSeekerPipeline:
             'source_provenance': analysis_result.get('source_provenance', {}),
             'verdict_rejections': analysis_result.get('verdict_rejections', {}),
             'transaction_understanding': analysis_result.get('transaction_understanding', ''),
+            # The order the candidates were attempted in, when the run named candidates to go first. The report states
+            # it: with a run cap, order is a coverage decision, so a run that names a candidate must say it did.
+            'candidate_order': analysis_result.get('candidate_order'),
 
             # Metadata
             'duration': time.time() - start_time,
