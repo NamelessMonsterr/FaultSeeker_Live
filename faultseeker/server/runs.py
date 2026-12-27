@@ -85,6 +85,7 @@ class Run:
         self.candidates_push_task = None  # the push in flight, if any: one at a time, or an older snapshot can land last
         self.candidates_push_pending = False
         self.only_candidates = []
+        self.profile = "evidence"      # the limit profile this run was started with; "demo" trades depth for finishing
         self.owner = ""
         self.lease_until = 0
         self.continue_after_restart = False
@@ -131,6 +132,7 @@ class Run:
     def meta(self) -> dict:
         return {
             "owner": self.owner, "lease_until": self.lease_until, "only_candidates": self.only_candidates,
+            "profile": self.profile,
             "continue_after_restart": self.continue_after_restart, "stop_reason": self.stop_reason,
             "id": self.id, "txn_hash": self.txn_hash, "chain": self.chain, "model": self.model,
             "provider": self.provider, "key_check": self.key_check,
@@ -419,7 +421,8 @@ class RunManager:
 
     # -- public API --------------------------------------------------------------------------------
     def start(self, *, txn_hash: str, chain: str, model: str, model_key: str, rpc_url: str,
-              key_check: str = "", resume_from: str = "", only_candidates=None, _continuation_id=None) -> Run:
+              key_check: str = "", resume_from: str = "", only_candidates=None, profile: str = "evidence",
+              _continuation_id=None) -> Run:
         self._ensure_recovery()
         if len(self.active) >= settings.MAX_CONCURRENT_RUNS:
             current = next(iter(self.active.values()))
@@ -435,6 +438,7 @@ class RunManager:
         if _continuation_id:
             run.id = _continuation_id
         run.only_candidates = list(only_candidates or [])
+        run.profile = profile
         run.owner = uuid.uuid4().hex
         run.provider = provider.id
         run.key_check = key_check
@@ -456,6 +460,9 @@ class RunManager:
                 key = reg.resolve(lane).provider.api_key_env
                 if key and key != key_env:
                     worker_env[key] = os.environ[key]
+            # A demo run's shorter limits reach the worker the same way every other limit does: through its own env.
+            from . import profiles as _profiles
+            worker_env.update(_profiles.env(run.profile))
             if only_candidates:
                 # A diagnosis re-runs one candidate, not a chain: the worker analyses only these identities.
                 worker_env["FAULTSEEKER_ONLY_CANDIDATES"] = ",".join(str(c) for c in only_candidates)

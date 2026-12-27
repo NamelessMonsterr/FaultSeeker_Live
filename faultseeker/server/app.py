@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import history, keepalive, keycheck, presets, results, settings
+from . import history, keepalive, keycheck, presets, profiles, results, settings
 from ..utils import utils
 from ..utils.provider_io import offload
 from .auth import COOKIE_NAME, AccessControl
@@ -350,8 +350,13 @@ async def create_run(request: Request):
                 ready = False
             if not ready:
                 return _error(503, "checkpoint_unavailable", "The candidate record is unavailable or incomplete. Retry later.")
+        try:
+            profile = profiles.normalize(body.get("profile"))
+        except ValueError:
+            raise ValidationError("profile", "Choose a run profile: " + ", ".join(sorted(profiles.PROFILES)) + ".")
         run = manager.start(txn_hash=txn_hash, chain=chain, model=model["id"], model_key=user_key, rpc_url=rpc_url,
-                            key_check=key_status, resume_from=resume_from, only_candidates=only_candidates)
+                            key_check=key_status, resume_from=resume_from, only_candidates=only_candidates,
+                            profile=profile)
     except BusyError as busy:
         return _error(409, "busy", "Another analysis is already running. Wait for it to finish or open it.",
                       active_run=busy.active_id)
@@ -400,6 +405,7 @@ async def get_result(run_id: str, download: str = ""):
         return JSONResponse(data, headers={"Content-Disposition": f'attachment; filename="faultseeker-{run.txn_hash[:10]}.json"'})
     meta = run.meta()
     data["run"] = {"id": run.id, "model": run.model, "provider": run.provider, "chain": run.chain,
+                   "profile": run.profile,
                    "created_at": meta["created_at"], "finished_at": meta["finished_at"], "rpc_mode": run.rpc_mode,
                    "tokens_total": run.tokens_total, "token_basis": run.token_basis,
                    "stop_reason": run.stop_reason, "stopped_at": (run.summary or {}).get("stopped_at"),
