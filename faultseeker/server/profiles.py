@@ -17,12 +17,20 @@ PROFILES = {
     # actually needs; 900s bounds the candidate without bounding the run. One or two candidates finishing inside
     # ~20 minutes is what a demo slot needs, and the coverage line still says what was not analysed.
     "demo": {
-        "FAULTSEEKER_ANALYSIS_SLOW_SECONDS": "360",
+        # 600s is the agent's own default request ceiling, and 360s is what broke the 6.1 lane: run 00d140c01cd04138
+        # (Bybit, codex-proxy-sol, demo) spent both 450s attempts of its first candidate without a verdict - 88,843
+        # tokens in one and 91,469 in the other - because requests that run past 360s are cut and re-sent whole. On
+        # 6.2 the same candidate finished in 241s and 47,178 tokens, which is why 360s looked right when only 6.2
+        # had been measured. A lane that needs longer per request must be allowed it, or the retries cost the run.
+        "FAULTSEEKER_ANALYSIS_SLOW_SECONDS": "600",
         "FAULTSEEKER_CANDIDATE_TOKENS": "250000",
-        "FAULTSEEKER_CANDIDATE_SECONDS": "900",
-        # The whole run, not one candidate. The proxy account allows roughly 370-400k tokens per five-hour window, so a
-        # demo that reached for three candidates at 250k each would die on a 429 mid-run, which is worse than a clean
-        # partial. 340k finishes inside one window and leaves the coverage line to say what the cap cost.
+        # Above the ~450s a 6.1 attempt needs, below the point where one candidate can hold the whole slot: with two
+        # attempts a candidate can still use its wall, and the run cap is what bounds the run.
+        "FAULTSEEKER_CANDIDATE_SECONDS": "1500",
+        # The whole run, not one candidate. The proxy account allows roughly 1M tokens per five-hour window (957k were
+        # spent in one window on 26 Dec without a 429), so a demo that reached for three candidates at 250k each
+        # would die on a 429 mid-run, which is worse than a clean partial. 340k finishes inside one window and
+        # leaves the coverage line to say what the cap cost.
         "FAULTSEEKER_RUN_TOKENS": "340000",
         # 50k of that cap belongs to the ranking stage and nothing else. Without it a run that spends the cap on
         # candidates stops during ranking and the report reads "Stopped at run_token_budget" with unranked findings;
