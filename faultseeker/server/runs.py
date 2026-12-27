@@ -85,6 +85,9 @@ class Run:
         self.candidates_push_task = None  # the push in flight, if any: one at a time, or an older snapshot can land last
         self.candidates_push_pending = False
         self.only_candidates = []
+        # Candidates named to be attempted FIRST (ordering only, never a filter): with a run cap, the candidate
+        # analysed last is the one the cap cuts.
+        self.first_candidates = []
         self.profile = "evidence"      # the limit profile this run was started with; "demo" trades depth for finishing
         self.owner = ""
         self.lease_until = 0
@@ -132,6 +135,7 @@ class Run:
     def meta(self) -> dict:
         return {
             "owner": self.owner, "lease_until": self.lease_until, "only_candidates": self.only_candidates,
+            "first_candidates": self.first_candidates,
             "profile": self.profile,
             "continue_after_restart": self.continue_after_restart, "stop_reason": self.stop_reason,
             "id": self.id, "txn_hash": self.txn_hash, "chain": self.chain, "model": self.model,
@@ -283,7 +287,9 @@ class RunManager:
     def _recoverable(doc):
         return (doc.get("key_source") in ("server", "none") and doc.get("rpc_mode") == "server"
                 and isinstance(doc.get("only_candidates"), list)
-                and all(isinstance(i, str) for i in doc["only_candidates"]))
+                and all(isinstance(i, str) for i in doc["only_candidates"])
+                and isinstance(doc.get("first_candidates") or [], list)
+                and all(isinstance(i, str) for i in (doc.get("first_candidates") or [])))
 
     @staticmethod
     def _verified_rows(doc, text):
@@ -351,6 +357,7 @@ class RunManager:
         if not self._closing and history.record_path(child) not in files:
             self.start(txn_hash=doc["txn_hash"], chain=doc["chain"], model=doc["model"],
                        model_key="", rpc_url="", resume_from=rid, only_candidates=doc["only_candidates"],
+                       first_candidates=doc.get("first_candidates") or [],
                        _continuation_id=child)
 
 
@@ -422,6 +429,7 @@ class RunManager:
     # -- public API --------------------------------------------------------------------------------
     def start(self, *, txn_hash: str, chain: str, model: str, model_key: str, rpc_url: str,
               key_check: str = "", resume_from: str = "", only_candidates=None, profile: str = "evidence",
+              first_candidates=None,
               _continuation_id=None) -> Run:
         self._ensure_recovery()
         if len(self.active) >= settings.MAX_CONCURRENT_RUNS:
@@ -438,6 +446,7 @@ class RunManager:
         if _continuation_id:
             run.id = _continuation_id
         run.only_candidates = list(only_candidates or [])
+        run.first_candidates = list(first_candidates or [])
         run.profile = profile
         run.owner = uuid.uuid4().hex
         run.provider = provider.id
@@ -466,6 +475,9 @@ class RunManager:
             if only_candidates:
                 # A diagnosis re-runs one candidate, not a chain: the worker analyses only these identities.
                 worker_env["FAULTSEEKER_ONLY_CANDIDATES"] = ",".join(str(c) for c in only_candidates)
+            if first_candidates:
+                # Ordering, not filtering: these are attempted first and every other candidate is still attempted.
+                worker_env["FAULTSEEKER_FIRST_CANDIDATES"] = ",".join(str(c) for c in first_candidates)
             supervisor = self._supervise(run, worker_env)
             task = asyncio.get_running_loop().create_task(supervisor)
         except BaseException:
@@ -833,7 +845,8 @@ class RunManager:
         out_path = self._dir(run.id) / "result.raw.json"
         cmd = [sys.executable, "-u", "-m", settings.WORKER_MODULE, "--hash", run.txn_hash,
                "--chain", run.chain, "--model", run.model, "--out", str(out_path),
-               "--carry-out", str(self._dir(run.id) / "candidates.jsonl")]
+               "--carry-out", str(self._dir(run.id) / "candidates.jsonl"),
+               "--work-dir", str(self._dir(run.id) / "scratch")]
         timed_out = False
         heartbeat = None
         try:

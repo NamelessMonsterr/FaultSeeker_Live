@@ -340,6 +340,9 @@ async def create_run(request: Request):
         only_candidates = body.get("only_candidates") or []
         if not isinstance(only_candidates, list) or any(not isinstance(c, str) for c in only_candidates):
             raise ValidationError("only_candidates", "Send a list of <function>@<address> identities.")
+        first_candidates = body.get("first_candidates") or []
+        if not isinstance(first_candidates, list) or any(not isinstance(c, str) for c in first_candidates):
+            raise ValidationError("first_candidates", "Send a list of <function>@<address> identities.")
         if resume_from:
             expected = (summary.get("analyzed", 0) + summary.get("failed_count", 0)
                         + len(summary.get("limit_stops") or {}))
@@ -356,6 +359,7 @@ async def create_run(request: Request):
             raise ValidationError("profile", "Choose a run profile: " + ", ".join(sorted(profiles.PROFILES)) + ".")
         run = manager.start(txn_hash=txn_hash, chain=chain, model=model["id"], model_key=user_key, rpc_url=rpc_url,
                             key_check=key_status, resume_from=resume_from, only_candidates=only_candidates,
+                            first_candidates=first_candidates,
                             profile=profile)
     except BusyError as busy:
         return _error(409, "busy", "Another analysis is already running. Wait for it to finish or open it.",

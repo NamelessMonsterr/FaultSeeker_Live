@@ -24,7 +24,10 @@ DEFAULT_CAPTURE_TX = os.environ.get(
 # Test seam: module executed in the worker subprocess.
 WORKER_MODULE = os.environ.get("FAULTSEEKER_WORKER_MODULE", "faultseeker.server.worker")
 
-MAX_CONCURRENT_RUNS = 1   # fixed: the pipeline writes to shared relative folders (temp2/, Implementation/)
+# Each run now owns its scratch root (see faultseeker/utils/scratch.py) and the contract cache is written atomically,
+# so more than one run can be in flight. Default stays 1: overlapping runs share one 512 MB box and one provider
+# window, and both must be measured before the service is allowed to do it by itself.
+MAX_CONCURRENT_RUNS = max(1, int(os.environ.get("FAULTSEEKER_MAX_CONCURRENT_RUNS", "1")))
 RUN_TIMEOUT_SECONDS = int(os.environ.get("FAULTSEEKER_RUN_TIMEOUT", "3600"))
 # How often a running run writes its state to disk. A killed process must still leave the stage it died in.
 RUN_PERSIST_SECONDS = float(os.environ.get("FAULTSEEKER_RUN_PERSIST_SECONDS", "5"))

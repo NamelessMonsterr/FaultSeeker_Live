@@ -25,7 +25,14 @@ def main(argv=None) -> int:
     parser.add_argument("--carry-out", default="")
     parser.add_argument("--carry-in", default="")
     parser.add_argument("--carry-in-label", default="")
+    parser.add_argument("--work-dir", default="")
     args = parser.parse_args(argv)
+
+    # This run's own scratch root. Two runs in one service share the repository, and the source downloader deletes its
+    # output folder after every address, so a run without a private root deletes another run's files mid-parse.
+    if args.work_dir:
+        os.makedirs(args.work_dir, exist_ok=True)
+        os.environ["FAULTSEEKER_WORK_DIR"] = args.work_dir
 
     emit({"event": "start"})
     try:
@@ -34,7 +41,8 @@ def main(argv=None) -> int:
 
         pipeline = FaultSeekerPipeline(config=FaultSeekerConfig(
             forensics_model=args.model, function_analysis_model=args.model,
-            carry_out=args.carry_out, carry_in=args.carry_in, carry_in_label=args.carry_in_label))
+            carry_out=args.carry_out, carry_in=args.carry_in, carry_in_label=args.carry_in_label,
+            **({"cache_dir": os.path.join(args.work_dir, "cache")} if args.work_dir else {})))
         result = pipeline.analyze_transaction(txn_hash=args.hash, chain=args.chain)
         os.makedirs(os.path.dirname(args.out), exist_ok=True)
         tmp = args.out + ".tmp"

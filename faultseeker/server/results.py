@@ -1,7 +1,7 @@
 """Normalizes raw pipeline output into the shape the frontend renders, flagging unusable output."""
 import json
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from faultseeker.utils.evidence import is_error_sentinel, normalize_evidence
 from faultseeker.utils.identity import IdentityError, resolve_identity
@@ -198,6 +198,17 @@ def _accounting(function_results, coverage):
 
 def _plural(n: int, one: str, many: str) -> str:
     return one if n == 1 else many
+
+
+def _candidate_order(value) -> Optional[Dict[str, Any]]:
+    """What the run was told to attempt first, and the order of the groups it used. Nothing is invented here."""
+    if not isinstance(value, dict):
+        return None
+    first = [str(i) for i in (value.get("first") or []) if isinstance(i, str) and i.strip()]
+    groups = [str(g) for g in (value.get("groups") or []) if g in ("pattern", "implementation", "selected")]
+    if not first and not groups:
+        return None
+    return {"first": first, "groups": groups}
 
 
 def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
@@ -401,6 +412,9 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         "ranking_coverage": raw.get("ranking_coverage"),
         "candidates": candidates,
         "coverage": coverage,
+        # The order the candidates were attempted in, when a run named candidates to go first. Stated in the report
+        # because the run cap, not the clock, decides which candidates get a verdict.
+        "candidate_order": _candidate_order(raw.get("candidate_order")),
         "candidate_accounting": _accounting(raw.get("function_results"), coverage),
         "functions": _functions(raw.get("function_results")),
         "stats": {"functions_to_inspect": debug.get("functions_to_inspect_count"),
