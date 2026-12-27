@@ -209,6 +209,12 @@
           "type": "float",
           "when_unset": "omit"
         }
+      },
+      "limits": {
+        "context_tokens": 200000,
+        "max_output_tokens": 32768,
+        "source": "operator-set for the codex proxy lane: the proxy publishes model ids, not context windows",
+        "verified": "2026-12-27"
       }
     },
     {
