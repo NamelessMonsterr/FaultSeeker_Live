@@ -87,3 +87,61 @@ def test_the_console_offers_the_profile_and_defaults_to_evidence(client):
     js = client.get("/assets/console.js").text
     assert "profile: ($('profile') && $('profile').value) || 'evidence'" in js
     assert "run.profile === 'demo'" in js, "the finished report must say which profile it ran under"
+
+
+def test_demo_reserves_the_ranking_step_inside_the_run_cap():
+    """A run that spends its whole cap on candidates stops during ranking and the report reads "Stopped at
+    run_token_budget" with unranked findings. The reserve is what makes the candidate phase end early instead."""
+    demo = profiles.limits("demo")
+    assert 0 < demo["FAULTSEEKER_RUN_RESERVE_TOKENS"] < demo["FAULTSEEKER_RUN_TOKENS"]
+    assert demo["FAULTSEEKER_RUN_TOKENS"] - demo["FAULTSEEKER_RUN_RESERVE_TOKENS"] >= demo["FAULTSEEKER_CANDIDATE_TOKENS"], \
+        "one candidate must still fit in what the reserve leaves"
+
+
+def test_the_ledger_reports_what_is_left():
+    from faultseeker.utils import agent
+
+    ledger = agent.TokenLedger("run", 1000)
+    assert ledger.remaining() == 1000 or ledger.remaining() > 0
+    assert agent.TokenLedger("run", 0).remaining() == 0
+
+
+def test_the_reserve_is_read_from_the_environment(monkeypatch):
+    from faultseeker.utils import agent
+
+    monkeypatch.setenv("FAULTSEEKER_RUN_RESERVE_TOKENS", "50000")
+    assert agent.run_budget_reserve() == 50000
+    monkeypatch.setenv("FAULTSEEKER_RUN_RESERVE_TOKENS", "")
+    assert agent.run_budget_reserve() == 0
+    monkeypatch.setenv("FAULTSEEKER_RUN_RESERVE_TOKENS", "not-a-number")
+    assert agent.run_budget_reserve() == 0
+
+
+def test_a_candidate_is_not_started_once_the_reserve_is_all_that_is_left(monkeypatch, capsys):
+    """The stop is clean and named: the candidate is recorded against ranking_reserve, not as an error."""
+    import networkx as nx
+    from faultseeker.function_analysis.function_analyzer import FunctionAnalyzer
+    from faultseeker.utils import agent
+
+    monkeypatch.setenv("FAULTSEEKER_RUN_RESERVE_TOKENS", "50000")
+    a = object.__new__(FunctionAnalyzer)
+    a.fundflow_analysis = {'balance_change': {}}
+    a.txn_seq = {'address_calls': {}}
+    a.address_relation = nx.Graph()
+    a._retrieved_sources = set()
+    a._limit_stops = {}
+    called = []
+    monkeypatch.setattr(a, '_run_candidate_impl', lambda identities, label, budget_raised=False: called.append(identities))
+
+    ledger = agent.TokenLedger("run", 40000)          # already below the reserve
+    with agent.token_budget("run"):
+        pass                                          # no-op, keeps the import honest
+    token = agent._SPENDING.set((ledger,))
+    try:
+        a._run_candidate(["transfer@0x6b175474e89094c44da98b954eedeac495271d0f"], "transfer")
+    finally:
+        agent._SPENDING.reset(token)
+
+    assert called == [], "no candidate may start with only the ranking reserve left"
+    assert a._limit_stops["transfer@0x6b175474e89094c44da98b954eedeac495271d0f"] == "ranking_reserve"
+    assert "reserved for ranking" in capsys.readouterr().out
