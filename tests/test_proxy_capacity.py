@@ -136,3 +136,10 @@ def test_no_other_client_error_is_retried(monkeypatch, sleeps, status):
         client.query_json_once("ask")
     assert len(sent) == 1
     assert sleeps == []
+
+
+def test_the_sol_62_entry_resolves_to_the_proxys_own_6_2_id():
+    """The proxy's /v1/models lists gpt-6.2-sol-low; the lane must carry that exact string, not a guess."""
+    from faultseeker.providers import load_registry
+    resolved = load_registry().resolve("codex-proxy-sol62", CODEX_ENV)
+    assert (resolved.provider.id, resolved.model_id) == ("codex_proxy", "gpt-6.2-sol-low")
