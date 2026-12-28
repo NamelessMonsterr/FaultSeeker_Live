@@ -14,7 +14,6 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from faultseeker.utils.solidityParser.loc_parser import get_loc_info
-        
 
 
 from faultseeker.utils.scratch import scratch_path  # noqa: E402  (path helpers, no import cycle)
@@ -34,7 +33,7 @@ CONTRACT_SOURCES ={
     'opt': 'https://optimistic.etherscan.io/contractsverified',
     'base': 'https://basescan.org/contractsverified'
 }
-    
+
 def describe_source_lookup(outcome: dict) -> str:
     """One honest sentence about why a contract's source was not retrieved: what each lookup reported, the likely cause when the
     evidence supports one, and uncertainty otherwise. It never claims that adding a key would recover the source."""
@@ -92,7 +91,7 @@ def _write_cache(path: str, data) -> None:
 
 
 class ContractDownloader:
-    PARSE_VERSION = 2          # bump when the parsed shape changes (v2 adds modifiers, state variables, constructor)
+    PARSE_VERSION = 3          # exact declaration spans and all overloads
     # address(lower) -> what each lookup reported for the contracts looked up in THIS process (never persisted, never contains a key).
     lookup_outcomes = {}
 
@@ -228,7 +227,7 @@ class ContractDownloader:
                 temp_output = ""
             else:
                 temp_output += line
-        
+
         # find projects with implementations
         implementations = {}
         for content in output:
@@ -243,8 +242,8 @@ class ContractDownloader:
                                 implementations[project_name] = [path]
                             else:
                                 implementations[project_name].append(path)
-            
-        
+
+
         # save implementation to respective project dir
         for project_name in implementations:
             # temp = project_name.split('[')
@@ -259,31 +258,34 @@ class ContractDownloader:
                 except Exception as e:
                     # traceback.print_exc()
                     pass
-             
+
     @staticmethod
     def parse_contract(output_dir):
         output = {}
         for root,_, files in os.walk(output_dir):
             for file in files:
                 if file.endswith('.sol'):
-                    content = open(os.path.join(root, file), 'r', encoding='utf-8').read()
+                    path = os.path.join(root, file)
+                    with open(path, encoding='utf-8') as source:
+                        content = source.read()
                     lines = content.split('\n')
-                    result = get_loc_info(content)
-                    for contract in result:
-                        for function in result[contract]['functions']:
-                            loc = result[contract]['functions'][function]
-                            function_content = '\n'.join(lines[loc['start_line']-1:loc['end_line']])
-                            info = {
-                                'path':os.path.join(root,file).replace(output_dir,'.'),
-                                'start_line':loc['start_line'],
-                                'end_line':loc['end_line'],
-                                'content':function_content
-                            }
-                            if function not in output:
-                                output[function] = []
-                            output[function].append(info)
+                    for contract in get_loc_info(content).values():
+                        definitions = contract.get('definitions', {})
+                        for function, default in contract['functions'].items():
+                            for loc in definitions.get(function, [default]):
+                                start, end = loc['start_line'], loc['end_line']
+                                if 'start_offset' in loc and 'end_offset' in loc:
+                                    body = content[loc['start_offset']:loc['end_offset']]
+                                else:
+                                    body = '\n'.join(lines[start - 1:end])
+                                output.setdefault(function, []).append({
+                                    'path': os.path.join('.', os.path.relpath(path, output_dir)),
+                                    'start_line': start,
+                                    'end_line': end,
+                                    'content': body,
+                                })
         return output
-    
+
     def run(self):
         output = {}
         for address in self.address:
