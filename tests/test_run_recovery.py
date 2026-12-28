@@ -85,7 +85,8 @@ def test_refusal_reaches_finalization(tmp_path, monkeypatch):
     assert run.summary["failed_count"] == 0
     assert run.summary["limit_stops"] == {FOO: "candidate_token_budget"}
     assert "ProviderFailure" not in json.dumps(run.meta())
-    assert run.current["title"] == "Stopped at candidate_token_budget"
+    assert run.current["title"] == "Report ready with limitations"
+    assert run.summary["blocked_count"] == 1
 
 
 def test_estimate_reaches_both_records(tmp_path, monkeypatch):
@@ -369,8 +370,8 @@ def test_local_limit_is_not_a_provider_failure(make_client):
     assert run["summary"]["failed_count"] == run["summary"]["analyzed"] == 0
     assert run["summary"]["limit_stops"] == {FOO: "candidate_token_budget"}
     assert "ProviderFailure" not in json.dumps(run["candidates"])
-    assert "candidate_token_budget" in run["current"]["title"]
-    assert "Report ready" not in json.dumps(data["events"])
+    assert run["current"]["title"] == "Report ready with limitations"
+    assert run["summary"]["report_status"] == "limited"
     report = client.get(f"/api/runs/{rid}/result").json()
     assert report["coverage"]["stop_reason"] == "candidate_token_budget"
     assert any(FOO in warning for warning in report["warnings"])

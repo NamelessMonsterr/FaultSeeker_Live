@@ -162,4 +162,4 @@ def test_the_report_renders_the_order_row():
     js = (ROOT / "web/assets/console.js").read_text(encoding="utf-8")
     assert "function orderFact(order)" in js
     assert "orderFact(data.candidate_order)" in js
-    assert "'Analysed first'" in js
+    assert "'Requested first'" in js

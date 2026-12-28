@@ -53,9 +53,9 @@ def test_every_pipeline_milestone_is_mapped():
 
 def test_function_progress_and_completion_flags():
     u = progress.parse_line("         [2/5] Analyzing withdraw (created contract param)...")
-    assert (u.stage, u.title) == ("analyze", "Analyzing function 2 of 5") and "withdraw" in u.activity
+    assert (u.stage, u.title) == ("analyze", "Analysis job 2") and "withdraw" in u.activity
     assert "(created" not in u.activity
-    assert progress.parse_line("[1/1] Analyzing repeated pattern...").activity == "Analyzing repeated pattern (1/1)"
+    assert progress.parse_line("[1/1] Analyzing repeated pattern...").activity == "Analyzing repeated pattern (job 1, initially planned 1)"
     done = progress.parse_line("   ✓ Ranking completed - 7 addresses to analyze")
     assert done.complete_stage == "rank" and "7 address" in done.activity
     assert progress.parse_line("   ✓ Forensics analysis completed").complete_stage == "actors"
