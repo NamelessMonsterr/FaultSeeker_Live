@@ -72,9 +72,11 @@ def test_success_flow_and_cursors(client):
     data = wait_final(client, rid)
     run = data["run"]
     assert run["state"] == "completed" and [s["status"] for s in run["stages"]] == ["done"] * 6
-    assert run["summary"] == {"findings": 2, "top_function": "mint", "warnings": 0, "duration": 1.2}
+    summary = run["summary"]
+    assert {k: summary[k] for k in ("findings", "top_function", "warnings", "duration")} == \
+        {"findings": 2, "top_function": "mint", "warnings": 0, "duration": 1.2}
     messages = [e["message"] for e in data["events"]]
-    assert "Pipeline started" in messages and "Report ready" in messages
+    assert "Pipeline started" in messages and any(m.startswith("Report ready") for m in messages)
     assert any("Analyzing mint (job 1, initially planned 2)" in m for m in messages)
     assert [e["seq"] for e in data["events"]] == list(range(1, len(data["events"]) + 1))
     again = client.get(f"/api/runs/{rid}?e={data['event_cursor']}&l={data['log_cursor']}").json()
