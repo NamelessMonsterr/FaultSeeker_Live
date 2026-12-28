@@ -2392,7 +2392,13 @@ hat node's children, which is exactly
                 self._run_candidate([identity], f"{function} (raised budget)", budget_raised=True)
 
     # -- candidate identity and outcomes -----------------------------------------------------------------------
-    MAX_CANDIDATE_ATTEMPTS = 2
+    # How many full attempts one candidate gets inside a run. Two was the only setting until run 7b8a2af7220848b2: a
+    # candidate that overran its wall was cut, the second attempt re-sent the whole prompt, and the candidate paid twice
+    # for the same work and failed both times. A demo run sets one attempt and a longer wall (FAULTSEEKER_CANDIDATE_ATTEMPTS).
+    try:
+        MAX_CANDIDATE_ATTEMPTS = max(1, int(os.environ.get("FAULTSEEKER_CANDIDATE_ATTEMPTS", "2") or 2))
+    except ValueError:
+        MAX_CANDIDATE_ATTEMPTS = 2
 
     @staticmethod
     def _identity(function, address):
@@ -2776,12 +2782,13 @@ time.time(),
         # queue, but a provider's explicit cooldown survives candidate changes.
         counts, causes = {}, {}
         terminal = None
-        # Respect an explicitly shorter candidate deadline by sizing requests
-        # to fit twice. Two lanes x two tries gives 1,800 / 4 = 450s, so
-        # the 600s request floor wins. All attempts share the same wall clock.
+        # Respect an explicitly shorter candidate deadline by sizing requests to fit the attempts that will actually be
+        # made: the attempt share divides by the attempt count, not by a hardcoded two, so a one-attempt candidate gets
+        # the whole wall instead of half of it. All attempts share the same wall clock.
         request_seconds = min(analysis_request_seconds(), wall_limit / 2, budget_seconds)
         if lanes:
-            budget_seconds = max(request_seconds, budget_seconds / (2 * len(lanes)))
+            budget_seconds = max(request_seconds,
+                                 budget_seconds / (self.MAX_CANDIDATE_ATTEMPTS * len(lanes)))
         retry_at = self.__dict__.setdefault('_retry_at', {})
         queue = list(lanes or [])
         format_retries = 0 if budget_raised else self.MAX_CANDIDATE_ATTEMPTS - 1
