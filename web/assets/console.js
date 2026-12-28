@@ -741,6 +741,13 @@
     return ['Requested first', `${named}${groups ? ` (group order: ${groups})` : ''}`];
   }
 
+  // A filtered run analyses only what was requested: say so, or "1 of 28" reads as a run that fell short.
+  function filterFact(run) {
+    const only = (run && Array.isArray(run.only_candidates)) ? run.only_candidates : [];
+    if (!only.length) return null;
+    return ['Requested only', `${only.length} candidate${only.length === 1 ? '' : 's'}; every other candidate was not attempted`];
+  }
+
   // "ranked" alone reads as the whole chain: say what it ranked when coverage is partial.
   function rankingFact(data) {
     const label = (data.ranking_status || '').replaceAll('_', ' ');
@@ -860,6 +867,7 @@
       isCount(coverage.blocked_count) ? ['Blocked by limits', String(coverage.blocked_count)] : null,
       isCount(coverage.pending_count) ? ['Pending candidates', String(coverage.pending_count)] : null,
       isCount(coverage.remaining_groups) ? ['Pending job groups', String(coverage.remaining_groups)] : null,
+      filterFact(run),
       data.ranking_status ? ['Final ranking', rankingFact(data)] : null,
       data.provider_issue?.resets_at ? ['Reported quota reset', new Date(data.provider_issue.resets_at * 1000).toLocaleString(undefined, { timeZoneName: 'short' })] : null,
       orderFact(data.candidate_order),
