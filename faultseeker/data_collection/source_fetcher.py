@@ -94,6 +94,12 @@ def _etherscan_sources(chain_id: int, address: str):
                 time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
                 continue
             raise SourceUnavailable(f"Etherscan could not be reached ({type(getattr(exc, 'reason', exc)).__name__})")
+    if isinstance(payload, dict) and str(payload.get("message", "")).strip().upper() == "NOTOK":
+        # An error reply is not "no verified source": an invalid key, a rate limit or an unsupported chain all come
+        # back this way, and reporting them as a missing match would claim the contract is unverified.
+        detail = payload.get("result")
+        detail = " ".join(str(detail).split())[:160] if isinstance(detail, str) and detail.strip() else "no reason given"
+        raise SourceUnavailable(f"Etherscan rejected the lookup ({detail})")
     rows = payload.get("result") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         return None, None
