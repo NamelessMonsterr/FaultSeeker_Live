@@ -150,7 +150,10 @@
   }
   const serverNow = () => Date.now() / 1000 + state.skew;
   function fmtDate(value) {
-    const d = typeof value === 'number' ? new Date(value * 1000) : new Date(value);
+    // A record written before the zone was stored carries a bare UTC wall clock; read it as UTC rather than as
+    // local time, or every archived run reads wrong by the offset.
+    const zoned = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(value) ? `${value}Z` : value;
+    const d = typeof zoned === 'number' ? new Date(zoned * 1000) : new Date(zoned);
     return isNaN(d) ? String(value || '—') : d.toLocaleString();
   }
   const chainInfo = (id) => (state.config && state.config.chains.find((c) => c.id === id)) || null;
