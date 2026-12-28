@@ -46,6 +46,14 @@ def test_a_standard_json_reply_is_unwrapped_into_its_file_map(monkeypatch):
     assert set(sources) == {"contracts/EToken.sol", "contracts/BaseLogic.sol"}
 
 
+def test_an_explorer_error_is_not_reported_as_no_verified_match(monkeypatch):
+    payload = {"status": "0", "message": "NOTOK", "result": "Missing/Invalid API Key"}
+    monkeypatch.setattr(source_fetcher.urllib.request, "urlopen", fake_urlopen(payload))
+    with pytest.raises(source_fetcher.SourceUnavailable) as caught:
+        source_fetcher._etherscan_sources(1, "0xbb0d4bb6")
+    assert "Missing/Invalid API Key" in str(caught.value)
+
+
 def test_the_proxy_implementation_is_reported(monkeypatch):
     payload = {"status": "1", "result": [{"ContractName": "Proxy", "SourceCode": "contract Proxy {}",
                                           "Implementation": "0xbb0d4bb654a21054af95456a3b29c63e8d1f4c0a"}]}
