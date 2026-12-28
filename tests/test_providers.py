@@ -19,6 +19,14 @@ CODEX_KEY, MERCURY_KEY, OPENAI_KEY = "codex-secret-" + "c" * 20, "mercury-secret
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
+    from faultseeker.utils import agent as agent_module
+    from tests.test_provider_resilience import Clock
+
+    # Retry and pacing must see the same clock, with no slots from earlier tests.
+    clock = Clock()
+    monkeypatch.setattr(agent_module, "_RATE_SLOTS", {})
+    monkeypatch.setattr(agent_module, "monotonic", clock.monotonic)
+    monkeypatch.setattr(agent_module, "sleep", clock.sleep)
     for name in CLEARED_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("FAULTSEEKER_ISOLATED_RUN", "1")      # no .env loading, like a server-started worker
@@ -218,7 +226,6 @@ def test_failed_calls_are_retried_only_when_transient_and_never_rewritten(monkey
     per_query = 1 + (len(agent_module.TRANSIENT_RETRY_DELAYS) if status in (408, 409, 425, 429) or status >= 500 else 0)
     if status == 429:
         per_query = 1 + len(agent_module.RATE_LIMIT_RETRY_DELAYS)
-        monkeypatch.setattr(agent_module, "sleep", lambda _: None)
     with FakeProvider(chat_status=status, chat_error=error) as codex:
         agent = agent_for(monkeypatch, "codex-proxy", CODEX_PROXY_BASE_URL=codex.base_url, CODEX_PROXY_MODEL="m",
                           CODEX_PROXY_API_KEY=CODEX_KEY, CODEX_PROXY_TEMPERATURE="0.3")

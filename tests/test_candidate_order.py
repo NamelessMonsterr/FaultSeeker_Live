@@ -49,7 +49,7 @@ def test_without_a_named_candidate_the_usual_order_is_kept(monkeypatch):
 def test_an_ordinary_run_keeps_the_order_it_had_before_ordering_existed(monkeypatch):
     """Nothing about a run that names no candidate may change: the lists come back in the order they were given."""
     inst = analyzer([], None, monkeypatch)
-    given = {f"zeta_{B}", f"alpha_{A}", f"mid_{C}"}
+    given = [f"zeta_{B}", f"alpha_{A}", f"mid_{C}"]
     _, selected, _, _ = inst._candidate_order(given, [f"impl@{A}", f"other@{B}"])
     assert selected == list(given)
     assert _ == ["pattern", "implementation", "selected"]

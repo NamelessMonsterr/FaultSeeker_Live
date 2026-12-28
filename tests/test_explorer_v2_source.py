@@ -25,6 +25,7 @@ def test_sourcify_sources_are_written_even_when_the_match_field_is_absent(tmp_pa
 
 
 def test_a_reply_without_sources_is_still_no_match(tmp_path, monkeypatch):
+    monkeypatch.setattr(source_fetcher, "_etherscan_sources", lambda chain, address: (None, None))
     monkeypatch.setattr(source_fetcher, "_get", lambda url: {"match": None, "chainId": "1", "address": ADDR})
     assert source_fetcher.fetch(1, ADDR, str(tmp_path)) == 0
 
