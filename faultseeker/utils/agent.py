@@ -15,6 +15,7 @@ from openai import OpenAI
 import os
 from faultseeker.prompts.answer_first import OBJECT_FIRST, ARRAY_FIRST, ADEQUACY_FIRST
 from faultseeker.utils.usage_report import UsageReport
+from faultseeker.utils.report_state import describe_failure
 from faultseeker.utils.provider_io import ProviderBusy, bounded_call
 from faultseeker.budget import BudgetExceeded, InputBudget, Part, fit_parts
 from faultseeker.providers import ProviderConfigError, ResolvedModel, load_registry
@@ -75,6 +76,7 @@ class TokenLedger:
         self.reserved = 0
         self.blocked = False
         self.bases = set()
+        self.last_provider_issue = None
         self.usage_report = UsageReport() if scope == "run" else None
 
     @property
@@ -269,6 +271,7 @@ def _report_usage(completion, label="", reply=None):
     _TOKENS_SPENT += charged
     for ledger in _SPENDING.get():
         ledger.bases.add(basis)
+        ledger.last_provider_issue = None
         if ledger.usage_report is not None:
             ledger.usage_report.receipt(prompt, output, charged, basis != "provider")
     if call is not None:
@@ -956,6 +959,10 @@ class AbstractAgent(abc.ABC):
                         kind = "unsupported_format"
                     raise ProviderFailure(kind, f"the provider call failed ({label})", status=status) from None
                 traceback.print_exc()
+                # Display metadata only. A later successful receipt clears stale errors.
+                run_ledger = current_ledger("run")
+                if run_ledger is not None:
+                    run_ledger.last_provider_issue = describe_failure(exc, status)
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
                 if candidate:
                     self.memory.append({"role": "assistant", "content": ""})
