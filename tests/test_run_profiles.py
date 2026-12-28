@@ -5,6 +5,9 @@ Seneca run e83fca90a6de4727 is the case these numbers come from: one candidate (
 evidence run and impossible in a demo, so the profile is a per-run choice, never a change to the default.
 """
 import pytest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
 
 from faultseeker.server import profiles
 from tests.conftest import payload, start_run
@@ -28,12 +31,13 @@ def test_demo_shortens_the_request_and_the_candidate_ceiling():
     assert profiles.limits("demo")["FAULTSEEKER_CANDIDATE_TOKENS"] == int(env["FAULTSEEKER_CANDIDATE_TOKENS"])
 
 
-def test_demo_caps_the_whole_run_inside_one_proxy_window():
-    """Three candidates at 250k each would reach for 750k against a window of roughly 370-400k, so the run cap is what
-    keeps a demo from dying on a 429 mid-run. A clean partial with a coverage line is the better outcome."""
+def test_demo_caps_the_whole_run_so_a_retry_still_fits_one_window():
+    """A five-hour proxy window carries about 1M tokens (957k were spent in one on 26 Dec without a 429, and 27 Dec
+    held two demo runs). The run cap must leave room for a second attempt at the same run, so it stays at half a
+    window: a clean partial with a coverage line beats a 429 in front of an examiner."""
     demo = profiles.limits("demo")
-    assert demo["FAULTSEEKER_RUN_TOKENS"] <= 350000
-    assert demo["FAULTSEEKER_RUN_TOKENS"] < 3 * demo["FAULTSEEKER_CANDIDATE_TOKENS"]
+    assert demo["FAULTSEEKER_RUN_TOKENS"] <= 500000
+    assert 2 * demo["FAULTSEEKER_RUN_TOKENS"] <= 1000000
 
 
 def test_an_unknown_profile_is_refused_by_name():
@@ -78,11 +82,12 @@ def test_the_demo_limits_reach_the_worker_environment(client, monkeypatch):
     assert seen["env"]["FAULTSEEKER_CANDIDATE_TOKENS"] == profiles.env("demo")["FAULTSEEKER_CANDIDATE_TOKENS"]
 
 
-def test_the_console_offers_the_profile_and_defaults_to_evidence(client):
-    """The person at the console picks the profile; a missing control would push the demo back onto the API."""
+def test_the_console_offers_the_profile_and_defaults_to_demo(client):
+    """The person at the console picks the profile; a missing control would push the demo back onto the API. Demo is
+    the selected default because the 29th is a live demo (main, 28 Dec 10:31); evidence stays one click away."""
     html = client.get("/").text
     assert 'id="profile"' in html
-    assert '<option value="evidence" selected>' in html and '<option value="demo">' in html
+    assert '<option value="demo" selected>' in html and '<option value="evidence">' in html
     assert 'id="profile-hint"' in html
     js = client.get("/assets/console.js").text
     assert "profile: ($('profile') && $('profile').value) || 'evidence'" in js
@@ -188,3 +193,29 @@ def test_the_demo_profile_runs_one_lane_only():
     env = {"CODEX_PROXY_BASE_URL": "https://codex.example.invalid/v1", "CODEX_PROXY_API_KEY": "k" * 20,
            "FAULTSEEKER_ANALYSIS_FALLBACK_MODELS": ""}
     assert load_registry().analysis_lanes("codex-proxy-sol62", env) == ["codex-proxy-sol62"]
+
+
+def test_the_form_offers_demo_first_and_still_offers_evidence():
+    """The 29th is a live demo: nobody should have to change a dropdown in front of an examiner, and the evidence
+    profile stays one click away for real runs."""
+    html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+    assert '<option value="demo" selected>' in html
+    assert '<option value="evidence">' in html
+    assert '<option value="evidence" selected>' not in html
+
+
+def test_demo_gives_a_candidate_one_attempt_with_a_wall_it_can_finish_in():
+    """Two attempts after a wall cut pay twice for the same work (runs 7b8a2af7, acb5fbe3). One attempt, wall above the
+    895s a real candidate took on 28 Dec, and a run cap that still lets a second candidate be attempted."""
+    env = profiles.env("demo")
+    assert env["FAULTSEEKER_CANDIDATE_ATTEMPTS"] == "1"
+    assert int(env["FAULTSEEKER_CANDIDATE_SECONDS"]) >= 900
+    assert int(env["FAULTSEEKER_RUN_TOKENS"]) >= 2 * int(env["FAULTSEEKER_CANDIDATE_TOKENS"]) // 2 + 110000
+
+
+def test_one_attempt_means_the_attempt_gets_the_whole_wall(monkeypatch):
+    """The attempt share divides by the attempt count, not by a hardcoded two."""
+    source = (ROOT / "faultseeker/function_analysis/function_analyzer.py").read_text(encoding="utf-8")
+    assert "budget_seconds / (self.MAX_CANDIDATE_ATTEMPTS * len(lanes))" in source
+    assert "budget_seconds / (2 * len(lanes))" not in source
+    assert 'os.environ.get("FAULTSEEKER_CANDIDATE_ATTEMPTS", "2")' in source
