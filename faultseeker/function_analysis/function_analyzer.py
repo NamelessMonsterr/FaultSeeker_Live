@@ -29,7 +29,7 @@ from faultseeker.utils.agent import (AbstractAgent, InputLimitExceeded, ModelRes
                                      token_budget, check_token_limits, analysis_request_seconds)
 from faultseeker.utils.evidence import normalize_confidence, normalize_evidence
 from faultseeker.utils.identity import IdentityError, parse_identity, resolve_identity
-from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector,
+from faultseeker.utils.solidity_selectors import (function_matches_selector, is_bare_selector, normalize_selector,
                                                    selector_from_function_source)
 from faultseeker.utils.utils import build_agent
 from faultseeker.providers import load_registry
@@ -710,13 +710,14 @@ class FunctionAnalyzer:
     def _selector_of_name(self, name, address):
         """The 4-byte selector of one candidate function, proven from its downloaded source, or None when it cannot be."""
         entries = (getattr(self, 'contract_info', None) or {}).get(str(address or '').lower()) or {}
+        selectors = set()
         for entry in (entries.get(name) or []):
             content = entry.get('content') if isinstance(entry, dict) else None
             if isinstance(content, str):
                 selector = selector_from_function_source(content)
                 if selector:
-                    return selector.lower()
-        return None
+                    selectors.add(selector.lower())
+        return selectors.pop() if len(selectors) == 1 else None
 
     def _selector_aliases(self, identifiers):
         """{(selector, address): identifier} for the candidates whose selector is proven by their source, so a model that
@@ -727,16 +728,19 @@ class FunctionAnalyzer:
         if cache_key in cache:
             return cache[cache_key]
         aliases = {}
+        ambiguous = set()
         for identifier in identifiers:
             name, _, address = str(identifier).rpartition('_')
             if not self._is_address(address):
                 continue
-            if is_bare_selector(name):
-                aliases[(name.lower(), address.lower())] = identifier
-                continue
-            selector = self._selector_of_name(name, address)
+            selector = normalize_selector(name) if is_bare_selector(name) else self._selector_of_name(name, address)
             if selector:
-                aliases[(selector, address.lower())] = identifier
+                key = (selector, address.lower())
+                if key in aliases and aliases[key] != identifier:
+                    ambiguous.add(key)
+                aliases[key] = identifier
+        for key in ambiguous:
+            del aliases[key]
         cache[cache_key] = aliases
         return aliases
 
@@ -752,7 +756,7 @@ class FunctionAnalyzer:
         address = digits.lower()
         aliases = self._selector_aliases(identifiers)
         if is_bare_selector(name):
-            return aliases.get((name.lower(), address))
+            return aliases.get((normalize_selector(name), address))
         selector = self._selector_of_name(name, address)
         if selector:
             candidate = aliases.get((selector, address))
@@ -1419,38 +1423,90 @@ hat node's children, which is exactly
         return out
 
     @staticmethod
-    def _source_entries_for_selector(by_name, selector):
-        """The parsed functions of one contract whose signature hashes to `selector` (empty when none can be proven)."""
-        return [info for infos in by_name.values() for info in infos
-                if isinstance(info.get('content'), str) and function_matches_selector(info['content'], selector)]
+    def _single_line_bodies(text, name):
+        """Isolate implementations even when the parser returned a whole minified line."""
+        # Preserve offsets while hiding braces and declarations inside comments and literals.
+        masked = re.sub(
+            r"""//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|'(?:\\.|[^'\\])*(?:'|\Z)""",
+            lambda m: ' ' * len(m.group()), text, flags=re.S,
+        )
+        header = re.compile(
+            r'(?<![\w$])(?:(?:function|modifier)\s+([\w$]+)(?![\w$])'
+            r'|(constructor|fallback|receive)\s*(?=\())'
+        )
+        for match in header.finditer(masked):
+            if (match[1] or match[2]) != name:
+                continue
+            depth = 0
+            for i in range(match.end(), len(masked)):
+                char = masked[i]
+                if char == '(':
+                    depth += 1
+                elif char == ')':
+                    depth -= 1
+                elif depth == 0 and char in ';}':
+                    break
+                elif depth == 0 and char == '{':
+                    level = 1
+                    for j in range(i + 1, len(masked)):
+                        level += (masked[j] == '{') - (masked[j] == '}')
+                        if not level:
+                            if masked[i + 1:j].strip():
+                                yield text[match.start():j + 1], masked[match.start():j + 1]
+                            break
+                    break
+
+    @classmethod
+    def _source_rows(cls, by_name, function_name):
+        """Use the same evidence and deduplication rules for cached and downloaded entries."""
+        selector = is_bare_selector(function_name) and by_name.get(function_name) is None
+        groups = by_name.items() if selector else [(function_name, by_name.get(function_name))]
+        seen = set()
+        output = []
+        for name, entries in groups:
+            for info in entries or ():
+                text = info.get('content') if isinstance(info, dict) else None
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                if info.get('start_line') == info.get('end_line') and '\n' not in text.strip():
+                    candidates = cls._single_line_bodies(text, name)
+                else:
+                    candidates = ((text, text),)
+                for content, signature_text in candidates:
+                    if content in seen or (selector and not function_matches_selector(signature_text, function_name)):
+                        continue
+                    seen.add(content)
+                    output.append({'path': info.get('path'), 'source_code': content})
+        return output
 
     def _retrieve_source_code(self, address, function_name):
-        output = []
-        output_memo = []
-        if not self._is_address(address) or not isinstance(function_name, str):
-            return output                                  # garbage never reaches the downloader
-        address = address.strip().lower()
-        contract_info = self.contract_info
-        if address not in self.contract_info:
-            contract_info = ContractDownloader(self.analysis_result.chain,[address]).run()
-        if address in contract_info:
-            by_name = contract_info[address]
-            source_code_list = by_name.get(function_name)
-            if source_code_list is None and is_bare_selector(function_name):
-                # The trace shows an unresolved call as a bare 4-byte selector, while the downloaded source is indexed by function
-                # name: match them by the selector each function's signature hashes to (exact, never a guess).
-                source_code_list = self._source_entries_for_selector(by_name, function_name)
-            for source_code in source_code_list or []:
-                if source_code['start_line'] != source_code['end_line']:
-                    if source_code['content'] not in output_memo:
-                        output_memo.append(source_code['content'])
-                        output.append({'path':source_code['path'],'source_code':source_code['content']})
-        if not output:
-            # A proxy has no functions of its own: the code that runs lives at the address its dispatch() call reaches.
-            implementation = (getattr(self, 'proxy_implementations', None) or {}).get(address)
-            if implementation and implementation != address:
-                return self._retrieve_source_code(implementation, function_name)
-        return output
+        if not isinstance(function_name, str):
+            return []
+        proxies = getattr(self, 'proxy_implementations', None) or {}
+        visited = set()
+        while self._is_address(address):
+            address = address.strip().lower()
+            if address in visited:
+                break
+            visited.add(address)
+            if address in self.contract_info:
+                rows = self._source_rows(self.contract_info[address] or {}, function_name)
+            else:
+                rows = self._source_from_downloader(address, function_name)
+            if rows:
+                return rows
+            address = proxies.get(address)
+        return []
+
+    @staticmethod
+    def _matches_prefetch_name(text, function):
+        """A different function's definition cannot establish coverage of this candidate."""
+        if not isinstance(text, str):
+            return False
+        if is_bare_selector(function):
+            return function_matches_selector(text, function)
+        declaration = re.match(r'\s*(?:function|modifier)\s+([\w$]+)\s*\(', text)
+        return not declaration or declaration[1] == re.split(r'[({]', function, 1)[0].strip()
 
     def _prefetch_candidate_source(self, identities):
         """The candidate's own function source, fetched before its analysis starts.
@@ -1480,7 +1536,8 @@ hat node's children, which is exactly
                 except Exception as exc:                       # noqa: BLE001 - a failed lookup is reported, never raised
                     self._note_prefetch_failure(identity, 'downloader', exc)
                     entries = []
-            usable = [entry for entry in entries if self._has_source_text([entry])]
+            usable = [entry for entry in entries if self._has_source_text([entry])
+                      and self._matches_prefetch_name(entry['source_code'], function)]
             if usable:
                 section[identity] = usable
                 self._mark_source_used(identity)
@@ -1522,14 +1579,11 @@ hat node's children, which is exactly
         The store answers only for addresses the ranking queued, so a candidate outside that list would otherwise never
         be looked up at all; this is the same lookup, made for this one address.
         """
-        address = str(address).strip().lower()
+        if not self._is_address(address) or not isinstance(function_name, str):
+            return []
+        address = address.strip().lower()
         parsed = ContractDownloader(self.analysis_result.chain, [address]).run() or {}
-        by_name = parsed.get(address) or {}
-        out = []
-        for info in (by_name.get(function_name) or []):
-            if isinstance(info, dict) and str(info.get('content') or '').strip():
-                out.append({'path': info.get('path'), 'source_code': info['content']})
-        return out
+        return self._source_rows(parsed.get(address) or {}, function_name)
 
     def _release_prefetched_source(self):
         """Drop the candidate's source once its verdict is recorded: the box must not accumulate contracts."""
@@ -2012,7 +2066,9 @@ hat node's children, which is exactly
             first.add(self._identity(name, address) if address else raw)
         self.first_candidates = first
         patterns = list(self.repeated_patterns)
-        selected = list(selected_functions)
+        # Preserve ranked sequences. Sets have no stable order across processes.
+        selected = (sorted(selected_functions) if isinstance(selected_functions, (set, frozenset))
+                    else list(selected_functions))
         implementation = list(implementation_candidates)
 
         def pattern_identities(pattern):
