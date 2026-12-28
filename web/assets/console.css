@@ -305,3 +305,9 @@ footer { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wr
 .function-row .reduction { flex-basis: 100%; font-size: 13px; overflow-wrap: anywhere; margin: 0; }
 .function-row[data-evidence="reduced"], .function-row[data-evidence="reduced_source_missing"], .function-row[data-evidence="source_missing"] { border-left: 3px solid var(--amber); padding-left: 10px; }
 .functions { margin-top: 18px; }
+
+.step:is([data-status="paused"],[data-status="limited"],[data-status="skipped"]) .step-state { color: var(--amber); }
+.step:is([data-status="paused"],[data-status="limited"],[data-status="skipped"]) .step-marker { border-color: var(--amber); }
+.step[data-status="paused"] .step-marker::after { content: "Ⅱ"; }
+.step[data-status="limited"] .step-marker::after { content: "!"; }
+.step[data-status="skipped"] .step-marker::after { content: "–"; }

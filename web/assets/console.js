@@ -511,8 +511,13 @@
 
   const limitStop = (run) => ['candidate_token_budget', 'candidate_time_budget', 'run_token_budget', 'ranking_reserve'].includes(run?.summary?.stop_reason || run?.stop_reason);
   function reportBadge(run) {
-    if (run.state === 'completed' && run.summary?.paused) return 'PAUSED';
-    if (run.state === 'completed' && run.summary?.stopped_at !== 'rank') {
+    if (run.state === 'completed') {
+      const labels = { paused: 'PAUSED', limited: 'LIMITED', stopped: 'STOPPED',
+        no_candidates: 'NO CANDIDATES', complete: 'COMPLETE', unknown: 'REPORT READY' };
+      if (run.summary?.paused) return 'PAUSED';
+      if (Object.hasOwn(labels, run.summary?.report_status)) return labels[run.summary.report_status];
+    } else return BADGE[run.state] || run.state.toUpperCase();
+    if (run.summary?.stopped_at !== 'rank') {
       if (run.summary?.report_status === 'limited' || run.summary?.limit_stops && limitStop(run)) return 'LIMITED';
       if (run.summary?.report_status === 'no_candidates') return 'NO CANDIDATES';
     }
@@ -563,7 +568,7 @@
     state.stepperSig = sig;
     const list = $('stepper');
     clear(list);
-    const words = { pending: 'Waiting', active: 'In progress', done: 'Complete', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted' };
+    const words = { paused: 'Paused', limited: 'Limited', skipped: 'Skipped', pending: 'Waiting', active: 'In progress', done: 'Complete', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted' };
     for (const s of stages) {
       list.append(h('li', { class: 'step', dataset: { status: s.status }, 'aria-current': s.status === 'active' ? 'step' : null },
         h('span', { class: 'step-marker', 'aria-hidden': 'true' }),
@@ -703,7 +708,8 @@
     // The server always sends a list of strings; a bare string is accepted and anything else is treated as no evidence.
     const evidence = Array.isArray(f.evidence) ? f.evidence : (typeof f.evidence === 'string' && f.evidence.trim() ? [f.evidence] : []);
     const node = h('li', { class: 'finding', dataset: { top: top ? 'true' : 'false' } },
-      h('span', { class: 'rank', 'aria-label': `Rank ${rank}`, text: String(rank) }),
+      f.unranked || !Number.isInteger(rank) ? h('span', { class: 'rank', 'aria-hidden': 'true', text: '–' })
+        : h('span', { class: 'rank', 'aria-label': `Rank ${rank}`, text: String(rank) }),
       h('div', null,
         h('h3', null, f.function, top && h('span', { class: 'pill tag', dataset: { tone: 'info' }, text: 'TOP SUSPECT' }),
           f.unranked && h('span', { class: 'pill tag', dataset: { tone: 'warn' }, text: 'UNRANKED' })),
@@ -739,7 +745,7 @@
   function evidenceFact(c) {
     if (!c || c.status === 'no_candidates' || !isCount(c.analyzed) || typeof c.evidence_limited !== 'boolean') return null;   // unknown is not "adequate"
     if (!c.analyzed) return ['Evidence', 'No completed analysis'];
-    if (c.evidence_limited !== true) return ['Evidence', 'Adequate'];
+    if (c.evidence_limited !== true) return ['Evidence', `Complete for ${c.analyzed} completed ${c.analyzed === 1 ? 'analysis' : 'analyses'}`];
     const parts = [];
     if (isCount(c.reduced_count) && c.reduced_count) parts.push(`${c.reduced_count} reduced to fit the input budget`);
     if (isCount(c.source_missing_count) && c.source_missing_count) parts.push(`${c.source_missing_count} without contract source`);
@@ -771,6 +777,8 @@
     return node;
   }
   function emptyRankingText(c) {
+    if (c?.resume_at) return 'Analysis paused before final ranking.';
+    if (c?.limited && c.analyzed === 0) return 'No candidate analysis completed.';
     if (c?.blocked_count && !c.resume_at) return `Resource limits affected ${c.blocked_count} candidates. Coverage is incomplete.`;
     if (limitStop(c)) return `Stopped at ${c.stop_reason}. Unanalysed candidate: ${c.stopped_at}.`;
     if (c && c.status === 'no_candidates') return 'No candidate functions were found in this transaction, so nothing was analyzed.';
@@ -789,7 +797,9 @@
     const capture = data.kind === 'capture' || opts.capture;
     const chain = data.chain;
     const stop = limitStop(data.run) ? data.run : data.coverage;
-    const title = data.coverage?.resume_at ? 'Analysis paused'
+    const title = data.coverage?.resume_at ? (data.pause_reason ? `Analysis paused · ${data.pause_reason}` : 'Analysis paused')
+      : data.report_status === 'stopped' ? 'Final ranking stopped'
+      : data.report_status === 'limited' ? 'Report ready with limitations'
       : data.coverage?.report_status === 'limited' && stop?.stopped_at !== 'rank' ? 'Report ready with limitations'
       : limitStop(stop) ? `Stopped at ${stop.stop_reason} · ${stop.stopped_at}`
       : `${shortHash(data.transaction_hash)} on ${chainLabel(chain)}`;
@@ -828,12 +838,15 @@
       !capture && run.model ? ['Model', (modelInfo(run.model) || { label: run.model }).label] : null,
       !capture && run.profile ? ['Profile', run.profile === 'demo' ? 'Demo (short limits)' : 'Evidence (full limits)'] : null,
       run.token_basis && run.token_basis !== 'none' ? ['Tokens', `${run.tokens_total} (${run.token_basis})`] : null,
-      ['Completed', data.timestamp ? fmtDate(data.timestamp) : (run.finished_at ? fmtDate(run.finished_at) : '—')],
+      [coverage.resume_at ? 'Paused' : 'Report generated', data.timestamp ? fmtDate(data.timestamp) : (run.finished_at ? fmtDate(run.finished_at) : '—')],
       !capture ? ['Duration', fmtDuration(data.duration)] : null,
       stats.functions_to_inspect != null ? ['Initial inspection list', String(stats.functions_to_inspect)] : null,
       isCount(metrics.analysis_jobs_started) ? ['Analysis jobs started', String(metrics.analysis_jobs_started)] : null,
       isCount(coverage.blocked_count) ? ['Blocked by limits', String(coverage.blocked_count)] : null,
       isCount(coverage.pending_count) ? ['Pending candidates', String(coverage.pending_count)] : null,
+      isCount(coverage.remaining_groups) ? ['Pending job groups', String(coverage.remaining_groups)] : null,
+      data.ranking_status ? ['Final ranking', data.ranking_status.replaceAll('_', ' ')] : null,
+      data.provider_issue?.resets_at ? ['Reported quota reset', new Date(data.provider_issue.resets_at * 1000).toLocaleString(undefined, { timeZoneName: 'short' })] : null,
       orderFact(data.candidate_order),
       coverageFact(data.coverage),
       evidenceFact(data.coverage),
@@ -862,11 +875,14 @@
         h('p', { class: 'muted', text: 'Request limits include a conservative allowance for input and output. A rejected request can have zero usage.' })));
     }
     const ranking = data.ranking || [];
+    const unranked = Boolean(data.coverage?.resume_at || ['skipped', 'stopped', 'unavailable'].includes(data.ranking_status) || (ranking.length && ranking.every(f => f.unranked)));
     const left = h('section', { class: 'panel' },
-      h('div', { class: 'section-heading' }, h('h2', { text: 'Ranked suspicious functions' }),
+      h('div', { class: 'section-heading' }, h('h2', { text: unranked ? 'Unranked observations' : ranking.length ? 'Ranked suspicious functions' : 'Observations' }),
         h('span', { class: 'muted', text: `${ranking.length} ${ranking.length === 1 ? 'function' : 'functions'}` })));
     if (ranking.length) {
-      left.append(h('ol', { class: 'finding-list' }, ranking.map((f, i) => findingNode(f, chain, { top: i === 0 && !f.unranked, rank: f.rank || i + 1 }))));
+      left.append(h(unranked ? 'ul' : 'ol', { class: 'finding-list' }, ranking.map((f, i) =>
+        findingNode(unranked ? { ...f, unranked: true } : f, chain,
+          { top: !unranked && i === 0 && !f.unranked, rank: unranked ? null : f.rank || i + 1 }))));
     } else {
       left.append(h('p', { class: 'empty', dataset: { coverage: (data.coverage && data.coverage.status) || '' }, text: emptyRankingText(data.coverage) }));
     }
@@ -939,10 +955,13 @@
       if (reportBadge(run) === 'LIMITED') sub = isCount(run.summary.candidate_count)
         ? `${run.summary.analyzed} of ${run.summary.candidate_count} analyzed · ${run.summary.blocked_count} blocked by limits`
         : 'Limited coverage';
-      else if (reportBadge(run) === 'PAUSED') sub = 'Analysis paused';
-      else if (limitStop(run)) sub = `Stopped at ${run.summary.stop_reason} · ${run.summary.stopped_at}`;
+      else if (reportBadge(run) === 'PAUSED') sub = run.summary.pause_reason || 'Analysis paused';
+      else if (reportBadge(run) === 'NO CANDIDATES') sub = 'No functions analyzed';
+      else if (reportBadge(run) === 'REPORT READY') sub = 'Coverage unavailable';
+      else if (run.state === 'completed' && limitStop(run)) sub = `Stopped at ${run.summary.stop_reason} · ${run.summary.stopped_at}`;
       else if (run.state === 'completed' && run.summary) {
-        sub = `${run.summary.findings} ranked ${run.summary.findings === 1 ? 'function' : 'functions'}` + (run.summary.top_function ? ` · top: ${run.summary.top_function}` : '');
+        const count = run.summary.ranked_count ?? run.summary.findings;
+        sub = `${count} ranked ${count === 1 ? 'function' : 'functions'}` + (run.summary.top_function ? ` · top: ${run.summary.top_function}` : '');
       } else if (run.state === 'running') sub = 'In progress';
       else sub = (run.error && run.error.message) || (run.state === 'cancelled' ? 'Cancelled before it finished' : '');
       if (run.resume_from) sub += ` · Continued from ${run.resume_from}`;
