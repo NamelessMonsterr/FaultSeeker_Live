@@ -1175,12 +1175,17 @@ class RunManager:
                         summary.update(analyzed=accounting["analyzed"], failed_count=accounting["failed"],
                                        failures=failures)
                     coverage = normalized.get("coverage") or {}
+                    if coverage:
+                        summary.update(report_status=coverage.get("report_status"),
+                                       candidate_count=coverage["candidates"],
+                                       incomplete_count=coverage["failed_count"],
+                                       blocked_count=coverage["blocked_count"])
                     limits = coverage.get("limit_stops") or {}
                     if limits and accounting:
                         failures = [i for i in failures if not i.get("stop_reason")]
                         summary.update(limit_stops=limits, failed_count=len(failures), failures=failures)
                     resume_at = coverage.get("resume_at")
-                    if coverage.get("stop_reason"):
+                    if coverage.get("stop_reason") and summary.get("stopped_at") != "rank":
                         summary.update({k: coverage[k] for k in ("stop_reason", "stopped_at", "remaining_candidates")})
                     if resume_at:
                         summary.update(paused=True, resume_at=resume_at, resume_from=run.id)
@@ -1195,7 +1200,12 @@ class RunManager:
                 for stage in run.stages:
                     stage["status"] = "done"
                 run.summary = summary
-                if summary.get("stop_reason") in results.LIMITS:
+                if (summary.get("report_status") == "limited" and summary.get("stopped_at") != "rank"
+                        and (not summary.get("stop_reason") or coverage.get("limit_scope") == "individual")):
+                    run.current = {"title": "Report ready with limitations",
+                                   "description": f"{coverage['analyzed']} of {coverage['candidates']} candidates analyzed."}
+                    self._event(run, run.current["title"] + " · " + run.current["description"], "warn")
+                elif summary.get("stop_reason") in results.LIMITS:
                     at = summary["stopped_at"]
                     run.current = {"title": f"Stopped at {summary['stop_reason']}",
                                    "description": "Ranking stopped." if at == "rank" else f"Unanalysed: {at}"}

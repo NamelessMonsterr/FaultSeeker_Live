@@ -4,6 +4,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from faultseeker.utils.evidence import is_error_sentinel, normalize_evidence
+from faultseeker.utils.usage_report import breakdown
 from faultseeker.utils.identity import IdentityError, resolve_identity
 
 from . import settings
@@ -98,7 +99,7 @@ def _count(value) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
-LIMITS = ("candidate_token_budget", "run_token_budget", "candidate_time_budget")
+LIMITS = ("candidate_token_budget", "run_token_budget", "candidate_time_budget", "ranking_reserve")
 
 
 def _coverage(raw_cov) -> Any:
@@ -118,6 +119,11 @@ def _coverage(raw_cov) -> Any:
     if isinstance(limits, dict):
         stop["limit_stops"] = {_shown(i, 256): kind for i, kind in limits.items()
                                if isinstance(i, str) and kind in LIMITS}
+    if raw_cov.get("limit_scope") == "individual" and stop.get("limit_stops"):
+        stop["limit_scope"] = "individual"
+        first = raw_cov.get("first_limit_identity")
+        if isinstance(first, str) and first in stop["limit_stops"]:
+            stop["first_limit_identity"] = first
     return {**stop, **({"resume_at": _shown(resume_at, 256), "pending_count": len(raw_cov.get("pending") or [])}
                if isinstance(resume_at, str) and resume_at else {}),
             "status": raw_cov["status"], "limited": raw_cov.get("limited") is True, "candidates": _count(raw_cov.get("candidates")),
@@ -209,6 +215,22 @@ def _candidate_order(value) -> Optional[Dict[str, Any]]:
     if not first and not groups:
         return None
     return {"first": first, "groups": groups}
+
+
+def _resource_summary(raw):
+    """Keep missing counters unknown for saved reports from earlier versions."""
+    keys = ("run_token_limit", "run_tokens_used", "run_unconfirmed_reserve",
+            "ranking_reserve_tokens", "ranking_phase_tokens", "analysis_jobs_started")
+    values = {k: raw[k] for k in keys if type(raw.get(k)) is int and raw[k] >= 0}
+    values.update(breakdown(raw.get("usage_report"), values.get("run_tokens_used")))
+    if all(k in values for k in keys[:3]):
+        remaining = max(0, values["run_token_limit"] - values["run_tokens_used"]
+                        - values["run_unconfirmed_reserve"])
+        values["remaining"] = remaining
+        if all(k in values for k in keys[3:5]):
+            protected = min(remaining, max(0, values["ranking_reserve_tokens"] - values["ranking_phase_tokens"]))
+            values.update(unused_ranking_reserve=protected, unallocated=remaining - protected)
+    return values
 
 
 def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
@@ -323,6 +345,17 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
 
     # Coverage: what was analyzed, and what a missing finding can and cannot mean.
     coverage = _coverage(raw.get("coverage"))
+    rows = raw.get("function_results")
+    rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("identity"), str)
+            and r.get("execution") in _EXECUTION] if isinstance(rows, list) else []
+    if coverage:
+        if rows:
+            coverage["pending_count"] = sum(r["execution"] == "pending" for r in rows)
+        coverage["blocked_count"] = len(coverage.get("limit_stops", {}))
+        coverage["report_status"] = ("paused" if coverage.get("resume_at") else
+                                     "no_candidates" if coverage["status"] == "no_candidates" else
+                                     "limited" if coverage["limited"] or coverage["evidence_limited"]
+                                     or coverage["blocked_count"] else "complete")
     if not ranking and not candidates:
         if coverage and coverage["status"] == "no_candidates":
             warnings.append("No candidate functions were found in this transaction, so no function was analyzed.")
@@ -337,7 +370,14 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         else:
             warnings.append("No potentially vulnerable functions were identified for this transaction.")
     if coverage and coverage.get("stop_reason") in LIMITS:
-        warnings.append(f"Stopped at {coverage['stop_reason']}. Unanalysed candidate: {coverage['stopped_at']}.")
+        if coverage["blocked_count"] and not coverage.get("resume_at"):
+            blocked = coverage["blocked_count"]
+            warnings.append(f"Resource limits affected {blocked} candidate{_plural(blocked, '', 's')}. "
+                            "See the individual outcomes for each reason.")
+            if coverage.get("first_limit_identity"):
+                warnings.append("First recorded unresolved limit affected " + coverage["first_limit_identity"] + ".")
+        else:
+            warnings.append(f"Stopped at {coverage['stop_reason']}. Unanalysed candidate: {coverage['stopped_at']}.")
     if coverage and coverage.get("resume_at"):
         cause = coverage.get("stop_reason", "run budget reached").replace("_", " ").capitalize()
         warnings.append(f"{cause}. {coverage['pending_count']} candidate(s) await resume.")
@@ -363,6 +403,16 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
 
     gaps = raw.get("evidence_gaps")
     if isinstance(gaps, dict) and gaps:
+        if rows:
+            completed = {r["identity"] for r in rows if r["execution"] == "completed"}
+            missing_failed = [r for r in rows if r["execution"] == "failed"
+                              and "source_unavailable" in str(r.get("failure", ""))]
+            if missing_failed:
+                count = len(missing_failed)
+                warnings.append(f"{count} candidate{_plural(count, '', 's')} failed because source was unavailable "
+                                "and the trace was insufficient. No verdict was reached for "
+                                f"{_plural(count, 'this candidate', 'these candidates')}.")
+            gaps = {k: v for k, v in gaps.items() if k in completed}
         shortened = [k for k, v in gaps.items() if isinstance(v, list) and any(_is_reduction(x) for x in v)]
         no_source = [k for k, v in gaps.items() if isinstance(v, list) and "no function source code" in v]
         unconfirmed = [k for k, v in gaps.items() if isinstance(v, list) and "adequacy not confirmed" in v]
@@ -417,6 +467,7 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         "candidate_order": _candidate_order(raw.get("candidate_order")),
         "candidate_accounting": _accounting(raw.get("function_results"), coverage),
         "functions": _functions(raw.get("function_results")),
+        "resources": _resource_summary(raw),
         "stats": {"functions_to_inspect": debug.get("functions_to_inspect_count"),
                   "forensics_seconds": debug.get("forensics_duration"),
                   "analysis_seconds": debug.get("analysis_duration")},

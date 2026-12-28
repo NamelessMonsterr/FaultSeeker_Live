@@ -82,8 +82,8 @@ def parse_line(line: str) -> Optional[Update]:
     m = _PROGRESS.search(text)
     if m:
         i, n, name = m.group(1), m.group(2), m.group(3)
-        return Update("analyze", f"Analyzing function {i} of {n}", f"Reading {name} against the collected evidence.",
-                      f"Analyzing {name} ({i}/{n})")
+        return Update("analyze", f"Analysis job {i}", f"Reading {name} against the collected evidence.",
+                      f"Analyzing {name} (job {i}, initially planned {n})")
     for pattern, update in _RULES:
         mm = pattern.search(text)
         if mm:
