@@ -1,0 +1,25 @@
+{
+  "run_id": "acb5fbe31eee468e",
+  "txn_hash": "0xc310a0affe2169d1f6feec1c63dbc7f7c62a887fa48795d327d4d2da2d6b111d",
+  "chain": "eth",
+  "model": "codex-proxy-sol",
+  "profile": "demo (600s request / 1500s candidate / 250k candidate / 340k run / 50k reserve / one lane)",
+  "build": "69d2f25",
+  "first_candidates": ["transfer@0x6b175474e89094c44da98b954eedeac495271d0f"],
+  "started": "2026-12-28T11:09 IST",
+  "duration_seconds": 1834,
+  "tokens_total": 286825,
+  "analyzed": 0,
+  "of": 53,
+  "findings": 0,
+  "report_title": "Stopped at candidate_token_budget",
+  "ordering_worked": true,
+  "ordering_evidence": "The run record's first candidate is transfer@0x6b175474e89094c44da98b954eedeac495271d0f, and the normalised result now carries candidate_order {first:[transfer@0x6b175474...], groups:[implementation, pattern, selected]} - the pipeline whitelist fix (90555b4) works, so the report's Analysed-first row renders.",
+  "why_no_finding": "The named candidate was attempted first and still did not finish: 231,628 tokens over 895s, cut at the 250k candidate ceiling. The 26 Dec filtered control finished the same candidate in 601s / 152,377 tokens. A candidate that needs more than the 750s attempt wall is retried, and the retry re-sends the whole prompt, which is what doubles the cost.",
+  "coverage": "0 of 53 analysed; stopped at candidate_token_budget at 03ddf252@0x6085bc95f506c326dcbcd7a6dd6c79fbc18d4686",
+  "fallback": "Per main's rule (28 Dec 11:08): if this run did not produce the finding, the 29th falls back to Bybit alone with the coverage line as the deliverable.",
+  "candidates_head": [
+    {"identity": "transfer@0x6b175474e89094c44da98b954eedeac495271d0f", "ok": false, "tokens": 231628, "elapsed_s": 895, "reason": "candidate_token_budget at the 250k ceiling"},
+    {"identity": "executeOperation@0xebc29199c817dc47ba12e3f86102564d640cbf99", "ok": false, "tokens": 45127, "elapsed_s": 195, "reason": "candidate_token_budget"}
+  ]
+}
