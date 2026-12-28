@@ -112,14 +112,17 @@ class FaultSeekerPipeline:
             ValueError: If input parameters are invalid
             RuntimeError: If analysis stages fail
         """
-        from faultseeker.utils.agent import token_budget
+        from faultseeker.utils.agent import token_budget, tokens_spent, run_budget_reserve
         with token_budget() as ledger:
             result = self._analyze_transaction(txn_link, txn_hash, chain)
             if ledger.blocked and not (result.get("coverage") or {}).get("stop_reason"):
                 # Ranking can return a diagnostic unranked result after a refusal.
                 result["run_stop_reason"] = "run_token_budget"
             result["run_token_limit"] = ledger.limit
+            result["run_tokens_used"] = max(0, tokens_spent() - ledger.start)
+            result["ranking_reserve_tokens"] = run_budget_reserve()
             result["run_unconfirmed_reserve"] = ledger.reserved
+            result["usage_report"] = ledger.usage_report.export()
             return result
 
     def _analyze_transaction(self, txn_link, txn_hash, chain):
@@ -194,6 +197,8 @@ class FaultSeekerPipeline:
             'evidence_gaps': analysis_result.get('evidence_gaps', {}),
             'resumed_from': analysis_result.get('resumed_from'),
             'coverage': analysis_result.get('coverage', {}),
+            'analysis_jobs_started': analysis_result.get('analysis_jobs_started'),
+            'ranking_phase_tokens': analysis_result.get('ranking_phase_tokens'),
             'function_results': analysis_result.get('function_results', []),
             'source_lookups': analysis_result.get('source_lookups', {}),
             'source_provenance': analysis_result.get('source_provenance', {}),
