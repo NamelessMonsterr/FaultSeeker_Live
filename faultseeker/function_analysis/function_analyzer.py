@@ -1860,6 +1860,12 @@ hat node's children, which is exactly
             first = next(iter(limits))
             stop = dict(stop_reason=limits[first], stopped_at=first, remaining_candidates=len(pending),
                         first_limit_identity=first, limit_scope='individual')
+        if stop:
+            # The review walker counts groups. Coverage and pending count unique identities.
+            stop = dict(stop)
+            if self.__dict__.get('review_stop') and 'remaining_candidates' in stop:
+                stop['remaining_groups'] = stop['remaining_candidates']
+            stop['remaining_candidates'] = len(pending)
         omitted = sorted(universe - selected)
         analyzed = [i for i in selected if i in self.examined_function_memo]
         limited = bool(omitted or failed or pending)
