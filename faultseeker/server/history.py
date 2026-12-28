@@ -175,8 +175,10 @@ def document(run) -> dict:
     stages = meta.get("stages") or []
     reached = [s for s in stages if s.get("status") != "pending"]
     return {
-        **{k: meta.get(k) for k in ("key_source", "rpc_mode", "only_candidates", "token_basis",
-                                     "owner", "lease_until", "continue_after_restart", "stop_reason")},
+        # The run's own configuration travels with it: without these a recovered run falls back to the Run defaults,
+        # and a demo run is then reported as "Evidence (full limits)" - a claim about the limits that is simply false.
+        **{k: meta.get(k) for k in ("key_source", "rpc_mode", "only_candidates", "first_candidates", "profile",
+                                     "token_basis", "owner", "lease_until", "continue_after_restart", "stop_reason")},
         "id": meta.get("id"), "txn_hash": meta.get("txn_hash"), "chain": meta.get("chain"),
         "model": meta.get("model"), "provider": meta.get("provider"), "state": meta.get("state"),
         "created_at": meta.get("created_at"), "finished_at": meta.get("finished_at"),
