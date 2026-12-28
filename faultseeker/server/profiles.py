@@ -23,15 +23,19 @@ PROFILES = {
         # 6.2 the same candidate finished in 241s and 47,178 tokens, which is why 360s looked right when only 6.2
         # had been measured. A lane that needs longer per request must be allowed it, or the retries cost the run.
         "FAULTSEEKER_ANALYSIS_SLOW_SECONDS": "600",
+        # ONE attempt per candidate. Two attempts meant a candidate that overran its wall was cut and then re-sent its
+        # whole prompt, paying twice and failing twice: run 7b8a2af7220848b2 spent 150,135 tokens in attempt 1 and
+        # 89,223 in attempt 2 on the same candidate, and run acb5fbe31eee468e spent 231,628 the same way. One attempt
+        # with a wall long enough to finish is the shape that works.
+        "FAULTSEEKER_CANDIDATE_ATTEMPTS": "1",
+        # The wall of that single attempt. A candidate that took 601s (26 Dec) and one that took 895s (28 Dec) both
+        # finish inside 1,200s; the retry after a wall cut is what used to make those two runs cost double.
+        "FAULTSEEKER_CANDIDATE_SECONDS": "1200",
         "FAULTSEEKER_CANDIDATE_TOKENS": "250000",
-        # Above the ~450s a 6.1 attempt needs, below the point where one candidate can hold the whole slot: with two
-        # attempts a candidate can still use its wall, and the run cap is what bounds the run.
-        "FAULTSEEKER_CANDIDATE_SECONDS": "1500",
-        # The whole run, not one candidate. The proxy account allows roughly 1M tokens per five-hour window (957k were
-        # spent in one window on 26 Dec without a 429), so a demo that reached for three candidates at 250k each
-        # would die on a 429 mid-run, which is worse than a clean partial. 340k finishes inside one window and
-        # leaves the coverage line to say what the cap cost.
-        "FAULTSEEKER_RUN_TOKENS": "340000",
+        # The whole run, not one candidate. 500k is sized so two candidates can be ATTEMPTED after Stage 1 (about 110k)
+        # even when the first spends its full 250k ceiling: at 340k the second candidate was started with 50k and the
+        # third with nothing, which is how a demo reported 0 of 3 with two candidates never really tried.
+        "FAULTSEEKER_RUN_TOKENS": "500000",
         # 50k of that cap belongs to the ranking stage and nothing else. Without it a run that spends the cap on
         # candidates stops during ranking and the report reads "Stopped at run_token_budget" with unranked findings;
         # with it the candidate phase ends early, the ranking completes, and the coverage line names what it cost.
