@@ -413,6 +413,7 @@ async def get_result(run_id: str, download: str = ""):
                    "created_at": meta["created_at"], "finished_at": meta["finished_at"], "rpc_mode": run.rpc_mode,
                    "tokens_total": run.tokens_total, "token_basis": run.token_basis,
                    "stop_reason": run.stop_reason, "stopped_at": (run.summary or {}).get("stopped_at"),
+                   "only_candidates": list(run.only_candidates or []),
                    "raw_available": (settings.RUNS_DIR / run.id / "result.raw.json").is_file()}
     return data
 
