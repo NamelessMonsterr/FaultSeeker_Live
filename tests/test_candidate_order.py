@@ -163,3 +163,11 @@ def test_the_report_renders_the_order_row():
     assert "function orderFact(order)" in js
     assert "orderFact(data.candidate_order)" in js
     assert "'Requested first'" in js
+
+
+def test_the_form_offers_the_only_candidates_filter_and_sends_it():
+    html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+    js = (ROOT / "web/assets/console.js").read_text(encoding="utf-8")
+    assert 'id="only-candidates"' in html and "name=\"only_candidates\"" in html
+    assert "only_candidates: 'only-candidates'" in js
+    assert "if (onlyList.length) payload.only_candidates = onlyList;" in js
