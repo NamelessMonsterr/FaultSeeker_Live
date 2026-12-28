@@ -31,7 +31,7 @@ PROFILES = {
         # The wall of that single attempt. A candidate that took 601s (26 Dec) and one that took 895s (28 Dec) both
         # finish inside 1,200s; the retry after a wall cut is what used to make those two runs cost double.
         "FAULTSEEKER_CANDIDATE_SECONDS": "1200",
-        "FAULTSEEKER_CANDIDATE_TOKENS": "250000",
+        "FAULTSEEKER_CANDIDATE_TOKENS": "300000",
         # The whole run, not one candidate. 500k is sized so two candidates can be ATTEMPTED after Stage 1 (about 110k)
         # even when the first spends its full 250k ceiling: at 340k the second candidate was started with 50k and the
         # third with nothing, which is how a demo reported 0 of 3 with two candidates never really tried.
