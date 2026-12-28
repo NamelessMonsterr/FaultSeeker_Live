@@ -14,6 +14,7 @@ from ollama import Client as OllamaClient, chat
 from openai import OpenAI
 import os
 from faultseeker.prompts.answer_first import OBJECT_FIRST, ARRAY_FIRST, ADEQUACY_FIRST
+from faultseeker.utils.usage_report import UsageReport
 from faultseeker.utils.provider_io import ProviderBusy, bounded_call
 from faultseeker.budget import BudgetExceeded, InputBudget, Part, fit_parts
 from faultseeker.providers import ProviderConfigError, ResolvedModel, load_registry
@@ -74,6 +75,7 @@ class TokenLedger:
         self.reserved = 0
         self.blocked = False
         self.bases = set()
+        self.usage_report = UsageReport() if scope == "run" else None
 
     @property
     def basis(self):
@@ -267,6 +269,8 @@ def _report_usage(completion, label="", reply=None):
     _TOKENS_SPENT += charged
     for ledger in _SPENDING.get():
         ledger.bases.add(basis)
+        if ledger.usage_report is not None:
+            ledger.usage_report.receipt(prompt, output, charged, basis != "provider")
     if call is not None:
         call.settle(charged)
     step = f"{label} " if label else ""
