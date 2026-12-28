@@ -1852,11 +1852,14 @@ hat node's children, which is exactly
         failed = sorted(selected.intersection(self.unresolved_failures) - awaiting_retry)
         pending = sorted(selected - set(self.examined_function_memo) - set(failed))
         recorded = getattr(self, '_limit_stops', {})
-        limits = {i: recorded[i] for i in failed if i in recorded}
+        # Preserve event order. Sorting identities here used to invent a stopping point.
+        failed_set = set(failed)
+        limits = {i: reason for i, reason in recorded.items() if i in failed_set}
         stop = getattr(self, 'review_stop', None)
         if limits and not stop:
             first = next(iter(limits))
-            stop = dict(stop_reason=limits[first], stopped_at=first, remaining_candidates=len(pending))
+            stop = dict(stop_reason=limits[first], stopped_at=first, remaining_candidates=len(pending),
+                        first_limit_identity=first, limit_scope='individual')
         omitted = sorted(universe - selected)
         analyzed = [i for i in selected if i in self.examined_function_memo]
         limited = bool(omitted or failed or pending)
@@ -2540,6 +2543,12 @@ time.time(),
 
     def _carry_append(self, record):
         """Append one finished candidate to this run's record file, so a restart costs that candidate at most."""
+        # Count the completed job once, before optional checkpoint I/O. Inherited rows
+        # use _carry_append_raw and belong to the earlier run.
+        from faultseeker.utils.agent import current_ledger
+        usage = getattr(current_ledger('run'), 'usage_report', None)
+        if usage is not None:
+            usage.job(record['ok'], record['tokens'])
         carry_out = getattr(self, 'carry_out', '')
         if not carry_out:
             return
@@ -3210,6 +3219,7 @@ time.time(),
         self._review_function_calls()
         self._raise_if_unresolved_failures()
 
+        before_ranking = tokens_spent()
         self._process_potentially_vulnerable_functions()
         if self.unresolved_failures and not self.examined_function_memo and not self.resume_at:
             self.ranked_result = []
@@ -3231,6 +3241,8 @@ time.time(),
         result = {
             'duration': time.time() - start_time,
             "ranked_result": self.ranked_result,
+            "ranking_phase_tokens": max(0, tokens_spent() - before_ranking),
+            "analysis_jobs_started": getattr(self, '_candidate_index', 0),
             'ranking_problem': self.ranking_problem,
             'ranking_coverage': getattr(self, 'ranking_coverage', None),
             'evidence_gaps': {k: list(v) for k, v in self.evidence_gaps.items()},
