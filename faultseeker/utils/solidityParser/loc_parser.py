@@ -6,7 +6,6 @@ from faultseeker.utils.solidityParser.antlrGenerated.SolidityLexer import Solidi
 from faultseeker.utils.solidityParser.antlrGenerated.SolidityParser import SolidityParser
 from faultseeker.utils.solidityParser.antlrGenerated.SolidityListener import SolidityListener
 from eth_utils import keccak, to_hex
- 
 
 
 class CustomizedSolidityListener(SolidityListener):
@@ -22,7 +21,14 @@ class CustomizedSolidityListener(SolidityListener):
 
     def get_position(self, ctx):
         return ctx.start.line, ctx.stop.line if ctx.stop else ctx.start.line
-    
+
+    def _location(self, ctx):
+        start, end = self.get_position(ctx)
+        loc = {"start_line": start, "end_line": end}
+        if ctx.stop and 0 <= ctx.start.start <= ctx.stop.stop:
+            loc.update(start_offset=ctx.start.start, end_offset=ctx.stop.stop + 1)
+        return loc
+
     def enterImportDirective(self, ctx: SolidityParser.ImportDirectiveContext):
         if len(self.contracts) == 1:
             if ctx.stop:
@@ -84,12 +90,12 @@ class CustomizedSolidityListener(SolidityListener):
             function_name = ''
         # if function_name.startswith('test'):
         #     self.isMainContract = True
-        start_line, end_line = self.get_position(ctx)
         if self.current_contract:
-            self.contracts[self.current_contract]["functions"][function_name] = {
-                "start_line": start_line,
-                "end_line": end_line
-            }
+            contract = self.contracts[self.current_contract]
+            loc = self._location(ctx)
+            # Preserve the legacy name lookup while retaining every overload in source order.
+            contract["functions"][function_name] = loc
+            contract.setdefault("definitions", {}).setdefault(function_name, []).append(loc)
             if ctx.block():
                 child_count = ctx.block().getChildCount()
                 if child_count <= 2:
@@ -105,10 +111,8 @@ class CustomizedSolidityListener(SolidityListener):
         """The constructor is source too: it sets the guard and the storage the analysis reasons about."""
         if not self.current_contract:
             return
-        start_line, end_line = self.get_position(ctx)
         self.contracts[self.current_contract]["functions"].setdefault("constructor", {
-            "start_line": start_line,
-            "end_line": end_line,
+            **self._location(ctx),
             "kind": "constructor",
         })
 
@@ -117,10 +121,8 @@ class CustomizedSolidityListener(SolidityListener):
         name = ctx.identifier().getText() if ctx.identifier() else ''
         if not name or not self.current_contract:
             return
-        start_line, end_line = self.get_position(ctx)
         self.contracts[self.current_contract]["functions"].setdefault(name, {
-            "start_line": start_line,
-            "end_line": end_line,
+            **self._location(ctx),
             "kind": "modifier",
         })
 
@@ -129,24 +131,21 @@ class CustomizedSolidityListener(SolidityListener):
         if not self.current_contract:
             return
         identifier = ctx.identifier()
-        names = [identifier.getText()] if identifier else []
-        if not names:
+        if not identifier:
             return
-        start_line, end_line = self.get_position(ctx)
-        for name in names:
-            self.contracts[self.current_contract]["functions"].setdefault(name, {
-                "start_line": start_line,
-                "end_line": end_line,
-                "kind": "state variable",
-            })
+        name = identifier.getText()
+        self.contracts[self.current_contract]["functions"].setdefault(name, {
+            **self._location(ctx),
+            "kind": "state variable",
+        })
 
     def enterEventDefinition(self, ctx:SolidityParser.EventDefinitionContext):
         self.contracts[self.current_contract]["events"].append(ctx.getText())
-        
+
     def _compute_function_signature(function_name):
         signature = "transfer(address,uint256)"
         hash_bytes = keccak(text=signature)
-        return to_hex(hash_bytes[:4])  
+        return to_hex(hash_bytes[:4])
 
     # def enterStateVariableDeclaration(self, ctx:SolidityParser.StateVariableDeclarationContext):
     #     # This assumes the state variable is declared with an identifier.
@@ -169,11 +168,10 @@ class CustomizedSolidityListener(SolidityListener):
     #             self.contracts[self.current_contract]["state_variables"].append(variable_info)
     #         else:
     #             self.contracts['global_state_variables'].append(variable_info)
-    
+
     def get_contracts_info(self):
         # self.contracts['last_line_of_import'] = self.last_line_of_import
         return self.contracts
-
 
 
 def antlr_listener(f):
