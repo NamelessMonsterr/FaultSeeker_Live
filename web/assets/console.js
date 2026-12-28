@@ -509,7 +509,15 @@
     }
   }
 
-  const limitStop = (run) => ['candidate_token_budget', 'candidate_time_budget', 'run_token_budget'].includes(run?.summary?.stop_reason || run?.stop_reason);
+  const limitStop = (run) => ['candidate_token_budget', 'candidate_time_budget', 'run_token_budget', 'ranking_reserve'].includes(run?.summary?.stop_reason || run?.stop_reason);
+  function reportBadge(run) {
+    if (run.state === 'completed' && run.summary?.paused) return 'PAUSED';
+    if (run.state === 'completed' && run.summary?.stopped_at !== 'rank') {
+      if (run.summary?.report_status === 'limited' || run.summary?.limit_stops && limitStop(run)) return 'LIMITED';
+      if (run.summary?.report_status === 'no_candidates') return 'NO CANDIDATES';
+    }
+    return limitStop(run) ? 'STOPPED' : BADGE[run.state] || run.state.toUpperCase();
+  }
   const BADGE = { running: 'IN PROGRESS', completed: 'COMPLETE', failed: 'FAILED', cancelled: 'CANCELLED', interrupted: 'INTERRUPTED' };
 
   function applyRun(data) {
@@ -523,7 +531,7 @@
     $('run-title').textContent = `Analyzing ${shortHash(run.txn_hash)}`;
     document.title = `${run.state === 'running' ? 'Analyzing' : 'Run'} ${shortHash(run.txn_hash)} | FaultSeeker`;
     $('running').dataset.state = run.state;
-    document.querySelector('.running-badge').textContent = limitStop(run) ? 'STOPPED' : BADGE[run.state] || run.state.toUpperCase();
+    document.querySelector('.running-badge').textContent = reportBadge(run);
     $('active-task').textContent = run.current.title;
     $('active-description').textContent = run.current.description;
     renderStepper(run.stages);
@@ -719,7 +727,7 @@
     if (!order || !order.first || !order.first.length) return null;
     const groups = (order.groups || []).join(' -> ');
     const named = order.first.map((i) => i.replace('@', ' @ ')).join(', ');
-    return ['Analysed first', `${named}${groups ? ` (group order: ${groups})` : ''}`];
+    return ['Requested first', `${named}${groups ? ` (group order: ${groups})` : ''}`];
   }
 
   function coverageFact(c) {
@@ -730,14 +738,14 @@
   // Two axes: execution (was every candidate analyzed) and evidence (did what the model saw suffice). Never conflated.
   function evidenceFact(c) {
     if (!c || c.status === 'no_candidates' || !isCount(c.analyzed) || typeof c.evidence_limited !== 'boolean') return null;   // unknown is not "adequate"
-    if (c.stop_reason && !c.analyzed) return null;
+    if (!c.analyzed) return ['Evidence', 'No completed analysis'];
     if (c.evidence_limited !== true) return ['Evidence', 'Adequate'];
     const parts = [];
     if (isCount(c.reduced_count) && c.reduced_count) parts.push(`${c.reduced_count} reduced to fit the input budget`);
     if (isCount(c.source_missing_count) && c.source_missing_count) parts.push(`${c.source_missing_count} without contract source`);
     return ['Evidence', `Limited${parts.length ? ' (' + parts.join(', ') + ')' : ''}`];
   }
-  const EXEC_LABEL = { completed: 'Completed', failed: 'Failed', omitted: 'Not analyzed' };
+  const EXEC_LABEL = { completed: 'Completed', failed: 'Failed', pending: 'Pending', omitted: 'Not analyzed' };
   const EVID_LABEL = { complete: 'Evidence complete', reduced: 'Evidence reduced', source_missing: 'Source missing',
     reduced_source_missing: 'Reduced, source missing', not_analyzed: 'No evidence analyzed' };
   function functionsPanel(list) {
@@ -755,17 +763,19 @@
         (Array.isArray(f.reductions) ? f.reductions : []).forEach((r) => {
           li.append(h('p', { class: 'muted reduction', text: `${r.action === 'omitted' ? 'Omitted' : 'Shortened'} in ${r.step}: ${r.section} (${r.tier}), ${r.original_bytes} → ${r.kept_bytes} bytes` }));
         });
-        if (f.failure) li.append(h('p', { class: 'muted reduction', text: f.stop_reason ? `Stopped at ${f.stop_reason}` : `Failure: ${f.failure}` }));
+        if (f.reason) li.append(h('p', { class: 'muted reduction', text: f.reason }));
+        if (f.failure) li.append(h('p', { class: 'muted reduction', text: f.stop_reason ? `Limit reached · ${f.stop_reason}` : `Failure: ${f.failure}` }));
         return li;
       })));
     if (limited) node.open = true;
     return node;
   }
   function emptyRankingText(c) {
+    if (c?.blocked_count && !c.resume_at) return `Resource limits affected ${c.blocked_count} candidates. Coverage is incomplete.`;
     if (limitStop(c)) return `Stopped at ${c.stop_reason}. Unanalysed candidate: ${c.stopped_at}.`;
     if (c && c.status === 'no_candidates') return 'No candidate functions were found in this transaction, so nothing was analyzed.';
-    if (c && c.limited === true && isCount(c.analyzed) && isCount(c.omitted_count)) {
-      return `No function was flagged among the ${c.analyzed} analyzed. ${c.omitted_count} candidate${c.omitted_count === 1 ? ' was' : 's were'} not analyzed, so this is not a clean result.`;
+    if (c && c.limited === true && isCount(c.analyzed) && isCount(c.candidates)) {
+      return `No function was flagged among the ${c.analyzed} analyzed. ${Math.max(0, c.candidates - c.analyzed)} candidate${c.candidates - c.analyzed === 1 ? ' was' : 's were'} not analyzed, so this is not a clean result.`;
     }
     if (c && c.evidence_limited === true) {
       return 'No function was flagged, but the evidence the model saw was limited (see Evidence above), so this is not a clean result.';
@@ -779,7 +789,9 @@
     const capture = data.kind === 'capture' || opts.capture;
     const chain = data.chain;
     const stop = limitStop(data.run) ? data.run : data.coverage;
-    const title = limitStop(stop) ? `Stopped at ${stop.stop_reason} · ${stop.stopped_at}`
+    const title = data.coverage?.resume_at ? 'Analysis paused'
+      : data.coverage?.report_status === 'limited' && stop?.stopped_at !== 'rank' ? 'Report ready with limitations'
+      : limitStop(stop) ? `Stopped at ${stop.stop_reason} · ${stop.stopped_at}`
       : `${shortHash(data.transaction_hash)} on ${chainLabel(chain)}`;
     document.title = `Report ${shortHash(data.transaction_hash)} | FaultSeeker`;
 
@@ -807,6 +819,8 @@
     }
 
     const stats = data.stats || {};
+    const metrics = data.resources || {};
+    const coverage = data.coverage || {};
     const run = data.run || {};
     const facts = [
       ['Transaction', explorerLink('tx', chain, data.transaction_hash)],
@@ -816,13 +830,37 @@
       run.token_basis && run.token_basis !== 'none' ? ['Tokens', `${run.tokens_total} (${run.token_basis})`] : null,
       ['Completed', data.timestamp ? fmtDate(data.timestamp) : (run.finished_at ? fmtDate(run.finished_at) : '—')],
       !capture ? ['Duration', fmtDuration(data.duration)] : null,
-      stats.functions_to_inspect != null ? ['Functions inspected', String(stats.functions_to_inspect)] : null,
+      stats.functions_to_inspect != null ? ['Initial inspection list', String(stats.functions_to_inspect)] : null,
+      isCount(metrics.analysis_jobs_started) ? ['Analysis jobs started', String(metrics.analysis_jobs_started)] : null,
+      isCount(coverage.blocked_count) ? ['Blocked by limits', String(coverage.blocked_count)] : null,
+      isCount(coverage.pending_count) ? ['Pending candidates', String(coverage.pending_count)] : null,
       orderFact(data.candidate_order),
       coverageFact(data.coverage),
       evidenceFact(data.coverage),
     ].filter(Boolean);
     box.append(h('dl', { class: 'facts' }, facts.map(([k, v]) => h('div', { class: 'fact' }, h('dt', { text: k }), h('dd', null, v)))));
 
+    if (isCount(metrics.run_tokens_used)) {
+      const counters = [
+        ['Run limit', metrics.run_token_limit], ['Used', metrics.run_tokens_used],
+        ['Model calls with usage', metrics.usage_records], ['Estimated calls', metrics.estimated_records],
+        ['Input tokens', metrics.input_tokens], ['Output tokens', metrics.output_tokens],
+        metrics.unsplit_records ? ['Tokens without a split', metrics.unsplit_tokens] : [],
+        ['Successful jobs', metrics.successful_jobs], ['Failed jobs', metrics.failed_jobs],
+        ['Failed jobs with zero usage', metrics.zero_cost_failed_jobs],
+        ['Successful job tokens', metrics.successful_job_tokens], ['Failed job tokens', metrics.failed_job_tokens],
+        ['Other usage', metrics.other_tokens],
+        ['Unconfirmed reservations', metrics.run_unconfirmed_reserve], ['Remaining', metrics.remaining],
+        ['Reserved for ranking', metrics.ranking_reserve_tokens], ['Ranking phase usage', metrics.ranking_phase_tokens],
+        ['Unused ranking reserve', metrics.unused_ranking_reserve], ['Remaining outside reserve', metrics.unallocated]
+      ].filter(([, value]) => isCount(value));
+      box.append(h('section', { class: 'panel' }, h('h2', { text: 'Token accounting' }),
+        h('dl', { class: 'facts' }, counters.map(([key, value]) => h('div', { class: 'fact' },
+          h('dt', { text: key }), h('dd', { text: value.toLocaleString() })))),
+        ...(isCount(metrics.failed_job_tokens) ? [h('p', { class: 'muted',
+          text: 'A job can cover multiple candidates. Job totals and input/output totals describe the same usage. Other usage includes initial processing, ranking and any usage outside recorded jobs.' })] : []),
+        h('p', { class: 'muted', text: 'Request limits include a conservative allowance for input and output. A rejected request can have zero usage.' })));
+    }
     const ranking = data.ranking || [];
     const left = h('section', { class: 'panel' },
       h('div', { class: 'section-heading' }, h('h2', { text: 'Ranked suspicious functions' }),
@@ -898,7 +936,11 @@
     const now = Date.now() / 1000;
     for (const run of runs) {
       let sub;
-      if (limitStop(run)) sub = `Stopped at ${run.summary.stop_reason} · ${run.summary.stopped_at}`;
+      if (reportBadge(run) === 'LIMITED') sub = isCount(run.summary.candidate_count)
+        ? `${run.summary.analyzed} of ${run.summary.candidate_count} analyzed · ${run.summary.blocked_count} blocked by limits`
+        : 'Limited coverage';
+      else if (reportBadge(run) === 'PAUSED') sub = 'Analysis paused';
+      else if (limitStop(run)) sub = `Stopped at ${run.summary.stop_reason} · ${run.summary.stopped_at}`;
       else if (run.state === 'completed' && run.summary) {
         sub = `${run.summary.findings} ranked ${run.summary.findings === 1 ? 'function' : 'functions'}` + (run.summary.top_function ? ` · top: ${run.summary.top_function}` : '');
       } else if (run.state === 'running') sub = 'In progress';
@@ -907,7 +949,7 @@
       list.append(h('button', { type: 'button', class: 'history-row', onclick: () => { location.hash = run.state === 'completed' ? `#result/${run.id}` : `#run/${run.id}`; } },
         h('span', { class: 'hash', text: run.txn_hash }),
         h('span', { class: 'meta' }, h('span', { class: 'pill', text: (chainInfo(run.chain) || { short: run.chain }).short }),
-          h('span', { class: 'pill', dataset: { tone: limitStop(run) ? 'warn' : tone[run.state] || '' }, text: limitStop(run) ? 'STOPPED' : (BADGE[run.state] || run.state).toUpperCase() })),
+          h('span', { class: 'pill', dataset: { tone: ['LIMITED', 'STOPPED', 'PAUSED', 'NO CANDIDATES'].includes(reportBadge(run)) ? 'warn' : tone[run.state] || '' }, text: reportBadge(run) })),
         h('span', { class: 'sub', text: [timeAgo(now - run.created_at), (modelInfo(run.model) || { label: run.model }).label, sub].filter(Boolean).join(' · ') })));
     }
   }
