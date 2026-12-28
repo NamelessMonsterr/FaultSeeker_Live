@@ -299,7 +299,7 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         ranking = [dict(c, rank=i + 1, unranked=True) for i, c in enumerate(candidates)]
         candidates = []
     elif problem:
-        warnings.append(f"The ranking request could not be used: {problem}.")
+        warnings.append(f"The ranking request could not be used: {str(problem).strip().rstrip('.')}.")
 
     # Findings that were not accepted (identity or evidence), and evidence that could not be shown.
     if bad_identity:
