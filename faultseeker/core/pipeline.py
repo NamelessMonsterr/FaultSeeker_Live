@@ -3,7 +3,7 @@ import json
 import time
 import re
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Tuple
 from faultseeker.core.config import FaultSeekerConfig
 
@@ -205,7 +205,7 @@ class FaultSeekerPipeline:
 
             # Metadata
             'duration': time.time() - start_time,
-            'timestamp': datetime.now().isoformat(),
+            'timestamp': datetime.now(timezone.utc).isoformat(),   # the zone travels with it: a bare wall clock reads wrong by the offset
 
             # Optional: Store full results for debugging (can be removed in production)
             '_debug': {
