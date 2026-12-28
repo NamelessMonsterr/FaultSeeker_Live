@@ -1161,9 +1161,15 @@ class RunManager:
             else:
                 try:
                     normalized = results.normalize(raw, model_errors=run.model_errors)
-                    top = normalized["ranking"][0]["function"] if normalized["ranking"] else None
+                    ranked = [r for r in normalized["ranking"] if not r.get("unranked")]
+                    top = ranked[0]["function"] if ranked else None
                     summary = {"findings": len(normalized["ranking"]), "top_function": top,
                                "warnings": len(normalized["warnings"]), "duration": normalized.get("duration")}
+                    summary.update(ranked_count=len(ranked), unranked_count=len(normalized["ranking"]) - len(ranked)
+                                   + len(normalized["candidates"]))
+                    for key in ("report_status", "ranking_status", "pause_reason", "provider_issue"):
+                        if key in normalized:
+                            summary[key] = normalized[key]
                     if raw.get("run_stop_reason") == "run_token_budget":
                         summary.update(stop_reason="run_token_budget", stopped_at="rank", remaining_candidates=0)
                     for key in ("run_token_limit", "run_unconfirmed_reserve"):
@@ -1176,7 +1182,7 @@ class RunManager:
                                        failures=failures)
                     coverage = normalized.get("coverage") or {}
                     if coverage:
-                        summary.update(report_status=coverage.get("report_status"),
+                        summary.update(pending_count=coverage.get("pending_count", 0),
                                        candidate_count=coverage["candidates"],
                                        incomplete_count=coverage["failed_count"],
                                        blocked_count=coverage["blocked_count"])
@@ -1189,9 +1195,6 @@ class RunManager:
                         summary.update({k: coverage[k] for k in ("stop_reason", "stopped_at", "remaining_candidates")})
                     if resume_at:
                         summary.update(paused=True, resume_at=resume_at, resume_from=run.id)
-                    if summary.get("stop_reason") == "run_token_budget" and summary.get("stopped_at") == "rank":
-                        normalized["warnings"].append("Ranking stopped at run_token_budget.")
-                        summary["warnings"] = len(normalized["warnings"])
                     self._write_result(run, normalized)
                 except Exception as exc:  # noqa: BLE001
                     raise ResultProcessingError(f"{type(exc).__name__}: {exc}") from exc
@@ -1200,24 +1203,30 @@ class RunManager:
                 for stage in run.stages:
                     stage["status"] = "done"
                 run.summary = summary
-                if (summary.get("report_status") == "limited" and summary.get("stopped_at") != "rank"
-                        and (not summary.get("stop_reason") or coverage.get("limit_scope") == "individual")):
-                    run.current = {"title": "Report ready with limitations",
-                                   "description": f"{coverage['analyzed']} of {coverage['candidates']} candidates analyzed."}
-                    self._event(run, run.current["title"] + " · " + run.current["description"], "warn")
-                elif summary.get("stop_reason") in results.LIMITS:
-                    at = summary["stopped_at"]
-                    run.current = {"title": f"Stopped at {summary['stop_reason']}",
-                                   "description": "Ranking stopped." if at == "rank" else f"Unanalysed: {at}"}
-                    self._set_stage(run, "rank" if at == "rank" else "analyze", "failed")
-                    self._event(run, run.current["title"] + " · " + at, "warn")
-                elif resume_at:
-                    cause = summary.get("stop_reason", "run budget reached").replace("_", " ").capitalize()
-                    run.current = {"title": "Analysis paused", "description": f"{cause}. Partial report ready."}
-                    self._event(run, f"Resume from run {run.id} at {resume_at}", "warn")
+                outcome = summary["report_status"]
+                if outcome == "paused":
+                    self._set_stage(run, "analyze", "paused")
+                    title = "Analysis paused"
+                    description = f"{summary['pause_reason']}. Pending candidates: {summary['pending_count']}."
+                elif outcome == "stopped":
+                    self._set_stage(run, "report", "limited")
+                    title, description = "Ranking stopped", "Final ranking reached the run token limit."
+                elif outcome == "limited":
+                    self._set_stage(run, "report", "limited")
+                    if coverage.get("limited"):
+                        self._set_stage(run, "analyze", "limited")
+                    title = "Report ready with limitations"
+                    description = (f"{coverage['analyzed']} of {coverage['candidates']} candidates analyzed."
+                                   if coverage else "Coverage unavailable.")
+                elif outcome == "no_candidates":
+                    self._set_stage(run, "analyze", "skipped")
+                    title, description = "No candidates", "No functions were analyzed."
+                elif outcome == "unknown":
+                    title, description = "Report ready", "Coverage unavailable."
                 else:
-                    run.current = {"title": "Report ready", "description": "The analysis finished."}
-                    self._event(run, "Report ready", "success")
+                    title, description = "Report ready", "The analysis finished."
+                run.current = {"title": title, "description": description}
+                self._event(run, title + " · " + description, "success" if outcome == "complete" else "warn")
         else:
             run.state, run.error = "failed", self._classify_failure(run, rc)
         if run.state in ("failed", "cancelled", "interrupted"):

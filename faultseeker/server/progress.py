@@ -7,7 +7,7 @@ STAGES = [
     {"id": "collect", "label": "Collect transaction"},
     {"id": "trace", "label": "Analyze trace"},
     {"id": "actors", "label": "Classify addresses"},
-    {"id": "rank", "label": "Rank functions"},
+    {"id": "rank", "label": "Prepare candidates"},
     {"id": "analyze", "label": "Analyze functions"},
     {"id": "report", "label": "Compile report"},
 ]
@@ -48,11 +48,11 @@ _RULES = [
      Update("actors", "Forensics complete", "Stage 1 finished. Preparing the function ranking.",
             "Transaction-level forensics finished", complete_stage="actors")),
     (re.compile(r"Ranking suspicious functions"),
-     Update("rank", "Ranking suspicious functions",
+     Update("rank", "Preparing candidates",
             "Filtering out read-only and standard functions to focus on custom logic.",
-            "Ranking suspicious functions")),
+            "Preparing candidates")),
     (re.compile(r"Ranking completed - (\d+) addresses"),
-     Update("rank", "Ranking complete", "Queued addresses for source-level analysis.",
+     Update("rank", "Candidates prepared", "Queued addresses for source-level analysis.",
             None, complete_stage="rank")),
     (re.compile(r"Downloading contract source code"),
      Update("analyze", "Downloading contract source",
@@ -63,7 +63,7 @@ _RULES = [
             "The model is narrowing the calls and reasoning about each candidate function.",
             "Reviewing function calls")),
     (re.compile(r"Function analysis completed"),
-     Update("analyze", "Function analysis complete", "Compiling the ranked report.",
+     Update("analyze", "Analysis phase ended", "Compiling the report.",
             "Function-level analysis finished", complete_stage="analyze")),
 ]
 _PROGRESS = re.compile(r"\[(\d+)/(\d+)\]\s+Analyzing\s+(.+?)(?:\s*\(created contract param\))?\.\.\.")
@@ -90,7 +90,7 @@ def parse_line(line: str) -> Optional[Update]:
             if update.stage == "rank" and update.complete_stage == "rank":
                 c = _COUNT.search(text)
                 return Update(update.stage, update.title, update.description,
-                              f"Ranking finished: {c.group(1)} address(es) queued" if c else None,
+                              f"Candidates prepared: {c.group(1)} address(es) queued" if c else None,
                               complete_stage="rank")
             return update
     return None

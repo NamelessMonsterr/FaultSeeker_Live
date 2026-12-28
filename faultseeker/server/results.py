@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from faultseeker.utils.evidence import is_error_sentinel, normalize_evidence
 from faultseeker.utils.usage_report import breakdown
+from faultseeker.utils.report_state import state as report_state
 from faultseeker.utils.identity import IdentityError, resolve_identity
 
 from . import settings
@@ -310,15 +311,47 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         detail = f": {shown}{more}" if shown else ""
         warnings.append(f"{total_dropped} ranking entr{'y was' if total_dropped == 1 else 'ies were'} "
                         f"not valid function names and were left out{detail}.")
-    if not ranking and candidates:
+    # Coverage: what was analyzed, and what a missing finding can and cannot mean.
+    coverage = _coverage(raw.get("coverage"))
+    rows = raw.get("function_results")
+    rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("identity"), str)
+            and r.get("execution") in _EXECUTION] if isinstance(rows, list) else []
+    if coverage:
+        if rows and len(rows) == coverage["candidates"]:
+            coverage["pending_count"] = sum(r["execution"] == "pending" for r in rows)
+        coverage["blocked_count"] = len(coverage.get("limit_stops", {}))
+        raw_cov = raw["coverage"]
+        if "remaining_groups" in raw_cov:
+            coverage["remaining_groups"] = _count(raw_cov["remaining_groups"])
+        if coverage.get("resume_at"):
+            pending = coverage["pending_count"]
+            if "remaining_groups" not in coverage and coverage.get("remaining_candidates", pending) != pending:
+                coverage["reported_remaining_legacy"] = coverage["remaining_candidates"]
+            coverage["remaining_candidates"] = pending
+    status = report_state(coverage, ranked=bool(ranking), unranked=bool(candidates),
+                          ranking_problem=bool(problem), rank_stop=raw.get("run_stop_reason") == "run_token_budget",
+                          diagnostic=raw.get("provider_issue"))
+    if coverage:
+        coverage["report_status"] = status["report_status"]
+    skipped = status["ranking_status"] == "skipped"
+    if status["ranking_status"] == "stopped":
+        warnings.append("Final ranking stopped at the run token limit. Observations are unranked.")
+        ranking = [dict(c, rank=None, unranked=True) for c in ranking + candidates]
+        candidates = []
+    elif skipped:
+        warnings.append("Final ranking was skipped because analysis paused." +
+                        (" Observations are unranked." if candidates or ranking else ""))
+        ranking = [dict(c, rank=None, unranked=True) for c in ranking + candidates]
+        candidates = []
+    elif not ranking and candidates:
         if problem:
-            reason = f" Reason: {problem}."
+            reason = f" Reason: {problem.rstrip('.')}."
         elif not ranked_keys:
             reason = " Reason: the ranking reply was empty or not a list of function names."
         else:
             reason = f" Reason: none of its {len(ranked_keys)} entries matched an analyzed function."
         warnings.append("The model did not return a usable ranking, so candidates are shown unranked." + reason)
-        ranking = [dict(c, rank=i + 1, unranked=True) for i, c in enumerate(candidates)]
+        ranking = [dict(c, rank=None, unranked=True) for c in candidates]
         candidates = []
     elif problem:
         warnings.append(f"The ranking request could not be used: {str(problem).strip().rstrip('.')}.")
@@ -343,22 +376,11 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
             warnings.append(f"{total} model verdict {_plural(total, 'entry was', 'entries were')} rejected ({reasons}) "
                             "and not shown as findings.")
 
-    # Coverage: what was analyzed, and what a missing finding can and cannot mean.
-    coverage = _coverage(raw.get("coverage"))
-    rows = raw.get("function_results")
-    rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("identity"), str)
-            and r.get("execution") in _EXECUTION] if isinstance(rows, list) else []
-    if coverage:
-        if rows:
-            coverage["pending_count"] = sum(r["execution"] == "pending" for r in rows)
-        coverage["blocked_count"] = len(coverage.get("limit_stops", {}))
-        coverage["report_status"] = ("paused" if coverage.get("resume_at") else
-                                     "no_candidates" if coverage["status"] == "no_candidates" else
-                                     "limited" if coverage["limited"] or coverage["evidence_limited"]
-                                     or coverage["blocked_count"] else "complete")
-    if not ranking and not candidates:
+    if status["ranking_status"] not in ("skipped", "stopped") and not ranking and not candidates:
         if coverage and coverage["status"] == "no_candidates":
             warnings.append("No candidate functions were found in this transaction, so no function was analyzed.")
+        elif coverage and coverage["limited"] and not coverage["analyzed"]:
+            warnings.append("No candidate analysis completed. The report cannot establish safety.")
         elif coverage and coverage["limited"]:
             n = coverage["analyzed"]
             warnings.append(f"No potentially vulnerable functions were identified among the {n} analyzed "
@@ -379,8 +401,9 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         else:
             warnings.append(f"Stopped at {coverage['stop_reason']}. Unanalysed candidate: {coverage['stopped_at']}.")
     if coverage and coverage.get("resume_at"):
-        cause = coverage.get("stop_reason", "run budget reached").replace("_", " ").capitalize()
-        warnings.append(f"{cause}. {coverage['pending_count']} candidate(s) await resume.")
+        cause = status["pause_reason"]
+        count = coverage["pending_count"]
+        warnings.append(f"{cause}. {count} {_plural(count, 'candidate awaits', 'candidates await')} resume.")
     if coverage and coverage["limited"]:
         warnings.append("Partial chain. Candidate accounting lists each unanalysed function and its reason.")
         omitted, total_c, failed = coverage["omitted_count"], coverage["candidates"], coverage["failed_count"]
@@ -450,6 +473,16 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
     if model_errors:
         warnings.append(f"{model_errors} model request(s) failed during this run, so the report may be incomplete.")
 
+    displayed = _functions(raw.get("function_results"))
+    if skipped:
+        for item in displayed:
+            if item["execution"] == "pending":
+                item["reason"] = status["pause_reason"] + ". Awaiting resume."
+    accounting = _accounting(raw.get("function_results"), coverage)
+    if accounting and skipped:
+        for item in accounting["items"]:
+            if item["disposition"] == "pending":
+                item["reason"] = status["pause_reason"] + ". Awaiting resume."
     debug = raw.get("_debug") or {}
     return {
         "kind": "live",
@@ -465,8 +498,9 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         # The order the candidates were attempted in, when a run named candidates to go first. Stated in the report
         # because the run cap, not the clock, decides which candidates get a verdict.
         "candidate_order": _candidate_order(raw.get("candidate_order")),
-        "candidate_accounting": _accounting(raw.get("function_results"), coverage),
-        "functions": _functions(raw.get("function_results")),
+        "candidate_accounting": accounting,
+        **status,
+        "functions": displayed,
         "resources": _resource_summary(raw),
         "stats": {"functions_to_inspect": debug.get("functions_to_inspect_count"),
                   "forensics_seconds": debug.get("forensics_duration"),
