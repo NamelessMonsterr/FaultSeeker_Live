@@ -123,6 +123,17 @@ class FaultSeekerPipeline:
             result["ranking_reserve_tokens"] = run_budget_reserve()
             result["run_unconfirmed_reserve"] = ledger.reserved
             result["usage_report"] = ledger.usage_report.export()
+            coverage = result.get("coverage") or {}
+            if coverage.get("stop_reason") == "provider_outage" and ledger.last_provider_issue:
+                result["provider_issue"] = ledger.last_provider_issue
+            if coverage.get("resume_at"):
+                from faultseeker.utils.report_state import pause_reason
+                reason = pause_reason(coverage, result.get("provider_issue"))
+                result["ranking_status"] = "skipped"
+                result["ranking_problem"] = reason + ". Final ranking skipped."
+                for row in result.get("function_results") or []:
+                    if row.get("execution") == "pending":
+                        row["reason"] = reason + ". Awaiting resume."
             return result
 
     def _analyze_transaction(self, txn_link, txn_hash, chain):
