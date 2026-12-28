@@ -10,6 +10,7 @@
   const FIELD_INPUT = {
     txn_hash: 'transaction', chain: 'chain', mode: 'model', profile: 'profile',
     first_candidates: 'first-candidates',
+    only_candidates: 'only-candidates',
     model_key: 'model-key', rpc_url: 'rpc-url', rpc_key: 'rpc-key',
   };
 
@@ -413,6 +414,10 @@
     const firstList = ($('first-candidates') && $('first-candidates').value || '')
       .split(',').map((v) => v.trim()).filter(Boolean);
     if (firstList.length) payload.first_candidates = firstList;
+    // Filtering: when this box is filled, only these candidates are attempted. Blank sends nothing.
+    const onlyList = ($('only-candidates') && $('only-candidates').value || '')
+      .split(',').map((v) => v.trim()).filter(Boolean);
+    if (onlyList.length) payload.only_candidates = onlyList;
     state.submitting = true;
     $('analyze').textContent = 'Starting…';
     validateForm();
@@ -736,6 +741,16 @@
     return ['Requested first', `${named}${groups ? ` (group order: ${groups})` : ''}`];
   }
 
+  // "ranked" alone reads as the whole chain: say what it ranked when coverage is partial.
+  function rankingFact(data) {
+    const label = (data.ranking_status || '').replaceAll('_', ' ');
+    const c = data.coverage || {};
+    if (data.ranking_status === 'ranked' && isCount(c.analyzed) && isCount(c.candidates) && c.analyzed < c.candidates) {
+      return `ranked over the ${c.analyzed} analysed candidate${c.analyzed === 1 ? '' : 's'}`;
+    }
+    return label;
+  }
+
   function coverageFact(c) {
     if (!c || !isCount(c.candidates) || !isCount(c.analyzed)) return null;
     if (c.status === 'no_candidates') return ['Coverage', 'No candidate functions'];
@@ -845,7 +860,7 @@
       isCount(coverage.blocked_count) ? ['Blocked by limits', String(coverage.blocked_count)] : null,
       isCount(coverage.pending_count) ? ['Pending candidates', String(coverage.pending_count)] : null,
       isCount(coverage.remaining_groups) ? ['Pending job groups', String(coverage.remaining_groups)] : null,
-      data.ranking_status ? ['Final ranking', data.ranking_status.replaceAll('_', ' ')] : null,
+      data.ranking_status ? ['Final ranking', rankingFact(data)] : null,
       data.provider_issue?.resets_at ? ['Reported quota reset', new Date(data.provider_issue.resets_at * 1000).toLocaleString(undefined, { timeZoneName: 'short' })] : null,
       orderFact(data.candidate_order),
       coverageFact(data.coverage),
