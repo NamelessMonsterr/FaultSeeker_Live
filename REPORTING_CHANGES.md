@@ -38,3 +38,33 @@ python -m faultseeker.utils.usage_report "saved-run.log"
 python -m unittest tests.test_report_integrity tests.test_usage_report
 node tests/report_ui_check.cjs
 ```
+
+## Report state update
+
+The worker lifecycle, coverage, provider diagnostic, and final ranking are separate. The supervisor still uses completed for a worker that produced a report. Consumers should use report_status in the normalized report or run summary for the outcome.
+
+| Report status | Meaning |
+| --- | --- |
+| paused | A resume point exists. Final ranking was skipped. |
+| stopped | A run limit interrupted final ranking. |
+| limited | Coverage, evidence or ranking has a limitation. |
+| no_candidates | No candidate functions were identified. |
+| complete | The recorded coverage and evidence checks passed. This is not a safety guarantee. |
+| unknown | Coverage metadata is absent. |
+
+The early preparation stage keeps the legacy rank ID. The final ranking_status distinguishes ranked, skipped, stopped, partial, unavailable and not_required. Unranked entries have a null rank and do not contribute to top_function or ranked_count. The historical findings count remains available.
+
+A provider_outage stop reason is retained for compatibility. When the last reported failure provides a structured HTTP 429, the optional provider_issue field distinguishes rate_limited from usage_limit_reached. An explicit reset timestamp is shown in the browser's local time zone. This is a provider prediction at the time of failure. The report does not infer account status from an old timestamp. The diagnostic excludes free text, credentials and plan metadata. Earlier reports are not rewritten.
+
+For a paused run, remaining_candidates counts pending identities. remaining_groups tracks grouped work separately when recorded. For legacy exports with conflicting counts, normalization preserves the earlier value in reported_remaining_legacy. Failed jobs and pending identities are distinct.
+
+This update does not change scheduling, retries, quotas, model requests, checkpoint selection, or discovery behavior. Tests run offline without contacting a provider.
+
+```sh
+python -m unittest tests.test_report_state tests.test_report_integrity tests.test_usage_report
+node --check web/assets/console.js
+node tests/report_ui_check.cjs
+node tests/report_views.cjs
+```
+
+The Node view checks exercise the real render functions with a simulated document. They do not check browser layout. The full pytest suite requires the project's development dependencies.
