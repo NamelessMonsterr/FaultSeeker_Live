@@ -55,3 +55,32 @@ def test_carried_provider_gap_is_kept_until_retried(tmp_path):
     second.unresolved_failures = {}
     second._carry_load()
     assert "swap@0xdef" in second.retry_records and "swap@0xdef" not in second.deferred_budget_retry
+
+
+def test_stale_scratch_is_not_read_as_another_contracts_source(tmp_path, monkeypatch):
+    from faultseeker.data_collection.contract_downloader import ContractDownloader
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "Stale.sol").write_text("contract A { function stale() public {} }")
+    monkeypatch.setattr(ContractDownloader, "get_source_code", staticmethod(lambda *a: None))
+    d = ContractDownloader("bsc", "0x" + "2" * 40, output_dir=str(scratch), cache_dir=str(tmp_path / "cache"))
+    assert not any(d.run().values())
+    assert not list((tmp_path / "cache").glob("*.json"))
+
+
+def test_reconciler_republishes_a_local_terminal_state(tmp_path, monkeypatch):
+    m = manager(tmp_path, monkeypatch)
+    run = runs.Run("0x" + "1" * 64, "eth", "m", "server", "none")
+    run.state, run.owner = "cancelled", "o"
+    m.runs[run.id] = run
+    doc = dict(run.meta(), state="running", lease_until=0)
+    monkeypatch.setattr(history, "inventory", lambda: {history.record_path(run.id): "sha"})
+    monkeypatch.setattr(history, "fetch_record", lambda rid: doc)
+    published = []
+
+    async def publish(r, **kw):
+        published.append(r.state)
+        return True
+    monkeypatch.setattr(m, "_publish", publish)
+    asyncio.run(m._reconcile())
+    assert published == ["cancelled"] and run.state == "cancelled" and not m.active

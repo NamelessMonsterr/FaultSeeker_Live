@@ -229,7 +229,7 @@ def test_one_gap_in_53_candidates(review, monkeypatch, capsys):
     assert review.rows()[0]["failed_tokens"] == 80
     assert all(row["ok"] for row in review.rows()[1:])
     assert result["coverage"]["analyzed"] == 52
-    assert any("partial chain" in w.lower() for w in result["warnings"])
+    assert any("could not be analyzed" in w for w in result["warnings"])
     gaps = [i for i in result["candidate_accounting"]["items"] if i["disposition"] != "completed"]
     assert len(gaps) == 1 and gaps[0]["identity"].startswith("f0@")
     assert "504" in gaps[0]["reason"] and "503" in gaps[0]["reason"]

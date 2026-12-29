@@ -128,7 +128,7 @@ def test_every_candidate_is_accounted_for_individually():
     }
     out = results.normalize(raw)
     acc = out["candidate_accounting"]
-    assert acc["candidates"] == 3 and acc["analyzed"] == 1 and acc["omitted"] == 2
+    assert acc["candidates"] == 3 and acc["analyzed"] == 1 and acc["omitted"] == 1 and acc["failed"] == 1
     assert len(acc["items"]) == 3
     assert all(item["reason"] for item in acc["items"])
     assert any("narrowing round 1" in item["reason"] for item in acc["items"])
