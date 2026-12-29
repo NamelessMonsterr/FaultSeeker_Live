@@ -2695,6 +2695,8 @@ time.time(),
                 # and carrying those as gaps would have meant no resume ever analysed them.
                 for identity in identities:
                     self.unresolved_failures[identity] = str(record.get('reason'))
+                    # Keep the row until a new attempt replaces it, or a second resume finds the record short.
+                    self.retry_records[identity] = line
             else:
                 # A candidate that failed on its own merits in the earlier run is still a named gap, not a retry: it keeps
                 # its reason.
@@ -2815,7 +2817,7 @@ time.time(),
                 self.__dict__.setdefault('_limit_stops', {})[identity] = 'ranking_reserve'
             print(f"         [budget] {ledger.remaining()} tokens left, {reserve} reserved for ranking: "
                   f"{len(identities)} candidate(s) not started", flush=True)
-            return None
+            return 'ranking_reserve'
         self._candidate_index = getattr(self, '_candidate_index', 0) + 1
         self._memory_line(f"before ({label})")
         try:
