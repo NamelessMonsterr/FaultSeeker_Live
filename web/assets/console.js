@@ -650,7 +650,10 @@
     $('cancel').textContent = 'Cancelling…';
     try {
       const r = await api(`/api/runs/${state.runId}/cancel`, { method: 'POST' });
-      if (!r.ok && r.status !== 409) notify((r.data && r.data.error && r.data.error.message) || 'Could not cancel the run.', { kind: 'error' });
+      if (!r.ok && r.status !== 409) {
+        notify((r.data && r.data.error && r.data.error.message) || 'Could not cancel the run.', { kind: 'error' });
+        $('cancel').disabled = false; $('cancel').textContent = 'Cancel run';
+      }
     } catch (_) {
       notify('Could not reach the service to cancel the run.', { kind: 'error' });
       $('cancel').disabled = false; $('cancel').textContent = 'Cancel run';
@@ -659,30 +662,36 @@
 
   /* ---------- results ---------- */
   async function showResult(id) {
+    const token = state.pollToken;      // route() bumps it, so a late reply cannot move a user who has left
     showView('results');
     const box = $('results');
     clear(box);
     box.append(h('p', { class: 'hint', text: 'Loading report…' }));
     try {
       const r = await api(`/api/runs/${id}/result`);
+      if (token !== state.pollToken) return;
       if (r.ok) { renderReport(r.data, { runId: id }); return; }
       if (r.status === 503 && r.data?.error?.code === 'history_loading') {
         setTimeout(() => { if (location.hash === `#result/${id}`) showResult(id); }, 2000);
         return;
       }
       const meta = await api(`/api/runs/${id}`);
+      if (token !== state.pollToken) return;
       if (meta.ok && meta.data.run.state !== 'completed') { location.replace(`#run/${id}`); return; }
       notify((r.data && r.data.error && r.data.error.message) || 'This report is not available.', { kind: 'error' });
       location.hash = '';
     } catch (_) {
+      if (token !== state.pollToken) return;
       clear(box);
       notify('Could not load the report.', { kind: 'error', actions: [{ label: 'Retry', onClick: () => showResult(id) }] });
     }
   }
 
   async function showCapture() {
+    const token = state.pollToken;
     try {
       const r = await api('/api/capture');
+      if (token !== state.pollToken) return;
       if (!r.ok) {
         notify((r.data && r.data.error && r.data.error.message) || 'No saved capture is available.', { kind: 'info' });
         location.hash = '';
@@ -691,6 +700,7 @@
       showView('results');
       renderReport(r.data, { capture: true });
     } catch (_) {
+      if (token !== state.pollToken) return;
       notify('Could not load the saved capture.', { kind: 'error' });
       location.hash = '';
     }
