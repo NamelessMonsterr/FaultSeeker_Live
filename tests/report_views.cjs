@@ -40,6 +40,23 @@ ctx.views.renderHistory([meta]);
 assert.match(history.text,/PAUSED/);
 assert.match(history.text,/Provider usage limit reached/);
 ctx.views.renderReport(prior);
-assert.ok(report.all.some(n=>n.attrs['aria-label']==='Rank 1'));
+assert.ok(!report.all.some(n=>n.attrs['aria-label']==='Rank 1'));
+assert.ok(!report.text.includes('TOP SUSPECT'));
+assert.match(report.text,/Single reported observation/);
 assert.match(report.text,/Report ready with limitations/);
 console.log('Paused report, history and ranked report rendering passed');
+const scoped = {transaction_hash:sample.transaction_hash,chain:'eth',report_status:'limited',ranking_status:'ranked',
+  coverage:{analyzed:1,candidates:28,limited:true,omitted_count:27,request_scope:{completed:1,requested:1}},
+  ranking:[{function:'sample',rank:1,evidence:['one','one','two']}]};
+ctx.views.renderReport(scoped);
+assert.match(report.text,/Requested completion\s+1 of 1 \(100%\)/);
+assert.match(report.text,/Overall coverage\s+1 of 28 \(3.57%\)/);
+assert.match(report.text,/Identical notes collapsed: 1/);
+assert.match(report.text,/Evidence notes \(2\)/);
+assert.ok(!report.text.includes('TOP SUSPECT'));
+ctx.views.renderHistory([{...meta,summary:{report_status:'limited',request_scope:scoped.coverage.request_scope,
+  analyzed:1,candidate_count:28}}]);
+assert.match(history.text,/Requested 1 of 1 \(100%\) · overall 1 of 28 \(3.57%\)/);
+ctx.views.renderReport({...scoped,coverage:{analyzed:2,candidates:2},ranking:[...scoped.ranking,{function:'second',rank:2}]});
+assert.ok(report.all.some(n=>n.attrs['aria-label']==='Rank 2'));
+console.log('Scoped completion, noncomparative labels, evidence and history passed');
