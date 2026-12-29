@@ -721,9 +721,13 @@
         f.address && h('div', { class: 'addr' }, explorerLink('address', chain, f.address),
           h('button', { type: 'button', class: 'quiet', 'aria-label': `Copy address of ${f.function}`, onclick: (e) => copy(f.address, e.currentTarget), text: 'Copy' }))));
     if (evidence.length) {
-      const d = h('details', { class: 'evidence' }, h('summary', { text: `Evidence (${evidence.length})` }),
-        h('ul', null, evidence.map((x) => h('li', null, safeMarkdown(x)))));
-      if (top) d.open = true;
+      const notes = [...new Set(evidence)];
+      const duplicates = evidence.length - notes.length + (isCount(f.duplicate_notes) ? f.duplicate_notes : 0);
+      const d = h('details', { class: 'evidence' }, h('summary', { text: `Evidence notes (${notes.length})` }),
+        notes.length > 1 && h('p', { class: 'muted', text: 'These notes may describe the same observation. Their count does not establish independent confirmation.' }),
+        duplicates > 0 && h('p', { class: 'muted', text: `Identical notes collapsed: ${duplicates}.` }),
+        h('ul', null, notes.map((x) => h('li', null, safeMarkdown(x)))));
+      if (top || (!f.unranked && rank === null)) d.open = true;
       node.append(d);
     } else {
       node.append(h('p', { class: 'no-evidence', text: 'No evidence text was returned for this function.' }));
@@ -748,20 +752,16 @@
     return ['Requested only', `${only.length} candidate${only.length === 1 ? '' : 's'}; every other candidate was not attempted`];
   }
 
-  // "ranked" alone reads as the whole chain: say what it ranked when coverage is partial.
-  function rankingFact(data) {
-    const label = (data.ranking_status || '').replaceAll('_', ' ');
-    const c = data.coverage || {};
-    if (data.ranking_status === 'ranked' && isCount(c.analyzed) && isCount(c.candidates) && c.analyzed < c.candidates) {
-      return `ranked over the ${c.analyzed} analysed candidate${c.analyzed === 1 ? '' : 's'}`;
-    }
-    return label;
+  function fraction(done, total) {
+    if (!isCount(done) || !isCount(total) || !total || done > total) return 'Unavailable';
+    const percent = Number((100 * done / total).toFixed(2));
+    return `${done} of ${total} (${percent}%)`;
   }
 
   function coverageFact(c) {
     if (!c || !isCount(c.candidates) || !isCount(c.analyzed)) return null;
     if (c.status === 'no_candidates') return ['Coverage', 'No candidate functions'];
-    return ['Coverage', `${c.analyzed} of ${c.candidates} candidates analyzed${c.limited ? ' (limited)' : ''}`];
+    return ['Overall coverage', fraction(c.analyzed, c.candidates) + (c.limited ? ' · limited' : '')];
   }
   // Two axes: execution (was every candidate analyzed) and evidence (did what the model saw suffice). Never conflated.
   function evidenceFact(c) {
@@ -867,10 +867,14 @@
       isCount(coverage.blocked_count) ? ['Blocked by limits', String(coverage.blocked_count)] : null,
       isCount(coverage.pending_count) ? ['Pending candidates', String(coverage.pending_count)] : null,
       isCount(coverage.remaining_groups) ? ['Pending job groups', String(coverage.remaining_groups)] : null,
-      filterFact(run),
-      data.ranking_status ? ['Final ranking', rankingFact(data)] : null,
+      coverage.request_scope ? ['Requested completion', fraction(coverage.request_scope.completed, coverage.request_scope.requested)] : null,
+      isCount(coverage.omitted_count) ? ['Not selected', String(coverage.omitted_count)] : null,
+      isCount(coverage.failed_count) ? ['Failed candidates', String(coverage.failed_count)] : null,
+      data.ranking_status ? ['Final ranking', data.ranking_status === 'ranked' && data.ranking?.length === 1
+        ? 'One result · no comparison' : data.ranking_status.replaceAll('_', ' ')] : null,
       data.provider_issue?.resets_at ? ['Reported quota reset', new Date(data.provider_issue.resets_at * 1000).toLocaleString(undefined, { timeZoneName: 'short' })] : null,
       orderFact(data.candidate_order),
+      filterFact(run),
       coverageFact(data.coverage),
       evidenceFact(data.coverage),
     ].filter(Boolean);
@@ -899,13 +903,14 @@
     }
     const ranking = data.ranking || [];
     const unranked = Boolean(data.coverage?.resume_at || ['skipped', 'stopped', 'unavailable'].includes(data.ranking_status) || (ranking.length && ranking.every(f => f.unranked)));
+    const single = !unranked && ranking.length === 1;
     const left = h('section', { class: 'panel' },
-      h('div', { class: 'section-heading' }, h('h2', { text: unranked ? 'Unranked observations' : ranking.length ? 'Ranked suspicious functions' : 'Observations' }),
+      h('div', { class: 'section-heading' }, h('h2', { text: unranked ? 'Unranked observations' : single ? 'Single reported observation' : ranking.length ? 'Ranked suspicious functions' : 'Observations' }),
         h('span', { class: 'muted', text: `${ranking.length} ${ranking.length === 1 ? 'function' : 'functions'}` })));
     if (ranking.length) {
-      left.append(h(unranked ? 'ul' : 'ol', { class: 'finding-list' }, ranking.map((f, i) =>
+      left.append(h(unranked || single ? 'ul' : 'ol', { class: 'finding-list' }, ranking.map((f, i) =>
         findingNode(unranked ? { ...f, unranked: true } : f, chain,
-          { top: !unranked && i === 0 && !f.unranked, rank: unranked ? null : f.rank || i + 1 }))));
+          { top: !single && !unranked && i === 0 && !f.unranked, rank: unranked || single ? null : f.rank || i + 1 }))));
     } else {
       left.append(h('p', { class: 'empty', dataset: { coverage: (data.coverage && data.coverage.status) || '' }, text: emptyRankingText(data.coverage) }));
     }
@@ -975,7 +980,10 @@
     const now = Date.now() / 1000;
     for (const run of runs) {
       let sub;
-      if (reportBadge(run) === 'LIMITED') sub = isCount(run.summary.candidate_count)
+      if (reportBadge(run) === 'LIMITED' && run.summary.request_scope) {
+        const s = run.summary.request_scope;
+        sub = `Requested ${fraction(s.completed, s.requested)} · overall ${fraction(run.summary.analyzed, run.summary.candidate_count)}`;
+      } else if (reportBadge(run) === 'LIMITED') sub = isCount(run.summary.candidate_count)
         ? `${run.summary.analyzed} of ${run.summary.candidate_count} analyzed · ${run.summary.blocked_count} blocked by limits`
         : 'Limited coverage';
       else if (reportBadge(run) === 'PAUSED') sub = run.summary.pause_reason || 'Analysis paused';
@@ -984,7 +992,7 @@
       else if (run.state === 'completed' && limitStop(run)) sub = `Stopped at ${run.summary.stop_reason} · ${run.summary.stopped_at}`;
       else if (run.state === 'completed' && run.summary) {
         const count = run.summary.ranked_count ?? run.summary.findings;
-        sub = `${count} ranked ${count === 1 ? 'function' : 'functions'}` + (run.summary.top_function ? ` · top: ${run.summary.top_function}` : '');
+        sub = count === 1 ? 'One reported observation' : `${count} ranked ${count === 1 ? 'function' : 'functions'}` + (run.summary.top_function ? ` · top: ${run.summary.top_function}` : '');
       } else if (run.state === 'running') sub = 'In progress';
       else sub = (run.error && run.error.message) || (run.state === 'cancelled' ? 'Cancelled before it finished' : '');
       if (run.resume_from) sub += ` · Continued from ${run.resume_from}`;
