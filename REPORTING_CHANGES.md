@@ -100,3 +100,32 @@ node tests/report_views.cjs
 ```
 
 These checks cover the reporting lifecycle, including a matrix of 256 candidate outcome combinations, pause precedence, scoped completion, missing identities, omissions, contradictory totals and evidence labels. The render checks use a simulated DOM. These changes do not alter model selection, discovery, execution, quota, retry or scheduling policy. No provider or live blockchain calls are needed for these tests.
+
+## State transition fixes (on 41bc4b73)
+
+| # | Cause | Change |
+| --- | --- | --- |
+| 1 | Pruning unlinked a run folder's `scratch/` directory as a file. Once over the stored-run limit, admission could raise on every start. | Remove the folder tree. |
+| 2 | A failed history write waited a full flush interval (default 300 s) to retry, longer than the remaining lease, so one transient failure stopped the run. | Retry a missed renewal on the next heartbeat. |
+| 3 | A lost lease reused the shutdown flag and was reported as a server restart. | Separate `owner_lease_expired` cause and message. |
+| 4 | Startup rewrote `meta.json` in place. | Write a temporary file and rename it. |
+| 5 | A run still marked running with a live lease could be resumed, paying for the same candidates twice. | HTTP 409 `still_running`. |
+| 6 | A carried provider or run-budget gap that was not retried before a pause was counted as failed and dropped from the new record, so the next resume could be refused as incomplete. | It stays pending and its row is carried forward. |
+| 7 | A candidate skipped for the ranking reserve returned the success value and was given an `analysis_result`. | Return `ranking_reserve`. |
+| 8 | A rejected cancel request left the button on "Cancelling…". | Restore the button. |
+| 9 | A late report or capture reply could move a user who had already left the view. | Ignore stale replies. |
+
+Item 2 changes the history lease retry timing. Model request scheduling, retry policies, token limits and discovery are unchanged. The candidate filter and Etherscan NOTOK handling are unchanged.
+
+### Verification and known gaps
+
+`python -m pytest`: 1577 passed, 3 failed, 5 skipped. The same 3 failed on the untouched archive:
+`test_one_gap_in_53_candidates` (expects a "partial chain" warning no code emits),
+`test_provider_outage_only_after_three_consecutive_gaps` (expects "outage" in a reason now replaced by the pause reason),
+`test_every_candidate_is_accounted_for_individually` (counts a failed item as omitted).
+
+Items 1, 2, 3 and 6 have tests in `tests/test_state_transitions.py`. Items 4, 5, 7, 8 and 9 have no dedicated test.
+No live provider, chain, history repository or real browser was exercised.
+
+Still open: candidates skipped for the ranking reserve are reported as pending, but the `ranking_reserve` reason and a resume point are not published. Fixing this changes resume behavior.
+The review was not line-by-line across every module (forensics, data collection, budget and provider request code, login and keepalive were not audited in depth).
