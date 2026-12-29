@@ -292,7 +292,7 @@ async def create_run(request: Request):
             raise ValidationError("resume_from", "Invalid run ID.")
         previous = manager.get(resume_from)
         if previous is not None:
-            previous_hash, previous_chain = previous.txn_hash, previous.chain
+            previous_hash, previous_chain, previous_state = previous.txn_hash, previous.chain, previous.state
             summary = previous.summary or {}
         else:
             try:
@@ -303,8 +303,13 @@ async def create_run(request: Request):
                 raise ValidationError("resume_from", "That run is not on this server any more, so there is nothing to resume from.")
             summary = record.get("summary") or {}
             previous_hash, previous_chain = str(record.get("txn_hash") or ""), str(record.get("chain") or "")
+            expiry = record.get("lease_until")
+            previous_state = "running" if (record.get("state") == "running" and type(expiry) in (int, float)
+                                           and expiry > time.time()) else ""
         if previous_hash.lower() != txn_hash.lower() or previous_chain != chain:
             raise ValidationError("resume_from", "That run is a different transaction or network; it cannot be resumed.")
+        if previous_state == "running":
+            return _error(409, "still_running", "That run is still in progress. Resume it after it stops.", field="resume_from")
 
     # Every input is validated BEFORE any external call: a malformed request never triggers key validation.
     rpc_key = validate_secret("rpc_key", body.get("rpc_key"), "The RPC key")

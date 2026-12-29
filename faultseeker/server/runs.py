@@ -114,6 +114,7 @@ class Run:
         self.proc: Optional[asyncio.subprocess.Process] = None
         self.redactor = Redactor()
         self.shutting_down = False
+        self.lease_lost = False
         self.cancel_requested = False
         self.fatal: Optional[dict] = None
         self.cast_error = ""
@@ -410,7 +411,9 @@ class RunManager:
                         and time.time() < expiry <= time.time() + LEASE_SECONDS + 30):
                     continue
                 self._interrupt(meta, "server_restart")
-                d.write_text(json.dumps(meta), encoding="utf-8")
+                tmp = d.with_name("meta.json.tmp")
+                tmp.write_text(json.dumps(meta), encoding="utf-8")
+                os.replace(tmp, d)
 
     def _prune(self):
         dirs = sorted((p for p in settings.RUNS_DIR.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
@@ -420,9 +423,8 @@ class RunManager:
                 break
             if p.name in self.active or any(r.resume_from == p.name for r in self.active.values()):
                 continue
-            for f in p.glob("*"):
-                f.unlink(missing_ok=True)
-            p.rmdir()
+            # A run folder holds subfolders (scratch/). A folder that cannot be removed must not block admission.
+            shutil.rmtree(p, ignore_errors=True)
             self.runs.pop(p.name, None)
             excess -= 1
 
@@ -1059,6 +1061,10 @@ class RunManager:
                         await asyncio.sleep(delay)
                     if await self._publish(run, final=final):
                         break
+                else:
+                    if not final and run.owner and run.state == "running":
+                        # A missed renewal is retried on the next heartbeat. A full flush interval can outlast the lease.
+                        run.last_history_push_at = time.time() - max(0, settings.HISTORY_FLUSH_SECONDS - HEARTBEAT_SECONDS)
             finally:
                 if final or run.state == "running":
                     self._history_tasks.discard(run.id)
@@ -1095,6 +1101,7 @@ class RunManager:
             await asyncio.sleep(min(HEARTBEAT_SECONDS, max(1, settings.HISTORY_FLUSH_SECONDS)))
             now = time.time()
             if now + HEARTBEAT_SECONDS >= run.lease_until:
+                run.lease_lost = True
                 run.shutting_down = True
                 await self._kill(run)
                 return
@@ -1114,7 +1121,7 @@ class RunManager:
             self._finalization_failed(run, exc)
         finally:
             if run.state == "interrupted":
-                run.stop_reason = "server_restart"
+                run.stop_reason = "owner_lease_expired" if run.lease_lost else "server_restart"
                 run.summary = dict(run.summary or {}, stop_reason=run.stop_reason)
                 run.continue_after_restart = not run.cancel_requested and self._recoverable(run.meta())
             elif run.summary:
@@ -1139,7 +1146,9 @@ class RunManager:
         rc = run.proc.returncode if run.proc else None
         if run.shutting_down:
             run.state = "interrupted"
-            run.error = {"code": "interrupted", "message": "The server restarted while this run was in progress.",
+            run.error = {"code": "interrupted",
+                         "message": ("Run ownership could not be renewed in history, so the run was stopped." if run.lease_lost
+                                     else "The server restarted while this run was in progress."),
                          "hint": "Check the archive for a continuation."}
         elif run.cancel_requested:
             run.state = "cancelled"
