@@ -18,7 +18,7 @@
     config: null, submitting: false,
     pollToken: 0, runId: null, run: null, e: 0, l: 0, skew: 0, failures: 0,
     sawRunning: false, tick: null, logLines: 0, stepperSig: '', previousView: 'setup',
-    presetTimer: null,
+    presetTimer: null, candidateTxn: '',
   };
 
   /* ---------- helpers ---------- */
@@ -182,6 +182,7 @@
   /* ---------- notice ---------- */
   let noticeTimer = null;
   function notify(message, opts = {}) {
+    delete $('notice').dataset.id;
     const box = $('notice');
     clearTimeout(noticeTimer);
     clear(box);
@@ -197,7 +198,17 @@
     box.hidden = false;
     if ((opts.kind || 'info') === 'info' && !opts.sticky) noticeTimer = setTimeout(hideNotice, 9000);
   }
-  function hideNotice() { const box = $('notice'); clearTimeout(noticeTimer); box.hidden = true; clear(box); }
+  function hideNotice() { const box = $('notice'); clearTimeout(noticeTimer); box.hidden = true; delete box.dataset.id; clear(box); }
+  function showActiveRun() {
+    const id = state.config && state.config.active_run;
+    if (!id) {
+      if ($('notice').dataset.id === 'active-run') hideNotice();
+      return;
+    }
+    if (currentView !== 'setup') return;
+    notify('An analysis is currently running on this server.', { kind: 'info', sticky: true, actions: [{ label: 'Open it', onClick: () => { location.hash = `#run/${id}`; } }] });
+    $('notice').dataset.id = 'active-run';
+  }
 
   /* ---------- views & routing ---------- */
   const VIEWS = ['setup', 'running', 'results', 'history'];
@@ -215,6 +226,7 @@
 
   function route(initial = false) {
     state.pollToken++;                 // stops any running poll loop
+    if ($('notice').dataset.id === 'active-run') hideNotice();
     clearInterval(state.tick);
     const [name, arg] = location.hash.replace(/^#/, '').split('/');
     document.title = BASE_TITLE;
@@ -224,6 +236,8 @@
     if (name === 'history') return showHistory();
     showView('setup', { focus: !initial });
     refreshRecent();
+    clearInterval(state.setupTimer);
+    state.setupTimer = setInterval(() => { if (currentView === 'setup') refreshRecent(); }, 15000);
   }
 
   /* ---------- config & form ---------- */
@@ -291,7 +305,7 @@
   function refreshRecent() {
     if (!state.config) return;
     api('/api/config').then((r) => {
-      if (r.ok) { state.config.recent = r.data.recent; state.config.active_run = r.data.active_run; buildDatalist(); }
+      if (r.ok) { state.config.recent = r.data.recent; state.config.active_run = r.data.active_run; buildDatalist(); showActiveRun(); }
     }).catch(() => {});
   }
 
@@ -337,8 +351,19 @@
     box.hidden = !open;
   }
   function closePresets(except) { for (const c of ['eth', 'bsc']) if (c !== except) setPreset(c, false); }
+  /* Candidate fields are scoped to one transaction. Changing the transaction (typed or preset)
+     clears them, so a second run can never silently carry the first run's filter. */
+  function resetCandidateFields() {
+    for (const id of ['first-candidates', 'only-candidates']) {
+      const input = $(id);
+      if (input) input.value = '';
+    }
+    state.candidateTxn = $('transaction') ? $('transaction').value.trim().toLowerCase() : '';
+  }
   function pickPreset(chain, hash) {
+    if ($('transaction').value.trim().toLowerCase() !== hash.toLowerCase()) resetCandidateFields();
     $('transaction').value = hash;
+    state.candidateTxn = hash.toLowerCase();
     $('chain').value = chain;
     setFieldError('transaction', '');
     closePresets();
@@ -423,7 +448,7 @@
     validateForm();
     try {
       const r = await api('/api/runs', { method: 'POST', body: payload });
-      if (r.status === 201) { location.hash = `#run/${r.data.id}`; return; }
+      if (r.status === 201) { resetCandidateFields(); location.hash = `#run/${r.data.id}`; return; }
       handleSubmitError(r);
     } catch (_) {
       notify('Could not reach the FaultSeeker service. Check your connection and try again.', { kind: 'error' });
@@ -1020,7 +1045,16 @@
     for (const id of ['transaction', 'model-key']) $(id).addEventListener('input', () => {
       setFieldError(id, '');
       if (id === 'model-key') { const m = selectedModel(); state.keyProvider = $(id).value && m ? m.provider : ''; }
+      if (id === 'transaction') {
+        const hash = $('transaction').value.trim().toLowerCase();
+        const scoped = ['first-candidates', 'only-candidates'].some((f) => $(f) && $(f).value.trim());
+        if (scoped && state.candidateTxn && hash !== state.candidateTxn) resetCandidateFields();
+        else if (!scoped) state.candidateTxn = hash;
+      }
       validateForm();
+    });
+    for (const id of ['first-candidates', 'only-candidates']) $(id).addEventListener('input', () => {
+      state.candidateTxn = $('transaction').value.trim().toLowerCase();
     });
     for (const id of ['rpc-url', 'rpc-key']) $(id).addEventListener('input', () => setFieldError(id, ''));
     $('chain').addEventListener('change', () => {
@@ -1067,9 +1101,7 @@
     await loadConfig();
     route(true);
     const cfg = state.config;
-    if (cfg && cfg.active_run && currentView === 'setup') {
-      notify('An analysis is currently running on this server.', { kind: 'info', sticky: true, actions: [{ label: 'Open it', onClick: () => { location.hash = `#run/${cfg.active_run}`; } }] });
-    }
+    showActiveRun();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
