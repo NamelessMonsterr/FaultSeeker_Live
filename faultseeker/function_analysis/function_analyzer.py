@@ -1859,7 +1859,7 @@ hat node's children, which is exactly
         recorded = getattr(self, '_limit_stops', {})
         # Preserve event order. Sorting identities here used to invent a stopping point.
         failed_set = set(failed)
-        limits = {i: reason for i, reason in recorded.items() if i in failed_set}
+        limits = {i: reason for i, reason in recorded.items() if i in failed_set or i in set(pending)}
         stop = getattr(self, 'review_stop', None)
         if limits and not stop:
             first = next(iter(limits))
@@ -1883,7 +1883,11 @@ hat node's children, which is exactly
             # execution axis: did every candidate get analyzed (status / limited)
             # evidence axis: was the evidence each analyzed function saw adequate (evidence_limited): reduced to fit the input budget
             # and/or its contract source missing. A completed execution with limited evidence is NOT a clean negative.
-            **({'request_scope': scope, 'pre_scope_only_count': pre_scope_only} if scope else {}),
+            **({'request_scope': scope, 'pre_scope_only_count': pre_scope_only,
+                'requested_complete': bool(scope['requested'] and scope['completed'] == scope['requested']
+                                           and not pending and not failed),
+                'scope_status': 'requested_complete' if (scope['requested'] and scope['completed'] == scope['requested']
+                                                         and not pending and not failed) else 'requested_incomplete'} if scope else {}),
             'reduced_count': len(reduced), 'source_missing_count': len(source_missing),
             'evidence_limited': bool(reduced or source_missing or any(
                 self._ADEQUACY_GAP in self.evidence_gaps.get(i, []) for i in analyzed)),
@@ -1928,8 +1932,14 @@ hat node's children, which is exactly
                 record['reductions'] = [{k: r[k] for k in ('step', 'section', 'tier', 'original_bytes', 'kept_bytes', 'action')}
                                         for r in log[identity][:12]]
             if execution == 'pending':
-                stop = self._coverage.get('stop_reason', 'run budget reached')
-                record['reason'] = stop.replace('_', ' ') + ', awaiting resume'
+                own = getattr(self, '_limit_stops', {}).get(identity)
+                if own:
+                    record['stop_reason'] = own
+                stop = own or self._coverage.get('stop_reason')
+                if self._coverage.get('resume_at'):
+                    record['reason'] = (stop or 'run budget reached').replace('_', ' ') + ', awaiting resume'
+                else:
+                    record['reason'] = 'not started' + (': ' + stop.replace('_', ' ') if stop else '')
             if execution == 'failed':
                 record['failure'] = str(self.unresolved_failures[identity])[:300]
                 if identity in getattr(self, '_limit_stops', {}):
@@ -2150,7 +2160,25 @@ hat node's children, which is exactly
                 not self.resumed_from or self.resumed_from["skipped_lines"]):
             raise RuntimeError("Verified candidate checkpoint could not be loaded")
         analyze_all = os.environ.get('FAULTSEEKER_ANALYZE_ALL', '').strip().lower() in ('1', 'true', 'yes', 'on')
+        # Request scope is applied BEFORE narrowing and address-normalized on every path
+        # (API and env): a named candidate can never be narrowed away or lost to checksum case.
+        only = set()
+        for raw in (os.environ.get('FAULTSEEKER_ONLY_CANDIDATES') or '').split(','):
+            raw = raw.strip()
+            if '@' in raw:
+                name, _, address = raw.partition('@')
+                if name.strip() and address.strip():
+                    only.add(self._identity(name.strip(), address.strip()))
+        self.only_candidates = only
+        self._report_inventory = self._candidate_universe() if only else set()
         selected_functions = list(self.functions_to_be_inspected)
+        if only:
+            selected_functions = [f for f in selected_functions
+                                  if self._identity(*self._split_function_key(f)) in only]
+            self.repeated_patterns = [
+                pat for pat in self.repeated_patterns
+                if any(self._identity(c['function'], c.get('address')) in only
+                       for c in (pat.get('pattern') or []) if c.get('function'))]
         plan = self.selection_plan
         if plan:
             selected_functions = [k for k in plan['inspected'] if k in self.functions_to_be_inspected]
@@ -2160,7 +2188,7 @@ hat node's children, which is exactly
         if analyze_all:
             print(f"         narrowing disabled (FAULTSEEKER_ANALYZE_ALL): analysing all {len(selected_functions)} candidates", flush=True)
         count = 0
-        while not plan and (not analyze_all) and (len(selected_functions) > 5) and (count < 3):
+        while not plan and (not analyze_all) and (not only) and (len(selected_functions) > 5) and (count < 3):
             count += 1
             function_call_to_be_inspected_summary = {}
             for function_call in self.functions_to_be_inspected:
@@ -2180,8 +2208,13 @@ hat node's children, which is exactly
             for dropped in before - set(selected_functions):
                 self.narrowed_out.setdefault(dropped, f"narrowing round {count}: the model did not name it among the functions most likely to be vulnerable")
         selected_functions_with_created_contract_in_params = list(self.address_calls_with_created_contract_in_params.keys())
+        if only:
+            selected_functions_with_created_contract_in_params = [
+                f for f in selected_functions_with_created_contract_in_params
+                if any(self._identity(f, a) in only
+                       for a in self.address_calls_with_created_contract_in_params[f]['address'])]
         count = 0
-        while not plan and (not analyze_all) and (len(selected_functions_with_created_contract_in_params) > 5) and (count < 3):
+        while not plan and (not analyze_all) and (not only) and (len(selected_functions_with_created_contract_in_params) > 5) and (count < 3):
             count += 1
             function_call_to_be_inspected_summary = {}
             for function_call in self.address_calls_with_created_contract_in_params:
@@ -2214,11 +2247,6 @@ hat node's children, which is exactly
                             if f in self.address_calls_with_created_contract_in_params
                             or self._split_function_key(f)[0] in self.address_calls_with_created_contract_in_params]
 
-        # A diagnosis re-runs one candidate, not a chain: FAULTSEEKER_ONLY_CANDIDATES names the identities to analyse.
-        only = {c.strip() for c in (os.environ.get('FAULTSEEKER_ONLY_CANDIDATES') or '').split(',') if c.strip()}
-        self.only_candidates = only
-        # Preserve the reporting denominator before the execution filters remove groups.
-        self._report_inventory = self._candidate_universe() if only else set()
         if only:
             def _kept(identity):
                 return identity in only
@@ -2253,6 +2281,7 @@ hat node's children, which is exactly
         })
         current = 0
         self._candidate_total = total_functions
+        self._selected_count = total_functions
         self._candidate_index = 0
         print('repeated patterns to be analyzed:', self.repeated_patterns)
         self._ordered_patterns, self._ordered_selected, self._ordered_implementation, self._group_order = (
@@ -2384,7 +2413,7 @@ hat node's children, which is exactly
                             'current_understanding': self.understanding_result
                         }
             else:
-                print('functions to be analyzed:', self._ordered_selected)
+                print('ranked-pass functions (proxy implementations are listed separately):', self._ordered_selected)
                 for function in self._ordered_selected:
                     if function in self.functions_to_be_inspected:
                         self.task_tree = ''
@@ -2427,7 +2456,9 @@ hat node's children, which is exactly
         self._run_deferred_budget_retries()
         if self.review_stop:
             next_item = self.review_stop.pop('next_candidate', self.review_stop['stopped_at'])
-            self.resume_at = (self.review_stop['stopped_at'] if self.review_stop['stop_reason'] == 'run_token_budget'
+            resume_self = self.review_stop.pop('resume_self', False)
+            self.resume_at = (self.review_stop['stopped_at']
+                              if resume_self or self.review_stop['stop_reason'] == 'run_token_budget'
                               else next_item)
         # Keep retry eligibility when the segment ends before the retry pass.
         waiting = set(self.retry_records) - set(self.attempted_function_memo)
@@ -2810,7 +2841,14 @@ time.time(),
         """
         from faultseeker.utils import agent as _agent_module
         reserve = _agent_module.run_budget_reserve()
+        selected = getattr(self, '_selected_count', None)
+        if reserve and selected:
+            # Ranking cost scales with findings (observed ~0.7-1k tokens for one), not with
+            # the run cap: holding the full 50k for a one-candidate scope starves candidates.
+            reserve = min(reserve, 5000 + 1000 * int(selected))
         ledger = _agent_module.current_ledger('run')
+        if ledger is not None:
+            ledger.reserve_cap = reserve
         if reserve and ledger is not None and ledger.remaining() < reserve:
             # Stop starting candidates while the ranking stage's share is still there, and say so for each one.
             for identity in identities:
@@ -2989,6 +3027,12 @@ time.time(),
                     terminal = str(exc).split(':', 1)[0]
                     self._record_evidence_gaps()
                     break
+                if kind == 'usage_limit_reached':
+                    causes[model] = 'usage_limit_reached'
+                    if queue:
+                        continue
+                    self._window_pause = True
+                    break
                 if lanes and kind and kind not in ('input_limit', 'call_budget', 'workers_busy', 'pacing_deadline'):
                     error = exc if isinstance(exc, ProviderFailure) else getattr(exc, 'provider_error', None)
                     status = getattr(error, 'status', None)
@@ -3038,6 +3082,15 @@ time.time(),
         # produced during an unsuccessful attempt must not leak into later candidates.
         self._restore_candidate_attempt_state(baseline)
 
+        if getattr(self, '_window_pause', False):
+            # Quota exhausted: candidate stays pending (never a persisted failure),
+            # run pauses with the provider reset time instead of dying on 429s.
+            self._window_pause = False
+            self.resume_at = identities[0]
+            self.review_stop = dict(stop_reason='provider_outage', stopped_at=identities[0],
+                                    remaining_candidates=0, resume_self=True)
+            self._budget_raised_attempt = False
+            return 'provider usage limit reached'
         left = remaining_seconds()
         if (getattr(self, 'resume_at', None) or self._segment_expired()
                 or (getattr(self, 'segment_deadline', None) and left is not None and left <= 1)):
