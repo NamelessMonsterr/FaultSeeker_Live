@@ -1,20 +1,18 @@
 # MANIFEST
 
-Source archive of the FaultSeeker++ tree that is deployed and running.
+Source archive of the FaultSeeker++ tree, statefix round 2.
 
-- Commit: `41bc4b733fde5026b27a7c4b8a07a2a996255a72`
+- Base commit: `a9666d83b074e1594fd214bcbb51fa3b83247234`
 - Branch: `diagnosis/transcript-and-invariant` (repository `NamelessMonsterr/FaultSeeker_Live`)
 - Live service: https://faultseeker-main3.onrender.com
 - Produced: 29 December 2026, Asia/Kolkata
-- Files: 333
-- Modified after commit: state transition fixes, see REPORTING_CHANGES.md
+- Files: 337
+- Modified after base: reaudit fixes + statefix round 2, see REPORT-statefix-round2.md
 
-This archive is the deployed tree, not a snapshot of an earlier branch. It contains the
-console candidate filter (`Only these candidates`, filtering, not ordering), the
-source-lookup truthfulness fix (an Etherscan NOTOK error reply is reported as a lookup
-failure, never as an unverified contract), the reporting and state layers, and the
-coverage scope audit. No build artifacts, no `.git`, no logs, no run data, no keys.
-`.env.example` holds variable names and empty placeholders only.
+Contains the console candidate filter (`Only these candidates`, filtering, not
+ordering), the Etherscan NOTOK lookup-failure surfacing, provider-window
+awareness, and the round-2 state-machine fixes. No build artifacts, no `.git`,
+no logs, no run data, no keys. `.env.example` holds placeholders only.
 
 ## Files
 
@@ -26,7 +24,9 @@ coverage scope audit. No build artifacts, no `.git`, no logs, no run data, no ke
 Dockerfile
 GUIDE.md
 LICENSE
+MANIFEST.md
 README.md
+REPORT-statefix-round2.md
 REPORT.md
 REPORTING_CHANGES.md
 benchmark/README.md
@@ -204,6 +204,7 @@ faultseeker/server/keycheck.py
 faultseeker/server/presets.py
 faultseeker/server/profiles.py
 faultseeker/server/progress.py
+faultseeker/server/provider_window.py
 faultseeker/server/results.py
 faultseeker/server/runs.py
 faultseeker/server/security.py
@@ -338,6 +339,7 @@ tests/test_source_lookup_cause.py
 tests/test_source_resolution.py
 tests/test_stage_timeouts.py
 tests/test_state_transitions.py
+tests/test_statefix_round2.py
 tests/test_trace_formats.py
 tests/test_usage_line.py
 tests/test_usage_report.py
@@ -354,7 +356,7 @@ web/login/login.html
 web/login/login.js
 ```
 
-## SHA-256 of every file
+## SHA-256
 
 ```
 42cca75bad967fe9305fee08b5623ed691aabe8f60f32c16640f4115e024540d  .dockerignore
@@ -365,8 +367,9 @@ c7318131a9dd354de26802b97afae29d98d73bbc400c5dd56d792c43da35187c  .gitignore
 e9464dcf2a0819a661778e957218e6897b9ef4a3af0ea836135af914c3c99795  GUIDE.md
 2cd2e5d17873dc4aea8414b5893436fb9adfcd4e76031cb7a7a97473cc0ea865  LICENSE
 e3679afa454fe556002d821f4043adbd314bf7332039a7a8f27cdf8e8e60d2be  README.md
+915516ba619800b84f735b9f0434602bf22e6944f86fe4b9b6c60bab3e766d66  REPORT-statefix-round2.md
 ce3925ab430553f70aa84817df01fc168b7d6eec810968c9a331c6d28b41a9ee  REPORT.md
-958daf9f70e10088fe501a48cf79aa55ce5d03b3201713a6caf7b39b213bf87d  REPORTING_CHANGES.md
+e3f71acd08b0306018a4bc666314e414e0040e67f03578b3d866d5c42dff22a7  REPORTING_CHANGES.md
 446f6fb91193f4822d24651aa597987dcdbb54437f45d62275f9ab7a0521b308  benchmark/README.md
 c0abf4d3ae1fe6d2eb2e5f6d98830d24f8a3733aa276155345fbd8d1cb7292c5  benchmark/benchmark_classification.csv
 daeee8260d493df8aa5bdee4e20b89e5d59a9d8da1320500c514744fc96a09bf  benchmark/ground_truth/0x00c5a772a58b117f142b2cbc8721b80d145ef7a910043ad08439863d0e78e300.json
@@ -494,9 +497,9 @@ e803e3eef62a3d38a27ac71e2f844f07a3284b55e4d59115ec1e209925c536ba  faultseeker/bu
 8a5dcf060d0e7ddb31ca57bc22fdda4501eedad064354a11bec47502a3f69d6e  faultseeker/core/__init__.py
 e9580b60c99b187dfde9882358d89889dea413d26ee945c74625d44aaf6ba65f  faultseeker/core/base_agent.py
 9267ba628838a9dd67abb390663984a0a44eb8aa0b4a410523941ab363c25f0b  faultseeker/core/config.py
-7888b6b193f54754b25413e764a845a5f9ff45120a0534470937a9ac00362bb4  faultseeker/core/pipeline.py
+d7a56dbfb6a6b78aaf35d6875fe252e8e2f82de546a0df2f82a821b7ac90641e  faultseeker/core/pipeline.py
 74b476d3098b5faafefe68aceff5048e65bcc91669ebd7363e07c50f42e5116e  faultseeker/data_collection/__init__.py
-4a851375bb6aa8daab4c09fd1c1c63cfc9badcd8bead543df137fabf3a2a833b  faultseeker/data_collection/contract_downloader.py
+93b1379cf0600e14c734dad414e6a9e593ace1384c5f0f67e9a8489e396fa609  faultseeker/data_collection/contract_downloader.py
 61305d4595b917a9725cbb371059fc57f2da25583c8fd903dce814781f39dea3  faultseeker/data_collection/contract_info_collector.py
 c2e0eea4fb4d43477053fe898b562393ec55899e519ce7dacfe6e4caf9c8518a  faultseeker/data_collection/explorer_fetcher.py
 f817cf711ddf2673fdea7f2184d2fbbbc718b36c9cb92c0ed3612c379745df79  faultseeker/data_collection/rpc_client.py
@@ -506,7 +509,7 @@ e1be8997874c0f22920b3ad58c585643407dd0cf352de057cb529db36ba85ac6  faultseeker/da
 ac3c302df18e4af21dad45e994325e37dc370a51165c17e6d7ed0d51c7dbca49  faultseeker/data_collection/trace_parser.py
 7fa6d40fa91a37f730bb9f6161abfd3506d6ea3691e18c27f3b4665eed9384fb  faultseeker/data_collection/trace_visualizer.py
 bdb1a600cef07dd241b0d991c2aa4954e486153b234e80ae93a45a49aa6026da  faultseeker/data_collection/txn_info_collector.py
-874263cdc335ce35425c3b2522b775e0688bde15fe00d1b2bbde3b89ac3f63f3  faultseeker/data_collection/txn_replayer.py
+5ae8f63929ee47ecbfdeebac78d6e8bf10bf7b2906e25c7b4268b5b46895f4ad  faultseeker/data_collection/txn_replayer.py
 1962ebae1187a591c247e1e7fc91c1f4a9926791e0ab74d38b845b5235ea5864  faultseeker/data_collection/txn_sequencer.py
 8a62f32d557130c9939b726c284dc4e06541d93484e716e9acfc00f5eac3fe69  faultseeker/forensics/__init__.py
 f2df038a064a89d12355f32df2273f06b0ebe0044245a3ac4819c75e2e9fcaf0  faultseeker/forensics/address_classifier.py
@@ -517,7 +520,7 @@ aa92ea732479464c2c4f15f294c0f44b89ddc2578545a96a1a675bf28bb1963d  faultseeker/fo
 4a5257021187f1f08afad3d6e8a90c4b4587c985d84a5e7964b068b3de5cd67d  faultseeker/forensics/result.py
 c61751c8b4f324fe6244d9d9fd31a3e48940728e37da4cc7d1ce80254c9925c8  faultseeker/forensics/trace_analyzer.py
 caf3bbeb44598c568b14b10e395f0a5e13d97f0435e3ae7fa1327f4f71bc510c  faultseeker/function_analysis/__init__.py
-62e3fad79674e2436b44028e66f7354ba45a11cc82f6c53175e345ec66f025fd  faultseeker/function_analysis/function_analyzer.py
+e4f8632041991315b318f1ddefde278bf890cd25c40068c2fe06f64c2009050d  faultseeker/function_analysis/function_analyzer.py
 bdd781d357278b2e3cf52ea7165df916695acabf9795a97c3f253ab8f7932dde  faultseeker/function_analysis/function_ranker.py
 25911e37ca6404f69479757ea7690d1ae2cbecb3083d06ddbc97d6ca4ca396b8  faultseeker/main.py
 4779715c7707ecc62823218c8ee1cbf69f5809e622a5abf1a1c0989b4c21de2e  faultseeker/prompts/__init__.py
@@ -534,7 +537,7 @@ f3e017e6cc0ed7e736e9b1026bbb6a117821dadffe957d9c70e6d60268d390a2  faultseeker/pr
 5e40a3a929b6c5a808d1fafbf5d3e357b1bbc0b90a3ac927b40f6128c8422a03  faultseeker/prompts/function_analysis/worker_prompts.py
 30af44b119db6bb66a4a5e1c286695030437d5026cfb4e80c6d986aa254656fc  faultseeker/providers.py
 6e91da3652e8b52ca83fb3fca41d152b22467099a692fe3c2c6c8678097ce6f7  faultseeker/server/__init__.py
-cd2d606ce28d63beeae568212f6b3c25d532cb79c45a14b81534a540daf20ca7  faultseeker/server/app.py
+d9f9e89771d489038949e1f1088a3ba37863cb3b4b6138b31d56607f33191a0a  faultseeker/server/app.py
 f92a395932f400924474af0444a679659565c0499c4d74d0ece4c024863d5a54  faultseeker/server/auth.py
 d0eafdc0c4ef6355837dc6bd744b369677bb65102e69eaee60731d08cdfed73f  faultseeker/server/history.py
 2f78592e3ae64bab613d7837c48f5b0ae298971bb2e69c73df09fc0edaa12703  faultseeker/server/keepalive.py
@@ -542,19 +545,20 @@ be0aa414241210326b7d1bfbd1c5a8ee4caeccb9b68da3ed6f6706bb0bad3493  faultseeker/se
 cc3815b288b02b2045da8b0b551bd23280bdcad0716d7eccb18e014953f5c225  faultseeker/server/presets.py
 64dc9b1b4c7534d30b6fadbd628c0a03bb6807ee708ead8d0c641595f97eee02  faultseeker/server/profiles.py
 10fd52822626c291bce5366f9bc715c7d417a9b507500214e881d8902a4bfd45  faultseeker/server/progress.py
-eb447fb77b4b0871bd333f5a452d61b41ec5dd0abe4ed770628479038469de37  faultseeker/server/results.py
-339aaeb082013ef6228c38b21752f63e03bc69c3577bae1e30f47b7e98782c42  faultseeker/server/runs.py
+f4b662c2096548217508bc5f25a7742e38a6a8685f76ad66d6e3202522f09c1b  faultseeker/server/provider_window.py
+2204e151c606631deadc3ebe19ad2d019d0c5094d4ee6d65fb1030b2037dd0a8  faultseeker/server/results.py
+9272f3ec1963f9d431e37c3c7775c70bf084bbafaa98b854b3db705c207f398f  faultseeker/server/runs.py
 136a770bc60089a03b704f4db6bcbc6237983c5d827e160d391ab7f15f787429  faultseeker/server/security.py
 508a9b49da516591a55d008af028c6049f6f4bd9c926ab7dc2a652a00c021585  faultseeker/server/settings.py
 2905b01c2b5127533b12297c943e950e68da0012ab95653b5bfd23bd470cde49  faultseeker/server/worker.py
-07178540b3b51b2b13ccf35f26a86001dddffa64fd3f6889185175a78a686775  faultseeker/utils/agent.py
+d5013c650db9abb15a0c95743b1d70ce101cf5c82bbb1be1803c0099781eb3ba  faultseeker/utils/agent.py
 bcb99bbbf8f65893d2db8e38e3516c398845e305787df6f1df668ef2b53fb0da  faultseeker/utils/chunk_splitter.py
 4287a74d7561c1ec2b812acf5bcc1261d78c3cb520c2d04da619b338da5cbf6a  faultseeker/utils/coverage_audit.py
 5defa93b5b80935d5f629d611e01468f9a1d06c7562b40240c6dc967e5ddbd65  faultseeker/utils/evidence.py
 03fc36df812dfaeef0415c935f7ab174fc139c3eea1d71a2634ffdf89f46bcbe  faultseeker/utils/identity.py
 524f72036626ed71af6130eaeb92fb847fd112a158f41cfac6466df322ea7b2f  faultseeker/utils/known_selectors.json
 8804c2043026def971c0a962a7ada133d891d0c71c1b18a34b174afddbcec79c  faultseeker/utils/provider_io.py
-e7bc9fc06acd08ce3b24e28d4f784d272a2380238c4ccaecd600a64ede899745  faultseeker/utils/report_state.py
+00cc942f5f775731b8567a9744cfadfc18522561aa7f8c4c9dee0eb2b1a02284  faultseeker/utils/report_state.py
 e139b952cfa49f55aee6b7aad1e5039240ea2f5b6407398efc898a7e732330a6  faultseeker/utils/scratch.py
 ee3fc4f38867683c04804b6cbc2d7db6bd1d9e8c4d18503f6545d1cd0478e1d5  faultseeker/utils/selectors.py
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  faultseeker/utils/solidityParser/__init__.py
@@ -596,7 +600,7 @@ c365c2d8b3aaab3a0b0bef8f7513ff57b034f14003fcb8c0c8fa19acb06dc3a5  tests/pipeline
 0e345a70dae06e0989d2ffe44a5079f11ce952193e8b799bac83d4cf68ade614  tests/segment_worker.py
 8bae28272feb56e3a00f54bd972dcdfcc46ea5edeb6a9031069cd3176abec53b  tests/test_access.py
 c20ff5cf3eb4c2997763c3656ba8d9ca0162bb516653d1670f1ab8484efe8546  tests/test_address_role_batching.py
-ed4f25d5e3e89a8e9a6945d998b024bffb6e882f353916dd9639b3708195101d  tests/test_analysis_failover.py
+7502ad04c14b005e13eb5c0aa8b443edc7f2451abd9d565311b85398ea43b42b  tests/test_analysis_failover.py
 23d83b097a716a9b3243ad187377cc08bdc7053bc248c3ae915663fd0be50099  tests/test_answer_first.py
 2df289404c5414917b56aa0dd70ae1dfd1e99f6cab9fcfde974cb4e39705df57  tests/test_api.py
 2f44888351c955d106863503302fa859a8ece86ae206a3705977f63ac9f9e98a  tests/test_audit_amounts.py
@@ -620,7 +624,7 @@ a3c9dd2cb663e91647b32f726194b0bc94a56b90b9c2d6eefc7ae6695ce1b2be  tests/test_dia
 ea00440f290d709f12a8fdac07426cff0cde39c1d1d01ad8857c9bc9b588d6bd  tests/test_euler_roles.py
 9b8fa4530c0228f2f2713133f2d6fe24ff6c75a608e13051348c5f29aec681c9  tests/test_evidence_report_contract.py
 60208be79b475da898987f7435acf5ac8bc712981d6325386fbfd8e8fb730e83  tests/test_evidence_to_verdict.py
-40db436289abcb9e44adba7bcd19a41d7a32ba87d7b6a74468c50c4fe3af5a99  tests/test_explorer_v2_source.py
+fcdc7cf2fda1ba9d3a255ca5dd7c072bea08d8a52c42e3e332a75143da94ee85  tests/test_explorer_v2_source.py
 e72355af327468f033dbb742763ee28cf7e27286ff8d92c7003e42cbdb54eb28  tests/test_forensics_safe_parsing.py
 89d620443204ad44f1a6254461d3766597fed91c8cd7ac2ebb1121c3c0c226c1  tests/test_function_analysis_state.py
 c1ed8cac17fbd52fb35c16895b3eade265dd8960ffe55755e5e172cb57c3e6f9  tests/test_function_ranker.py
@@ -675,7 +679,8 @@ a410041b2c8a988f33daa130ae53fb850ed4a5cd8f0e5913d3dcb72962c0ec71  tests/test_sou
 1d73b2042e68c64fd2befb6cd374b5b77cc3a5127a759afe0d0310625f421ad3  tests/test_source_lookup_cause.py
 1f7199d3da752e6696061efe1ca85b425a764a813c740c6f47eb4ab840026ac7  tests/test_source_resolution.py
 3b47a93b4c4ef5c2edd0a77aeec448073656d3a8df81163e8c2df52dc231d6e4  tests/test_stage_timeouts.py
-8bc86783c7b6c56954f623049c293ab54be48fd91477b7c7329bcbd0945ee950  tests/test_state_transitions.py
+97002798893c73607621e9cd28e9857dff849dfd5ed96770e4fb6c030a2fcc89  tests/test_state_transitions.py
+0f357a789db357f45f6f90f0414d60927c9b6cdde27fade751466afafa330d9c  tests/test_statefix_round2.py
 3f4622b53596b49261b4400883db23b7504070053ff69fc893961395d0889c58  tests/test_trace_formats.py
 fe495cc986d7d3520d661b1e738b458b75e0a57356603031c6c601ff3470d023  tests/test_usage_line.py
 cfb997ef460b5f27c2f4fa60ca2b77d836e6f6bbf27eb3ae8cc20cc86a78c33f  tests/test_usage_report.py
@@ -685,8 +690,8 @@ c5877e3031bcaab6c4b1da1d1b4eed05ff65c9d05a9fef6ffd32a32cb02e6a82  tests/test_wor
 ab3dd1dd890f92241034d9ff0f89a4fdeab32944eb0731fa568b432b88ca37aa  tests/ui/package.json
 c0da88cb0b549406c66a859fbb42a8e774d17dae7b39360bc97f84ea3f48cd21  tests/ui/ui.test.mjs
 ac3a66ec2af6cb0ca2bd13f0ab107eaa8b0991d9fb5f520027d419922102d144  web/assets/console.css
-1c0153d709e33b1be1962bb82f642f1eeab220cd12246194466d690335407e5d  web/assets/console.js
-fb17adb9f1eceb7ca5c7ac04328594259cbd51b1838ec8f8802c7f0fe8f487bc  web/index.html
+753e76752eb18e15c87cfb18bef537aa8f6a0dad4c0ee29532c17279d99e9f3b  web/assets/console.js
+54355bc894af032954f4b759f8b2f51e1ffb77db4f4cb811567b03af02a2cd4d  web/index.html
 7a915e3e5f38895d3e0e6e54e3fbf61880f3468b5d5a04cad302a2cefd0b2f97  web/login/login.css
 00f35d0e674246cd59190b703d3d785d8f40cf02aebc5b09aafae4550ed99fa5  web/login/login.html
 4dd40df13d8c131076bb3eb3c43316a470437249e7859d57d2af9af9c73f5c3b  web/login/login.js

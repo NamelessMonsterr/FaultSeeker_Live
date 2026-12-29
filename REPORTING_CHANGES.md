@@ -1,3 +1,7 @@
+# Statefix round 2 (29 Dec 2026)
+
+Six implicit-state-machine fixes + provider-window awareness + replay timeout bound. See REPORT-statefix-round2.md for file:line, red/green test evidence, and deliberately-not-fixed list.
+
 # Reporting update for 9a23ab9
 
 This archive contains the full project with reporting changes. The budget allocation policy, request scheduling, provider calls, and vulnerability analysis behavior are unchanged. Limited coverage can still occur. A completed run means a report was produced.
@@ -129,3 +133,7 @@ No live provider, chain, history repository or real browser was exercised.
 
 Still open: candidates skipped for the ranking reserve are reported as pending, but the `ranking_reserve` reason and a resume point are not published. Fixing this changes resume behavior.
 The review was not line-by-line across every module (forensics, data collection, budget and provider request code, login and keepalive were not audited in depth).
+
+## Re-audit fixes
+
+Lower-cased addresses in `only_candidates`; scratch cleared before each source download; the reconciler republishes a local terminal state instead of interrupting it; pending rows state their own cause, and provider outages are named; the running banner is removed on navigation; one log line relabelled. Two tests updated (retired warning wording; failed items are not counted as omitted). Limits, scheduling, retries and discovery are unchanged. 1582 passed, 5 skipped. No live or browser verification.
