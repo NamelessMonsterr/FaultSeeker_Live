@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from faultseeker.utils.evidence import is_error_sentinel, normalize_evidence
 from faultseeker.utils.usage_report import breakdown
+from faultseeker.utils.coverage_audit import reconcile, omission_notice
 from faultseeker.utils.report_state import state as report_state
 from faultseeker.utils.identity import IdentityError, resolve_identity
 
@@ -125,7 +126,10 @@ def _coverage(raw_cov) -> Any:
         first = raw_cov.get("first_limit_identity")
         if isinstance(first, str) and first in stop["limit_stops"]:
             stop["first_limit_identity"] = first
-    return {**stop, **({"resume_at": _shown(resume_at, 256), "pending_count": len(raw_cov.get("pending") or [])}
+    pending = raw_cov.get("pending")
+    if isinstance(pending, list):
+        stop["pending_count"] = len(pending)
+    return {**stop, **({"resume_at": _shown(resume_at, 256), "pending_count": stop.get("pending_count", stop.get("remaining_candidates", 0))}
                if isinstance(resume_at, str) and resume_at else {}),
             "status": raw_cov["status"], "limited": raw_cov.get("limited") is True, "candidates": _count(raw_cov.get("candidates")),
             "selected": _count(raw_cov.get("selected")), "analyzed": _count(raw_cov.get("analyzed")),
@@ -234,7 +238,7 @@ def _resource_summary(raw):
     return values
 
 
-def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
+def normalize(raw: Dict[str, Any], *, model_errors: int = 0, requested=()) -> Dict[str, Any]:
     warnings: List[str] = []
     potential = raw.get("potentially_vulnerable_functions") or {}
     if not isinstance(potential, dict):
@@ -287,6 +291,14 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         name, addr = _split_key(key)
         candidates.append({"function": name, "address": addr, "evidence": ev})
 
+    # Collapse verbatim repeats only. Preserve different wording and all original raw records.
+    for finding in ranking + candidates:
+        texts = finding["evidence"]
+        unique = list(dict.fromkeys(texts))
+        if len(unique) != len(texts):
+            finding["duplicate_notes"] = len(texts) - len(unique)
+            finding["evidence"] = unique
+
     # Join accepted scores by exact identity without changing the model's ordering.
     functions = raw.get("function_results")
     if isinstance(functions, list):
@@ -317,10 +329,18 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
     rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("identity"), str)
             and r.get("execution") in _EXECUTION] if isinstance(rows, list) else []
     if coverage:
-        if rows and len(rows) == coverage["candidates"]:
-            coverage["pending_count"] = sum(r["execution"] == "pending" for r in rows)
+        order = raw.get("candidate_order")
+        explicit = order.get("only") if isinstance(order, dict) else None
+        explicit = explicit if isinstance(explicit, list) else requested
+        identities = {i.strip() for i in (explicit or ()) if isinstance(i, str) and i.strip()}
+        if identities:
+            rows = [dict(r, omission_cause="request_scope", reason="Outside the requested scope.")
+                    if r["execution"] == "omitted" and r["identity"] not in identities else r for r in rows]
+        warnings.extend(reconcile(coverage, raw["coverage"], rows, identities))
         coverage["blocked_count"] = len(coverage.get("limit_stops", {}))
         raw_cov = raw["coverage"]
+        if "pre_scope_only_count" in raw_cov and coverage.get("request_scope"):
+            coverage["pre_scope_only_count"] = _count(raw_cov["pre_scope_only_count"])
         if "remaining_groups" in raw_cov:
             coverage["remaining_groups"] = _count(raw_cov["remaining_groups"])
         if coverage.get("resume_at"):
@@ -405,14 +425,16 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         count = coverage["pending_count"]
         warnings.append(f"{cause}. {count} {_plural(count, 'candidate awaits', 'candidates await')} resume.")
     if coverage and coverage["limited"]:
-        warnings.append("Partial chain. Candidate accounting lists each unanalysed function and its reason.")
+        if rows and len(rows) == coverage["candidates"] and len({r["identity"] for r in rows}) == len(rows):
+            warnings.append("Coverage is limited. See the individual outcomes for details.")
+        else:
+            warnings.append("Coverage is limited. A complete list of individual outcomes is unavailable.")
         omitted, total_c, failed = coverage["omitted_count"], coverage["candidates"], coverage["failed_count"]
         if omitted:
-            why = ("the model narrowed the list to the functions it judged most likely"
-                   + (f"; {coverage['selection_rejected']} unknown name(s) in its selection were ignored" if coverage["selection_rejected"] else ""))
-            warnings.append(f"{omitted} of {total_c} candidate functions were not analyzed ({why}); every one of them is listed "
-                            "under candidate_accounting with its own reason, and their absence from the findings is not evidence "
-                            "that they are safe.")
+            warnings.append(omission_notice(coverage, rows))
+            if coverage.get("pre_scope_only_count"):
+                warnings.append(f"The overall total includes {coverage['pre_scope_only_count']} identities "
+                                "recorded before the request filter removed them from the working list.")
         if failed:
             warnings.append(f"{failed} candidate function{_plural(failed, '', 's')} could not be analyzed; the absence of a finding "
                             f"for {_plural(failed, 'it', 'them')} is not evidence of safety.")
@@ -473,12 +495,13 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
     if model_errors:
         warnings.append(f"{model_errors} model request(s) failed during this run, so the report may be incomplete.")
 
-    displayed = _functions(raw.get("function_results"))
+    display_rows = rows if rows and isinstance(raw.get("function_results"), list) and len(rows) == len(raw["function_results"]) else raw.get("function_results")
+    displayed = _functions(display_rows)
     if skipped:
         for item in displayed:
             if item["execution"] == "pending":
                 item["reason"] = status["pause_reason"] + ". Awaiting resume."
-    accounting = _accounting(raw.get("function_results"), coverage)
+    accounting = _accounting(display_rows, coverage)
     if accounting and skipped:
         for item in accounting["items"]:
             if item["disposition"] == "pending":
@@ -492,6 +515,7 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0) -> Dict[str, Any]:
         "duration": raw.get("duration"),
         "understanding": raw.get("transaction_understanding") if isinstance(raw.get("transaction_understanding"), str) else "",
         "ranking": ranking,
+        "comparison_count": sum(not row.get("unranked") for row in ranking),
         "ranking_coverage": raw.get("ranking_coverage"),
         "candidates": candidates,
         "coverage": coverage,

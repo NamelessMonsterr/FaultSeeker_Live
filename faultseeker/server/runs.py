@@ -1160,9 +1160,9 @@ class RunManager:
                 run.state, run.error = "failed", self._partial_ranking_error()
             else:
                 try:
-                    normalized = results.normalize(raw, model_errors=run.model_errors)
+                    normalized = results.normalize(raw, model_errors=run.model_errors, requested=run.only_candidates)
                     ranked = [r for r in normalized["ranking"] if not r.get("unranked")]
-                    top = ranked[0]["function"] if ranked else None
+                    top = ranked[0]["function"] if len(ranked) > 1 else None
                     summary = {"findings": len(normalized["ranking"]), "top_function": top,
                                "warnings": len(normalized["warnings"]), "duration": normalized.get("duration")}
                     summary.update(ranked_count=len(ranked), unranked_count=len(normalized["ranking"]) - len(ranked)
@@ -1182,6 +1182,8 @@ class RunManager:
                                        failures=failures)
                     coverage = normalized.get("coverage") or {}
                     if coverage:
+                        if coverage.get("request_scope"):
+                            summary["request_scope"] = coverage["request_scope"]
                         summary.update(pending_count=coverage.get("pending_count", 0),
                                        candidate_count=coverage["candidates"],
                                        incomplete_count=coverage["failed_count"],
