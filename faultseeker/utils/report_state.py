@@ -59,7 +59,7 @@ def state(coverage, *, ranked, unranked, ranking_problem, rank_stop, diagnostic)
     """Derive one outcome for summary, stepper and report. Process state stays independent."""
     cov = coverage or {}
     paused = bool(cov.get("resume_at"))
-    issue = public_issue(diagnostic) if cov.get("stop_reason") == "provider_outage" else None
+    issue = public_issue(diagnostic) if (cov.get("stop_reason") == "provider_outage" or paused or cov.get("limited")) else None
     if paused:
         ranking = "skipped"
     elif rank_stop:
@@ -85,7 +85,17 @@ def state(coverage, *, ranked, unranked, ranking_problem, rank_stop, diagnostic)
         outcome = "limited"
     else:
         outcome = "complete" if coverage else "unknown"
-    result = {"report_status": outcome, "ranking_status": ranking}
+    # Two axes, never conflated: overall coverage (report_status, honest LIMITED for
+    # 1-of-53) and requested-scope completion (scope_status). A filtered run whose
+    # requested scope completed is clean on its own axis without a COMPLETE badge.
+    scope = cov.get("request_scope") if isinstance(cov.get("request_scope"), dict) else None
+    requested_complete = bool(scope and scope.get("requested")
+                              and scope.get("completed") == scope.get("requested")
+                              and not cov.get("pending_count") and not cov.get("failed_count"))
+    result = {"report_status": outcome, "ranking_status": ranking,
+              "requested_complete": requested_complete if scope else None,
+              "scope_status": ("requested_complete" if requested_complete else
+                               "requested_incomplete" if scope else "unscoped")}
     if paused:
         result["pause_reason"] = pause_reason(cov, issue)
     if issue:

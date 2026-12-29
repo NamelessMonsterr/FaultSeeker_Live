@@ -133,6 +133,8 @@ def token_budget(scope="run"):
         # 44390043a1 started its third candidate with 105k left and then crossed the run cap from inside it.
         run_ledger = current_ledger("run")
         reserve = run_budget_reserve()
+        if reserve and run_ledger is not None and getattr(run_ledger, "reserve_cap", None) is not None:
+            reserve = min(reserve, run_ledger.reserve_cap)
         if run_ledger is not None and reserve:
             spare = run_ledger.remaining() - reserve
             limit = min(limit, max(0, spare))
@@ -327,12 +329,13 @@ class ProviderFailure(ModelResponseError):
 
     kind: call_failed | null_content | empty_content | non_text_content | deadline | output_limit | truncated | reasoning_exhausted | runaway_output. The message never quotes the provider's reply."""
 
-    def __init__(self, kind: str, message: str, *, status=None, retry_after=None, content_failure=False):
+    def __init__(self, kind: str, message: str, *, status=None, retry_after=None, content_failure=False, provider_issue=None):
         super().__init__(message)
         self.kind = kind
         self.status = status
         self.retry_after = retry_after
         self.content_failure = content_failure
+        self.provider_issue = provider_issue
 
 
 class ApplicationLimit(ProviderFailure):
@@ -947,6 +950,24 @@ class AbstractAgent(abc.ABC):
                 label, status, transient = describe_provider_exception(exc)
                 if status:
                     _CALL.get().statuses.append(status)
+                issue = describe_failure(exc, status)
+                run_ledger = current_ledger("run")
+                if issue and run_ledger is not None:
+                    existing = run_ledger.last_provider_issue
+                    if not (existing and existing.get("kind") == "usage_limit_reached"
+                            and issue.get("kind") != "usage_limit_reached"):
+                        run_ledger.last_provider_issue = issue
+                if issue and issue.get("kind") == "usage_limit_reached" \
+                        and not getattr(provider, 'switch_model_on_rate_limit', False):
+                    # Terminal for this provider window, not a hiccup: never burn the
+                    # retry ladder or further candidates against an exhausted quota.
+                    import time as _time
+                    reset = issue.get("resets_at")
+                    self.memory.append({"role": "assistant", "content": ""})
+                    raise ProviderFailure("usage_limit_reached",
+                                          "provider usage limit reached for this window",
+                                          status=429, provider_issue=issue,
+                                          retry_after=max(0, reset - _time.time()) if reset else None) from None
                 if _ATTEMPT_STAGE.get() == "classify":
                     self.memory.append({"role": "assistant", "content": ""})
                     kind = "deadline" if "timeout" in label.lower() or status == 408 else "call_failed"
@@ -960,9 +981,6 @@ class AbstractAgent(abc.ABC):
                     raise ProviderFailure(kind, f"the provider call failed ({label})", status=status) from None
                 traceback.print_exc()
                 # Display metadata only. A later successful receipt clears stale errors.
-                run_ledger = current_ledger("run")
-                if run_ledger is not None:
-                    run_ledger.last_provider_issue = describe_failure(exc, status)
                 print(f"Provider call failed: {label}" + (f" body={_body_prefix(exc)!r}" if status else ""), flush=True)
                 if candidate:
                     self.memory.append({"role": "assistant", "content": ""})
