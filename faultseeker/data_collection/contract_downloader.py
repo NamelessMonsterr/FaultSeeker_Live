@@ -308,6 +308,9 @@ class ContractDownloader:
             if cached:
                 output[address.lower()] = cached
             else:
+                # Files left by an earlier address that failed mid-parse must never be read as this contract's source.
+                shutil.rmtree(self.output_dir, ignore_errors=True)
+                shutil.rmtree(scratch_path('Implementation'), ignore_errors=True)
                 self.get_source_code(self.chain, address, self.output_dir)
                 # self.process_log(self.chain, address, self.output_dir)
                 data = self.parse_contract(self.output_dir)
@@ -315,14 +318,8 @@ class ContractDownloader:
                     # Written under the SAME name run() reads, version included: an unversioned write never hit the
                     # versioned read, so every run re-downloaded and re-parsed every address from the network.
                     _write_cache(os.path.join(self.cache_dir, f'{address.lower()}_{self.chain}_{self.PARSE_VERSION}.json'), data)
-                if os.path.exists(self.output_dir):
-                    try:
-                        shutil.rmtree(self.output_dir)
-                    except Exception as e:
-                        continue
-                implementation_dir = scratch_path('Implementation')
-                if os.path.exists(implementation_dir):
-                    shutil.rmtree(implementation_dir)
+                shutil.rmtree(self.output_dir, ignore_errors=True)
+                shutil.rmtree(scratch_path('Implementation'), ignore_errors=True)
                 output[address.lower()] = data
         return output
 

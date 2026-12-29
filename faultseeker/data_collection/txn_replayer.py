@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 
 from faultseeker.data_collection import rpc_client, rpc_collector
@@ -41,6 +43,49 @@ class TransactionReplayer:
         return env
 
     @staticmethod
+    def replay_timeout_seconds():
+        """Replay budget: always shorter than the run budget, so a wedged cast is killed
+        with time left to report, never silent for longer than the run itself."""
+        def _env(name, default):
+            try:
+                value = float(os.environ.get(name, '') or default)
+            except ValueError:
+                return float(default)
+            return value if value > 0 else float(default)
+        run_timeout = _env('FAULTSEEKER_RUN_TIMEOUT', 3600)
+        replay = _env('FAULTSEEKER_REPLAY_TIMEOUT_SECONDS', 900)
+        return max(1.0, min(replay, run_timeout - 60 if run_timeout > 120 else run_timeout / 2))
+
+    @staticmethod
+    def _run_cast(command, env):
+        """Run cast with a heartbeat while it works and a bounded timeout.
+        Returns (returncode, stdout, stderr); returncode None means timed out."""
+        timeout = TransactionReplayer.replay_timeout_seconds()
+        try:
+            heartbeat = float(os.environ.get('FAULTSEEKER_REPLAY_HEARTBEAT_SECONDS', '') or 30)
+        except ValueError:
+            heartbeat = 30.0
+        heartbeat = max(0.05, heartbeat)
+        stop = threading.Event()
+        started = time.monotonic()
+        def beat():
+            while not stop.wait(heartbeat):
+                print(f"[replay] cast still running ({time.monotonic() - started:.0f}s)", flush=True)
+        thread = threading.Thread(target=beat, daemon=True)
+        thread.start()
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
+            return result.returncode, result.stdout, result.stderr
+        except subprocess.TimeoutExpired as exc:
+            print(f"cast replay timed out after {timeout:.0f}s; killing it", flush=True)
+            out = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+            err = exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or '')
+            return None, out, err
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+
+    @staticmethod
     def transaction_replay(txn_hash, chain):
         """Execute transaction replay using cast command.
 
@@ -66,16 +111,18 @@ class TransactionReplayer:
             except Exception:
                 pass
             print(f"cast run --quick {txn_hash} --rpc-url {'<custom endpoint>' if custom_rpc else chain}", flush=True)
-            result = subprocess.run(command, capture_output=True, text=True, timeout=7200, env=env)
-            if result.returncode != 0 or not result.stdout.strip():
-                tail = (result.stderr or '').strip().splitlines()[-6:]
-                print(f"cast exited with code {result.returncode}: {' | '.join(tail)}", flush=True)
+            returncode, stdout, stderr = TransactionReplayer._run_cast(command, env)
+            if returncode is None:
                 return None
-            if not is_complete_trace(result.stdout):
+            if returncode != 0 or not stdout.strip():
+                tail = (stderr or '').strip().splitlines()[-6:]
+                print(f"cast exited with code {returncode}: {' | '.join(tail)}", flush=True)
+                return None
+            if not is_complete_trace(stdout):
                 print("cast exited with code 0 but its output is not a complete trace (no completion footer): the replay is discarded.",
                       flush=True)
                 return None
-            return result.stdout
+            return stdout
         except FileNotFoundError:
             print("cast exited with code 127: Foundry 'cast' is not installed or not on PATH", flush=True)
             return None
