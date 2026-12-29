@@ -1831,7 +1831,9 @@ hat node's children, which is exactly
         return universe
 
     def _compute_coverage(self, selected_inspected, selected_created):
+        from faultseeker.utils.coverage_audit import scope_counts
         universe = self._candidate_universe()
+        report_inventory = getattr(self, '_report_inventory', set())
         selected = set()
         for pattern in self.repeated_patterns:
             for f in pattern.get('pattern', []):
@@ -1847,6 +1849,9 @@ hat node's children, which is exactly
         if getattr(self, 'only_candidates', None):
             selected.intersection_update(self.only_candidates)
         universe.update(selected)
+        # Additional identities already seen before scope filtering, never extra work.
+        pre_scope_only = len(report_inventory - universe)
+        universe.update(report_inventory)
         # An earlier retryable failure remains pending until its turn in this segment.
         awaiting_retry = set(getattr(self, 'retry_records', {})) - set(self.attempted_function_memo)
         failed = sorted(selected.intersection(self.unresolved_failures) - awaiting_retry)
@@ -1868,7 +1873,8 @@ hat node's children, which is exactly
             stop['remaining_candidates'] = len(pending)
         omitted = sorted(universe - selected)
         analyzed = [i for i in selected if i in self.examined_function_memo]
-        limited = bool(omitted or failed or pending)
+        scope = scope_counts(getattr(self, 'only_candidates', None) or (), universe, selected, analyzed)
+        limited = bool(omitted or failed or pending or (scope and scope['requested'] != scope['completed']))
         log = self.__dict__.get('reduction_log', {})
         reduced = sorted(i for i in analyzed if log.get(i))
         source_missing = sorted(i for i in analyzed if 'no function source code' in self.evidence_gaps.get(i, []))
@@ -1877,6 +1883,7 @@ hat node's children, which is exactly
             # execution axis: did every candidate get analyzed (status / limited)
             # evidence axis: was the evidence each analyzed function saw adequate (evidence_limited): reduced to fit the input budget
             # and/or its contract source missing. A completed execution with limited evidence is NOT a clean negative.
+            **({'request_scope': scope, 'pre_scope_only_count': pre_scope_only} if scope else {}),
             'reduced_count': len(reduced), 'source_missing_count': len(source_missing),
             'evidence_limited': bool(reduced or source_missing or any(
                 self._ADEQUACY_GAP in self.evidence_gaps.get(i, []) for i in analyzed)),
@@ -1928,9 +1935,15 @@ hat node's children, which is exactly
                 if identity in getattr(self, '_limit_stops', {}):
                     record['stop_reason'] = self._limit_stops[identity]
             if execution == 'omitted':
-                key = next((k for k in self.narrowed_out if self._identity(*self._split_function_key(k)) == identity), None)
-                record['reason'] = self.narrowed_out.get(key, 'not selected for analysis') if key else 'not selected for analysis'
-                record['reason'] = record['reason'][:200]
+                only = getattr(self, 'only_candidates', None)
+                if only and identity not in only:
+                    record.update(omission_cause='request_scope', reason='Outside the requested scope.')
+                else:
+                    dropped = getattr(self, 'narrowed_out', {})
+                    key = next((k for k in dropped if self._identity(*self._split_function_key(k)) == identity), None)
+                    reason = str(dropped.get(key, 'Not selected for analysis.'))[:200]
+                    record.update(omission_cause='model_selection' if reason.startswith('narrowing round ') else 'unknown',
+                                  reason=reason)
             out.append(record)
             if limit is not None and len(out) >= limit:
                 break
@@ -2204,6 +2217,8 @@ hat node's children, which is exactly
         # A diagnosis re-runs one candidate, not a chain: FAULTSEEKER_ONLY_CANDIDATES names the identities to analyse.
         only = {c.strip() for c in (os.environ.get('FAULTSEEKER_ONLY_CANDIDATES') or '').split(',') if c.strip()}
         self.only_candidates = only
+        # Preserve the reporting denominator before the execution filters remove groups.
+        self._report_inventory = self._candidate_universe() if only else set()
         if only:
             def _kept(identity):
                 return identity in only
@@ -2223,8 +2238,10 @@ hat node's children, which is exactly
             for call in pattern.get('pattern') or []:
                 if call.get('function'):
                     covered.add(self._identity(call['function'], call.get('address')))
-        self.implementation_items = [i for i in self._implementation_candidates(exclude=covered)
-                                     if not only or i in only]
+        implementation_pool = self._implementation_candidates(exclude=covered)
+        if only:
+            self._report_inventory.update(implementation_pool)
+        self.implementation_items = [i for i in implementation_pool if (not only or i in only)]
         implementation_candidates = [i for i in self.implementation_items if self._candidate_inline_pending(i)]
         total_functions = (len(self.repeated_patterns) + len(selected_functions_with_created_contract_in_params)
                            + len(selected_functions) + len(implementation_candidates))
