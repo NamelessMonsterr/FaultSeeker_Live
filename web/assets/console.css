@@ -274,6 +274,8 @@ footer { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wr
 }
 @media (max-width: 720px) {
   .shell { padding: 0 16px; }
+  .topbar { flex-wrap: wrap; row-gap: 10px; }
+  .header-actions { gap: 10px; flex-wrap: wrap; }
   main { padding-top: 24px; }
   .panel { padding: 18px 16px; }
   .two-col { grid-template-columns: 1fr; gap: 0; }
