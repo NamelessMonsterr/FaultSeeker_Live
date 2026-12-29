@@ -68,3 +68,35 @@ node tests/report_views.cjs
 ```
 
 The Node view checks exercise the real render functions with a simulated document. They do not check browser layout. The full pytest suite requires the project's development dependencies.
+
+## Scope and coverage audit
+
+This revision is based on the 9a23ab9 source plus the subsequent reporting updates. The single-candidate run was supplied as report text. Its exact deployed version and original identity inventory are unknown.
+
+### Causes
+
+1. The candidate accounting code previously assembled the overall list after some request filters had already discarded identities. The report now keeps an inventory of identities already seen before that filtering and unions it with the final working list. A repeated identity counts once. This does not add analysis jobs or fetch additional data.
+2. The report formatter previously gave every omission the same model-selection explanation. Request exclusions, documented model narrowing and unknown exclusions now have distinct labels. Ordering alone never establishes a scope restriction.
+3. The report view treated the first entry as a comparative leader even when the ranked list contained one result. Single results no longer receive a numbered position or a comparative badge in the view. The original ranking remains in the raw export.
+4. A count of notes is not a count of independent sources. Identical normalized texts collapse in the report. Distinct notes and caveats remain visible. No similarity model is used.
+
+### Reading new reports
+
+- Requested completion uses the unique explicitly requested identities, including unmatched requests. It is omitted if scope cannot be established. Overall coverage uses the known candidate set for that run. A request can finish with 100% requested completion and limited overall coverage.
+- The initial inspection count, work groups and unique function identities have separate meanings. The total can change between runs. No historical total is hardcoded.
+- The pre_scope_only_count is a subset of the overall list. Do not add it again. A missing value in a legacy report is unknown.
+- A complete set of distinct outcome rows takes precedence over conflicting summary counts. The report flags contradictions. Duplicate or partial rows do not establish requested completion.
+- The raw worker export retains its original evidence text. Previously archived reports are not rewritten. A synthetic 53-identity input exercised a collapse to 28 under the old counting logic. This does not prove the exact original inventory of the pasted run.
+
+### Verification
+
+Run the following offline checks from the extracted project root.
+
+```sh
+python -m unittest tests.test_coverage_audit tests.test_report_integrity tests.test_report_state tests.test_usage_report
+node --check web/assets/console.js
+node tests/report_ui_check.cjs
+node tests/report_views.cjs
+```
+
+These checks cover the reporting lifecycle, including a matrix of 256 candidate outcome combinations, pause precedence, scoped completion, missing identities, omissions, contradictory totals and evidence labels. The render checks use a simulated DOM. These changes do not alter model selection, discovery, execution, quota, retry or scheduling policy. No provider or live blockchain calls are needed for these tests.
