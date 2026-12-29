@@ -14,6 +14,7 @@ from . import history, keepalive, keycheck, presets, profiles, results, settings
 from ..utils import utils
 from ..utils.provider_io import offload
 from .auth import COOKIE_NAME, AccessControl
+from .provider_window import WindowExhaustedError
 from .runs import BusyError, RunManager
 from .security import RUN_ID_RE, Redactor, ValidationError, resolve_rpc, text_field, validate_hash, validate_secret
 
@@ -345,6 +346,10 @@ async def create_run(request: Request):
         only_candidates = body.get("only_candidates") or []
         if not isinstance(only_candidates, list) or any(not isinstance(c, str) for c in only_candidates):
             raise ValidationError("only_candidates", "Send a list of <function>@<address> identities.")
+        # Candidate identities carry a lower-case address, so a checksummed paste must not silently match nothing.
+        only_candidates = list(dict.fromkeys(
+            f"{name}@{address.lower()}" if sep else address
+            for name, sep, address in (c.strip().rpartition("@") for c in only_candidates) if address))
         first_candidates = body.get("first_candidates") or []
         if not isinstance(first_candidates, list) or any(not isinstance(c, str) for c in first_candidates):
             raise ValidationError("first_candidates", "Send a list of <function>@<address> identities.")
@@ -369,6 +374,10 @@ async def create_run(request: Request):
     except BusyError as busy:
         return _error(409, "busy", "Another analysis is already running. Wait for it to finish or open it.",
                       active_run=busy.active_id)
+    except WindowExhaustedError as window:
+        return _error(409, "provider_window_exhausted",
+                      "The provider usage window is exhausted. Resume after the quota reset.",
+                      resets_at=window.resets_at)
     return {"id": run.id, "run": run.meta()}
 
 

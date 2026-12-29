@@ -116,6 +116,8 @@ class Run:
         self.shutting_down = False
         self.lease_lost = False
         self.cancel_requested = False
+        self.provider_window = None
+        self.provider_issue = None
         self.fatal: Optional[dict] = None
         self.cast_error = ""
         self.explorer_error = ""
@@ -149,6 +151,7 @@ class Run:
             "candidates": self.candidates, "log_offset": self.log_offset,
             "connection_errors": self.connection_errors, "model_errors": self.model_errors,
             "call_spend": self.call_spend, "resume_from": self.resume_from,
+            "cancel_requested": self.cancel_requested, "provider_window": getattr(self, "provider_window", None),
         }
 
 
@@ -231,6 +234,16 @@ class RunManager:
                     for key in ("chain", "txn_hash", "model"):
                         if not isinstance(doc.get(key), str):
                             raise ValueError("Invalid run metadata")
+                local = self.runs.get(rid) or self._load(rid)
+                if doc["state"] == "running" and local and local.owner == doc.get("owner") and (
+                        local.state in FINAL_STATES or getattr(local, "cancel_requested", False)):
+                    if local.state not in FINAL_STATES:
+                        local.state = "cancelled"
+                        local.finished_at = local.finished_at or time.time()
+                        self._persist(local)
+                    # The final write never landed. This process knows the outcome, so publish it, never "interrupted".
+                    await self._publish(local, final=True)
+                    continue
                 expiry = doc.get("lease_until")
                 if doc["state"] == "running" and not (
                         doc.get("owner") and type(expiry) in (int, float) and time.time() < expiry <= time.time() + LEASE_SECONDS + 30):
@@ -474,6 +487,31 @@ class RunManager:
             # A demo run's shorter limits reach the worker the same way every other limit does: through its own env.
             from . import profiles as _profiles
             worker_env.update(_profiles.env(run.profile))
+            # Provider-window awareness: shrink this run's cap to the estimated
+            # remainder of the quota window; refuse only on a provider-reported
+            # future reset or when nothing usable remains.
+            from .provider_window import WindowExhaustedError, estimate_window, window_config
+            cfg = window_config()
+            if cfg["window_tokens"] > 0 and run.key_source == "server" and provider.id == cfg["provider"]:
+                metas = []
+                for meta_path in settings.RUNS_DIR.glob("*/meta.json"):
+                    try:
+                        metas.append(json.loads(meta_path.read_text(encoding="utf-8")))
+                    except (OSError, ValueError):
+                        continue
+                metas = [m for m in metas if m.get("id") != run.id]
+                est = estimate_window(metas, window_tokens=cfg["window_tokens"],
+                                      window_seconds=cfg["window_seconds"], provider=cfg["provider"])
+                reserve = int(worker_env.get("FAULTSEEKER_RUN_RESERVE_TOKENS") or 0)
+                if not _continuation_id and est["resets_at"]:
+                    raise WindowExhaustedError(est["resets_at"])
+                if not _continuation_id and est["remaining_tokens"] <= reserve:
+                    raise WindowExhaustedError(est["resets_at"])
+                current_cap = worker_env.get("FAULTSEEKER_RUN_TOKENS")
+                effective = min(int(current_cap), est["remaining_tokens"]) if current_cap else est["remaining_tokens"]
+                worker_env["FAULTSEEKER_RUN_TOKENS"] = str(max(1, effective))
+                run.provider_window = {**est, "effective_run_tokens": max(1, effective)}
+                self._write_meta(run)
             if only_candidates:
                 # A diagnosis re-runs one candidate, not a chain: the worker analyses only these identities.
                 worker_env["FAULTSEEKER_ONLY_CANDIDATES"] = ",".join(str(c) for c in only_candidates)

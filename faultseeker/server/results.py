@@ -175,8 +175,8 @@ def _functions(raw_list) -> List[Dict[str, Any]]:
                                              "original_bytes": _count(r.get("original_bytes")), "kept_bytes": _count(r.get("kept_bytes"))})
         if item["execution"] == "failed" and isinstance(item.get("failure"), str):
             record["failure"] = _shown(item["failure"], 240)
-            if item.get("stop_reason") in LIMITS:
-                record["stop_reason"] = item["stop_reason"]
+        if item.get("stop_reason") in LIMITS:
+            record["stop_reason"] = item["stop_reason"]
         out.append(record)
     return out
 
@@ -236,6 +236,13 @@ def _resource_summary(raw):
             protected = min(remaining, max(0, values["ranking_reserve_tokens"] - values["ranking_phase_tokens"]))
             values.update(unused_ranking_reserve=protected, unallocated=remaining - protected)
     return values
+
+
+def _waiting(status) -> str:
+    cause = status["pause_reason"]
+    if cause == "Repeated provider failures":
+        cause += " (provider outage)"
+    return cause + ". Awaiting resume."
 
 
 def normalize(raw: Dict[str, Any], *, model_errors: int = 0, requested=()) -> Dict[str, Any]:
@@ -353,6 +360,8 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0, requested=()) -> Di
                           diagnostic=raw.get("provider_issue"))
     if coverage:
         coverage["report_status"] = status["report_status"]
+        coverage["scope_status"] = status.get("scope_status")
+        coverage["requested_complete"] = status.get("requested_complete")
     skipped = status["ranking_status"] == "skipped"
     if status["ranking_status"] == "stopped":
         warnings.append("Final ranking stopped at the run token limit. Observations are unranked.")
@@ -499,13 +508,17 @@ def normalize(raw: Dict[str, Any], *, model_errors: int = 0, requested=()) -> Di
     displayed = _functions(display_rows)
     if skipped:
         for item in displayed:
-            if item["execution"] == "pending":
-                item["reason"] = status["pause_reason"] + ". Awaiting resume."
+            if item["execution"] == "pending" and not item.get("stop_reason"):
+                # A row with its own recorded cause keeps it; the global pause cause
+                # must not overwrite a per-candidate reason decided earlier.
+                if not item.get("reason") or item["reason"] in ("not started", "run budget reached, awaiting resume"):
+                    item["reason"] = _waiting(status)
     accounting = _accounting(display_rows, coverage)
     if accounting and skipped:
         for item in accounting["items"]:
-            if item["disposition"] == "pending":
-                item["reason"] = status["pause_reason"] + ". Awaiting resume."
+            if item["disposition"] == "pending" and not item.get("stop_reason"):
+                if not item.get("reason") or item["reason"] in ("not started", "run budget reached, awaiting resume"):
+                    item["reason"] = _waiting(status)
     debug = raw.get("_debug") or {}
     return {
         "kind": "live",
